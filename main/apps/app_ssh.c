@@ -699,11 +699,17 @@ static void ssh_worker_task(void *arg)
 
     /* 2. Try SD card SSH key */
     if (!authed && has_key) {
-        if (libssh2_userauth_publickey_fromfile(
-                session, user, pub_path[0] ? pub_path : NULL, priv_path, NULL) == 0) {
+        int pk_rc = libssh2_userauth_publickey_fromfile(
+                session, user, pub_path[0] ? pub_path : NULL, priv_path, NULL);
+        if (pk_rc == 0) {
             authed = true;
             ssh_rx_str("Authenticating with public key\r\n");
             ESP_LOGI(TAG, "SSH auth OK (publickey: %s)", priv_path);
+        } else {
+            char *emsg = NULL;
+            int ecode = libssh2_session_last_error(session, &emsg, NULL, 0);
+            ESP_LOGW(TAG, "SSH publickey failed rc=%d err=%d (%s) priv='%s' pub='%s'",
+                     pk_rc, ecode, emsg ? emsg : "", priv_path, pub_path);
         }
     }
 

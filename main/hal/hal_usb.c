@@ -421,20 +421,22 @@ esp_err_t hal_usb_serial_open(uint32_t baudrate, uint8_t data_bits, uint8_t pari
     }
 
     const cdc_acm_host_device_config_t dev_cfg = {
-        .connection_timeout_ms = 800,
+        .connection_timeout_ms = 25,
         .out_buffer_size = 512,
         .in_buffer_size = 512,
         .event_cb = serial_event_cb,
         .data_cb = serial_data_cb,
         .user_arg = NULL,
     };
+    cdc_acm_host_device_config_t ftdi_cfg = dev_cfg;
+    ftdi_cfg.in_buffer_size = 0;
 
     esp_err_t err = ESP_ERR_NOT_FOUND;
 
     /* Try VCP drivers first (CP210x, CH34x, FTDI), then standard CDC-ACM */
     if (err != ESP_OK) err = cp210x_vcp_open(CP210X_PID_AUTO, 0, &dev_cfg, &s_serial_hdl);
     if (err != ESP_OK) err = ch34x_vcp_open(CH34X_PID_AUTO, 0, &dev_cfg, &s_serial_hdl);
-    if (err != ESP_OK) err = ftdi_vcp_open(FTDI_PID_AUTO, 0, &dev_cfg, &s_serial_hdl);
+    if (err != ESP_OK) err = ftdi_vcp_open(FTDI_PID_AUTO, 0, &ftdi_cfg, &s_serial_hdl);
     if (err != ESP_OK) err = cdc_acm_host_open(CDC_HOST_ANY_VID, CDC_HOST_ANY_PID, 0, &dev_cfg, &s_serial_hdl);
 
     if (err != ESP_OK || !s_serial_hdl) {

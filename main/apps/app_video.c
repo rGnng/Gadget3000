@@ -41,7 +41,7 @@ static const char *TAG = "app_video";
 #define VID_PAD_H       ((VID_MAX_H + 15) & ~15) /* 736: 16px MCU aligned for HW JPEG */
 #define VID_DEC_BUF_SZ  (VID_MAX_W * VID_PAD_H * 2)
 #define VID_JPG_MAX_SZ  (256 * 1024)
-#define VID_H264_BUF_SZ (128 * 1024)
+#define VID_H264_BUF_SZ (256 * 1024)
 #define VID_RX_BUF_SZ   (32 * 1024)
 #define VID_HDR_MAX_SZ  2048
 
@@ -132,6 +132,7 @@ static volatile uint16_t s_src_h   = 0;
 static volatile uint32_t s_fps     = 0;
 static volatile uint32_t s_jpg_us  = 0;
 static volatile uint32_t s_ppa_us  = 0;
+static volatile uint32_t s_dropped = 0;
 static uint32_t          s_fps_cnt = 0;
 static uint32_t          s_fps_ts  = 0;
 
@@ -149,6 +150,7 @@ void     app_video_get_timing(uint32_t *jpg_us, uint32_t *ppa_us)
     if (jpg_us) *jpg_us = s_jpg_us;
     if (ppa_us) *ppa_us = s_ppa_us;
 }
+uint32_t app_video_get_dropped(void)   { return s_dropped; }
 
 /* Fast branchless clamp LUT for YUV->RGB [-256 .. +511] */
 static uint8_t s_clamp_lut[768];
@@ -685,6 +687,33 @@ static ssize_t http_stream_read(http_stream_t *hs, uint8_t *dst, size_t max_len)
     return r;
 }
 
+static ssize_t raw_read_bytes_nb(http_stream_t *hs, uint8_t *dst, size_t max_len)
+{
+    if (hs->pre_pos < hs->pre_len) {
+        size_t avail = hs->pre_len - hs->pre_pos;
+        if (avail > max_len) avail = max_len;
+        memcpy(dst, hs->pre + hs->pre_pos, avail);
+        hs->pre_pos += avail;
+        return (ssize_t)avail;
+    }
+    if (!s_playing || hs->sock < 0) return -1;
+    return recv(hs->sock, dst, max_len, MSG_DONTWAIT);
+}
+
+static ssize_t http_stream_read_nb(http_stream_t *hs, uint8_t *dst, size_t max_len)
+{
+    if (!hs || hs->sock < 0 || !s_playing) return -1;
+    if (hs->is_chunked) return 0; /* Chunked reads use blocking framing */
+    if (hs->content_length >= 0) {
+        int64_t rem = hs->content_length - hs->body_read;
+        if (rem <= 0) return 0;
+        if ((int64_t)max_len > rem) max_len = (size_t)rem;
+    }
+    ssize_t r = raw_read_bytes_nb(hs, dst, max_len);
+    if (r > 0) hs->body_read += r;
+    return r;
+}
+
 static void http_stream_close(http_stream_t *hs)
 {
     if (!hs) return;
@@ -931,6 +960,58 @@ static ssize_t find_nal_start(const uint8_t *buf, size_t len, size_t from)
     return -1;
 }
 
+static uint8_t nal_header_byte(const uint8_t *buf, size_t len, size_t start)
+{
+    if (start + 3 >= len) return 0;
+    if (buf[start + 2] == 0x01) return buf[start + 3];
+    if (start + 4 < len && buf[start + 2] == 0x00 && buf[start + 3] == 0x01) return buf[start + 4];
+    return 0;
+}
+
+/* Scan buf[from..len] for the latest IDR (type 5) — or its immediately preceding SPS (type 7) —
+ * so we can fast-forward over stale frames with zero reference corruption. */
+static ssize_t find_latest_idr_jump(const uint8_t *buf, size_t len, size_t from)
+{
+    ssize_t cur = find_nal_start(buf, len, from);
+    if (cur < 0) return -1;
+
+    ssize_t param_start   = -1;
+    ssize_t best_jump     = -1;
+    size_t  slices_before = 0;
+
+    while (cur >= 0 && (size_t)cur + 4 < len) {
+        uint8_t ntype = nal_header_byte(buf, len, (size_t)cur) & 0x1F;
+        if (ntype == 7 || ntype == 8) {
+            if (param_start < 0) param_start = cur;
+        } else if (ntype == 5) {
+            if (slices_before > 0) {
+                best_jump = (param_start >= (ssize_t)from) ? param_start : cur;
+            }
+            slices_before++;
+            param_start = -1;
+        } else if (ntype == 1) {
+            slices_before++;
+            param_start = -1;
+        }
+        cur = find_nal_start(buf, len, (size_t)cur + 4);
+    }
+    return best_jump;
+}
+
+/* Drain all immediately available bytes from socket without blocking */
+static size_t h264_drain_nb(http_stream_t *hs, int raw_sock, uint8_t *buf, size_t filled, size_t cap)
+{
+    while (s_playing && filled + 1024 < cap) {
+        size_t chunk = cap - filled;
+        if (chunk > 16384) chunk = 16384;
+        ssize_t rd = hs ? http_stream_read_nb(hs, buf + filled, chunk)
+                        : recv(raw_sock, buf + filled, chunk, MSG_DONTWAIT);
+        if (rd <= 0) break;
+        filled += (size_t)rd;
+    }
+    return filled;
+}
+
 static void run_h264_stream(http_stream_t *hs, int raw_sock)
 {
     esp_h264_dec_cfg_sw_t cfg = { .pic_type = ESP_H264_RAW_FMT_I420 };
@@ -956,19 +1037,40 @@ static void run_h264_stream(http_stream_t *hs, int raw_sock)
 
     size_t filled = 0;
     int rgb_slot = 1;
-    while (s_playing) {
-        size_t space = VID_H264_BUF_SZ - filled;
-        if (space < 4096) { filled = 0; space = VID_H264_BUF_SZ; }
-        size_t chunk = space > 16384 ? 16384 : space;
-        ssize_t rd = hs ? http_stream_read(hs, buf + filled, chunk)
-                        : recv(raw_sock, buf + filled, chunk, 0);
-        if (rd <= 0) {
-            if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && s_playing) continue;
-            break;
-        }
-        filled += (size_t)rd;
+    uint32_t last_shown_ms  = 0;
+    uint32_t last_idr_ms    = lv_tick_get();
+    uint32_t behind_streak  = 0;
+    bool     skip_to_idr    = false;
 
+    while (s_playing) {
+        /* 1. Drain any already-arrived bytes first so TCP never backpressures the sender */
+        filled = h264_drain_nb(hs, raw_sock, buf, filled, VID_H264_BUF_SZ);
+
+        /* If we still don't have a complete NAL boundary, do one blocking read */
         ssize_t first = find_nal_start(buf, filled, 0);
+        ssize_t second = (first >= 0) ? find_nal_start(buf, filled, (size_t)first + 4) : -1;
+        if (second < 0) {
+            if (VID_H264_BUF_SZ - filled < 4096) {
+                filled = 0;
+            }
+            size_t space = VID_H264_BUF_SZ - filled;
+            size_t chunk = space > 16384 ? 16384 : space;
+            uint32_t rt0 = lv_tick_get();
+            ssize_t rd = hs ? http_stream_read(hs, buf + filled, chunk)
+                            : recv(raw_sock, buf + filled, chunk, 0);
+            uint32_t wait_ms = lv_tick_get() - rt0;
+            if (rd <= 0) {
+                if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && s_playing) continue;
+                break;
+            }
+            /* If we actually waited for the network, we are caught up to the live edge */
+            if (wait_ms >= 8) behind_streak = 0;
+            filled += (size_t)rd;
+            filled = h264_drain_nb(hs, raw_sock, buf, filled, VID_H264_BUF_SZ);
+        }
+
+        /* Align to first NAL start code */
+        first = find_nal_start(buf, filled, 0);
         if (first < 0) {
             if (filled > 4) { memmove(buf, buf + filled - 4, 4); filled = 4; }
             continue;
@@ -978,10 +1080,69 @@ static void run_h264_stream(http_stream_t *hs, int raw_sock)
             filled -= (size_t)first;
         }
 
+        /* 2. Real-time catch-up: keep playback locked to 1.0x wall-clock time */
         size_t pos = 0;
         while (s_playing && pos + 4 < filled) {
+            if (filled < VID_H264_BUF_SZ - 16384) {
+                filled = h264_drain_nb(hs, raw_sock, buf, filled, VID_H264_BUF_SZ);
+            }
+            /* If a newer IDR is already buffered ahead, jump straight to its SPS/PPS/IDR */
+            ssize_t idr_jump = find_latest_idr_jump(buf, filled, pos);
+            if (idr_jump > (ssize_t)pos) {
+                ssize_t scan = (ssize_t)pos;
+                while (scan >= 0 && scan < idr_jump) {
+                    uint8_t nt = nal_header_byte(buf, filled, (size_t)scan) & 0x1F;
+                    if (nt == 1 || nt == 5) s_dropped++;
+                    scan = find_nal_start(buf, filled, (size_t)scan + 4);
+                }
+                pos = (size_t)idr_jump;
+                skip_to_idr = false;
+                behind_streak = 0;
+            }
+
             ssize_t next = find_nal_start(buf, filled, pos + 4);
             if (next < 0) break;
+
+            uint8_t hdr     = nal_header_byte(buf, filled, pos);
+            uint8_t ntype   = hdr & 0x1F;
+            uint8_t nref    = (hdr >> 5) & 0x03;
+            size_t  backlog = filled - (size_t)next;
+            uint32_t now_ms = lv_tick_get();
+
+            /* Track whether the next frame is already waiting without blocking (works even with small TCP_WND) */
+            if (!skip_to_idr && (ntype == 1 || ntype == 5)) {
+                if (backlog > 0) behind_streak++;
+                else             behind_streak = 0;
+            }
+
+            /* If consistently behind the live sender, enter skip_to_idr to drain stale P-frames at wire speed
+             * (zero TCP backpressure on sender) and resume cleanly on the very next IDR keyframe. */
+            if (!skip_to_idr && ntype == 1 &&
+                (backlog > 32768 || (behind_streak >= 8 && (now_ms - last_idr_ms) >= 550))) {
+                skip_to_idr = true;
+            }
+
+            if (skip_to_idr) {
+                if (ntype == 5) {
+                    skip_to_idr   = false;
+                    behind_streak = 0;
+                    last_idr_ms   = now_ms;
+                } else if (ntype == 7 || ntype == 8) {
+                    /* Always feed SPS/PPS to keep decoder parameters fresh for the upcoming IDR */
+                } else {
+                    if (ntype == 1) s_dropped++;
+                    pos = (size_t)next;
+                    continue;
+                }
+            } else {
+                if (ntype == 5) last_idr_ms = now_ms;
+                /* Safe artifact-free drop of non-reference slices (B / disposable P) when lagging */
+                if (ntype == 1 && nref == 0 && behind_streak >= 3) {
+                    s_dropped++;
+                    pos = (size_t)next;
+                    continue;
+                }
+            }
 
             esp_h264_dec_in_frame_t in = {
                 .raw_data = { .buffer = buf + pos, .len = (uint32_t)(next - (ssize_t)pos) }
@@ -991,14 +1152,21 @@ static void run_h264_stream(http_stream_t *hs, int raw_sock)
                 in.consume = 0;
                 esp_h264_err_t er = esp_h264_dec_process(dec, &in, &out);
                 if (er == ESP_H264_ERR_OK && out.out_size > 0 && out.outbuf && param && s_dec_buf[0] && s_dec_buf[1]) {
-                    esp_h264_resolution_t r = {0};
-                    if (esp_h264_dec_get_resolution(param, &r) == ESP_H264_ERR_OK &&
-                        r.width > 0 && r.height > 0) {
-                        rgb_slot = pipe_acquire_rgb_slot(rgb_slot);
-                        uint16_t dw = 0, dh = 0;
-                        i420_to_rgb565_fast(out.outbuf, r.width, r.height, (uint16_t *)s_dec_buf[rgb_slot], &dw, &dh);
-                        pipe_submit_rgb(rgb_slot, dw, dh);
-                        vTaskDelay(1);
+                    uint32_t now = lv_tick_get();
+                    bool skip_render = (backlog > 16384 && (now - last_shown_ms) < 200);
+                    if (skip_render) {
+                        s_dropped++;
+                    } else {
+                        esp_h264_resolution_t r = {0};
+                        if (esp_h264_dec_get_resolution(param, &r) == ESP_H264_ERR_OK &&
+                            r.width > 0 && r.height > 0) {
+                            rgb_slot = pipe_acquire_rgb_slot(rgb_slot);
+                            uint16_t dw = 0, dh = 0;
+                            i420_to_rgb565_fast(out.outbuf, r.width, r.height, (uint16_t *)s_dec_buf[rgb_slot], &dw, &dh);
+                            pipe_submit_rgb(rgb_slot, dw, dh);
+                            last_shown_ms = now;
+                            vTaskDelay(1);
+                        }
                     }
                 }
                 if (in.consume == 0 || in.consume > in.raw_data.len) break;
@@ -1247,6 +1415,7 @@ static void start_stream(void)
     s_has_signal        = false;
     s_last_jpg_len      = 0;
     s_fps               = 0;
+    s_dropped           = 0;
     s_fps_cnt           = 0;
     s_fps_ts            = lv_tick_get();
     s_last_frame_ms     = 0;

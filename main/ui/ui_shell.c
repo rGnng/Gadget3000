@@ -867,7 +867,7 @@ static void apply_shell_styles(void)
     }
     if (s_lbl_brand) {
         lv_obj_set_style_text_font(s_lbl_brand, f->ui_bold_sm, 0);
-        lv_obj_set_style_text_color(s_lbl_brand, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_text_color(s_lbl_brand, G3K_COL_BAR_MUTED, 0);
     }
     if (s_lbl_sep) {
         lv_obj_set_style_text_font(s_lbl_sep, f->mono_sm, 0);
@@ -879,7 +879,7 @@ static void apply_shell_styles(void)
     }
     if (s_lbl_clock) {
         lv_obj_set_style_text_font(s_lbl_clock, f->ui_bold_md, 0);
-        lv_obj_set_style_text_color(s_lbl_clock, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_text_color(s_lbl_clock, G3K_COL_BAR_MUTED, 0);
     }
     if (s_lbl_ime)    lv_obj_set_style_text_font(s_lbl_ime, f->ui_xs, 0);
     if (s_lbl_periph_plus) {

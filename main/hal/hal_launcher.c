@@ -3,6 +3,9 @@
 #include "ui/ui_shell.h"
 #include "apps/app_video.h"
 #include "core/sys_state.h"
+#include "core/ssh_key.h"
+#include "mbedtls/pk.h"
+#include "esp_random.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,6 +108,13 @@ static bool send_named_key(const char *spec)
     return true;
 }
 
+static int cmd_rng_cb(void *ctx, unsigned char *buf, size_t len)
+{
+    (void)ctx;
+    esp_fill_random(buf, len);
+    return 0;
+}
+
 static void handle_serial_cmd(const char *line)
 {
     while (*line == ' ' || *line == '\t') line++;
@@ -122,13 +132,48 @@ static void handle_serial_cmd(const char *line)
         bool vsig = app_video_has_signal();
         uint32_t jpg_us = 0, ppa_us = 0;
         app_video_get_timing(&jpg_us, &ppa_us);
+        uint32_t vdrop = app_video_get_dropped();
         if (lv_ok) bsp_display_unlock();
-        printf("@STAT lv=%s app=%d sram=%u psram=%u fps=%lu fs=%d sig=%d jpg_us=%lu ppa_us=%lu tick=%lu\n",
+        printf("@STAT lv=%s app=%d sram=%u psram=%u fps=%lu drop=%lu fs=%d sig=%d jpg_us=%lu ppa_us=%lu tick=%lu\n",
                lv_ok ? "OK" : "LOCKED", (int)app,
                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
-               (unsigned long)vfps, (int)vfs, (int)vsig,
+               (unsigned long)vfps, (unsigned long)vdrop, (int)vfs, (int)vsig,
                (unsigned long)jpg_us, (unsigned long)ppa_us, (unsigned long)lv_tick_get());
+    } else if (strcasecmp(line, "hosts") == 0) {
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        printf("@HOSTS count=%u\n", (unsigned)st->ssh_host_count);
+        for (size_t i = 0; i < st->ssh_host_count; i++) {
+            printf("@HOST %u name=\"%s\" host=\"%s\" port=%u user=\"%s\" has_pass=%d\n",
+                   (unsigned)i, st->ssh_hosts[i].name, st->ssh_hosts[i].host,
+                   (unsigned)st->ssh_hosts[i].port, st->ssh_hosts[i].user,
+                   st->ssh_hosts[i].pass[0] ? 1 : 0);
+        }
+        g3k_state_unlock();
+    } else if (strcasecmp(line, "sshkey") == 0) {
+        char priv[96] = {0}, pub[96] = {0};
+        bool found = g3k_ssh_key_find_pair(priv, sizeof(priv), pub, sizeof(pub));
+        printf("@SSHKEY found=%d priv=\"%s\" pub=\"%s\"\n", (int)found, priv, pub);
+        if (found) {
+            FILE *fp = fopen(priv, "rb");
+            if (fp) {
+                char hdr[64] = {0};
+                fseek(fp, 0, SEEK_END);
+                long fsz = ftell(fp);
+                fseek(fp, 0, SEEK_SET);
+                size_t rd = fread(hdr, 1, sizeof(hdr) - 1, fp);
+                fclose(fp);
+                for (size_t i = 0; i < rd; i++) if (hdr[i] == '\r' || hdr[i] == '\n') hdr[i] = '|';
+                printf("@SSHKEY priv_sz=%ld hdr=\"%s\"\n", fsz, hdr);
+            }
+            mbedtls_pk_context pk;
+            mbedtls_pk_init(&pk);
+            int rc = mbedtls_pk_parse_keyfile(&pk, priv, NULL, cmd_rng_cb, NULL);
+            printf("@SSHKEY mbedtls_parse rc=-0x%04X type=%d\n",
+                   rc < 0 ? (unsigned)(-rc) : 0U, (int)mbedtls_pk_get_type(&pk));
+            mbedtls_pk_free(&pk);
+        }
     } else if (strcasecmp(line, "streams") == 0) {
         g3k_state_lock();
         g3k_state_t *st = g3k_state_get();

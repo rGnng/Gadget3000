@@ -115,12 +115,36 @@ done:
     return res;
 }
 
+static bool is_broken_ec_pem(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    char hdr[40] = {0};
+    fread(hdr, 1, sizeof(hdr) - 1, fp);
+    fclose(fp);
+    /* Only heal legacy SEC1 EC PEM files rejected by mbedTLS (e.g. explicit curve params);
+     * never touch valid keys, encrypted keys, RSA/Ed25519 keys, or OpenSSH-format keys. */
+    if (strncmp(hdr, "-----BEGIN EC PRIVATE KEY-----", 30) != 0) return false;
+
+    mbedtls_pk_context pk;
+    mbedtls_pk_init(&pk);
+    int rc = mbedtls_pk_parse_keyfile(&pk, path, NULL, hw_rng_cb, NULL);
+    mbedtls_pk_free(&pk);
+    return (rc == MBEDTLS_ERR_PK_KEY_INVALID_FORMAT);
+}
+
 esp_err_t g3k_ssh_key_ensure_test_key(void)
 {
     if (!hal_sdcard_is_mounted()) return ESP_ERR_INVALID_STATE;
 
     mkdir(G3K_DIR_CONFIG, 0775);
     mkdir(G3K_DIR_SSH, 0775);
+
+    if (file_nonempty(G3K_SSH_PRIVKEY_PATH) && is_broken_ec_pem(G3K_SSH_PRIVKEY_PATH)) {
+        ESP_LOGW(TAG, "Legacy explicit-param EC key at %s rejected by mbedTLS; regenerating named_curve ECDSA-256 keypair",
+                 G3K_SSH_PRIVKEY_PATH);
+        return generate_ecdsa_p256_on_sd();
+    }
 
     /* Never overwrite if the user already has any SSH key on SD card */
     if (file_nonempty(G3K_SSH_PRIVKEY_PATH) ||

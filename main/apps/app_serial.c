@@ -1589,6 +1589,8 @@ void app_serial_destroy(void)
     hal_bt_serial_set_rx_cb(NULL, NULL);
     if (s_connected && s_trans == SER_TRANS_USB) {
         hal_usb_serial_close();
+    } else if (s_trans == SER_TRANS_BLE && s_ble_connecting && !s_connected) {
+        hal_bt_disconnect();
     }
     log_session_end();
     if (s_rx_mtx && xSemaphoreTake(s_rx_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {

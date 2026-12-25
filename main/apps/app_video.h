@@ -16,6 +16,7 @@ uint32_t app_video_get_fps(void);
 bool     app_video_is_fullscreen(void);
 bool     app_video_has_signal(void);
 void     app_video_get_timing(uint32_t *jpg_us, uint32_t *ppa_us);
+uint32_t app_video_get_dropped(void);
 
 #ifdef __cplusplus
 }

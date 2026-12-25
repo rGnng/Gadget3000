@@ -1,0 +1,288 @@
+#include "hal/hal_power.h"
+#include "core/sys_state.h"
+#include "app_config.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "bsp/esp-bsp.h"
+#include "driver/i2c_master.h"
+#include "esp_log.h"
+
+static const char *TAG = "hal_power";
+
+static i2c_master_dev_handle_t s_ina226_dev = NULL;
+static i2c_master_dev_handle_t s_rtc_dev    = NULL;
+static SemaphoreHandle_t       s_exp1_mtx   = NULL;
+
+/* INA226 registers (0x41) */
+#define INA226_REG_CONFIG    0x00
+#define INA226_REG_SHUNT_V   0x01
+#define INA226_REG_BUS_V     0x02
+
+/* Tab5 IO Expander 1 (0x44) charger control pins (from tab5tris board_power.cpp) */
+#define TAB5_CHG_ENABLE_PIN  IO_EXPANDER_PIN_NUM_7
+#define TAB5_CHG_STATUS_PIN  IO_EXPANDER_PIN_NUM_6
+#define TAB5_CHG_NORMAL_PIN  IO_EXPANDER_PIN_NUM_5
+#define TAB5_MIN_PACK_MV     5500
+#define TAB5_MAX_PACK_MV     9000
+
+/* RX8130CE registers (0x32) */
+#define RX8130_REG_SEC       0x10
+#define RX8130_REG_CTRL0     0x1E
+
+static uint8_t bcd2dec(uint8_t v) { return (uint8_t)(((v >> 4) * 10) + (v & 0x0F)); }
+static uint8_t dec2bcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+
+static esp_err_t i2c_read_reg(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t *buf, size_t len)
+{
+    if (!dev) return ESP_ERR_INVALID_STATE;
+    return i2c_master_transmit_receive(dev, &reg, 1, buf, len, 50);
+}
+
+static esp_err_t i2c_write_reg(i2c_master_dev_handle_t dev, uint8_t reg, const uint8_t *data, size_t len)
+{
+    if (!dev) return ESP_ERR_INVALID_STATE;
+    uint8_t tmp[16];
+    if (len + 1 > sizeof(tmp)) return ESP_ERR_INVALID_SIZE;
+    tmp[0] = reg;
+    memcpy(&tmp[1], data, len);
+    return i2c_master_transmit(dev, tmp, len + 1, 50);
+}
+
+static void charger_configure(bool enable)
+{
+    if (!s_exp1_mtx) return;
+    xSemaphoreTake(s_exp1_mtx, portMAX_DELAY);
+    esp_io_expander_handle_t io = bsp_io_expander1_init();
+    if (io) {
+        esp_io_expander_set_dir(io, TAB5_CHG_ENABLE_PIN, IO_EXPANDER_OUTPUT);
+        esp_io_expander_set_level(io, TAB5_CHG_ENABLE_PIN, 0);
+        esp_io_expander_set_output_mode(io, TAB5_CHG_ENABLE_PIN, IO_EXPANDER_OUTPUT_MODE_PUSH_PULL);
+
+        esp_io_expander_set_dir(io, TAB5_CHG_STATUS_PIN, IO_EXPANDER_INPUT);
+
+        esp_io_expander_set_dir(io, TAB5_CHG_NORMAL_PIN, IO_EXPANDER_OUTPUT);
+        esp_io_expander_set_level(io, TAB5_CHG_NORMAL_PIN, 1);
+        esp_io_expander_set_output_mode(io, TAB5_CHG_NORMAL_PIN, IO_EXPANDER_OUTPUT_MODE_PUSH_PULL);
+
+        if (enable) {
+            esp_io_expander_set_level(io, TAB5_CHG_ENABLE_PIN, 1);
+        }
+    }
+    xSemaphoreGive(s_exp1_mtx);
+}
+
+static void charger_set_paused(bool paused)
+{
+    if (!s_exp1_mtx) return;
+    xSemaphoreTake(s_exp1_mtx, portMAX_DELAY);
+    esp_io_expander_handle_t io = bsp_io_expander1_init();
+    if (io) {
+        esp_io_expander_set_level(io, TAB5_CHG_ENABLE_PIN, paused ? 0 : 1);
+    }
+    xSemaphoreGive(s_exp1_mtx);
+}
+
+/* Background battery monitor matching Tab5 NP-F550 charger/pack probe behavior */
+static void battery_monitor_task(void *arg)
+{
+    (void)arg;
+    int probe_in = 0;
+    bool pack_present = false;
+
+    while (1) {
+        if (!s_ina226_dev) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        if (probe_in <= 0) {
+            /* Pause charger briefly so unloaded connector voltage decays when pack is absent */
+            charger_set_paused(true);
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            uint8_t bus_raw[2] = {0};
+            int probe_mv = -1;
+            if (i2c_read_reg(s_ina226_dev, INA226_REG_BUS_V, bus_raw, 2) == ESP_OK) {
+                uint16_t bus_u16 = ((uint16_t)bus_raw[0] << 8) | bus_raw[1];
+                probe_mv = (int)bus_u16 * 5 / 4;
+            }
+            charger_set_paused(false);
+
+            pack_present = (probe_mv >= TAB5_MIN_PACK_MV && probe_mv <= TAB5_MAX_PACK_MV);
+            g3k_state_lock();
+            g3k_state_get()->battery.present = pack_present;
+            if (!pack_present) {
+                g3k_state_get()->battery.voltage_v = probe_mv > 0 ? (probe_mv / 1000.0f) : 0.0f;
+                g3k_state_get()->battery.current_ma = 0.0f;
+                g3k_state_get()->battery.percent = 0;
+                g3k_state_get()->battery.charging = false;
+            }
+            g3k_state_unlock();
+
+            probe_in = pack_present ? 30 : 15;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        probe_in--;
+        if (pack_present) {
+            hal_power_update_battery();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+esp_err_t hal_power_init(void)
+{
+    if (!s_exp1_mtx) s_exp1_mtx = xSemaphoreCreateMutex();
+
+    /* Mute onboard speaker Class-D amp on boot to eliminate idle noise floor */
+    bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+
+    /* Enable 500 mA battery charger cleanly via IO Expander 1 */
+    charger_configure(true);
+
+    i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
+    if (!bus) {
+        ESP_LOGW(TAG, "Internal I2C bus unavailable");
+        return ESP_FAIL;
+    }
+
+    /* Probe & attach INA226 (0x41) */
+    if (i2c_master_probe(bus, G3K_INA226_ADDR, 50) == ESP_OK) {
+        i2c_device_config_t cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = G3K_INA226_ADDR,
+            .scl_speed_hz = 100000,
+        };
+        if (i2c_master_bus_add_device(bus, &cfg, &s_ina226_dev) == ESP_OK) {
+            uint8_t init_cfg[2] = { 0x45, 0x27 };
+            i2c_write_reg(s_ina226_dev, INA226_REG_CONFIG, init_cfg, 2);
+            ESP_LOGI(TAG, "INA226 battery monitor attached at 0x%02X", G3K_INA226_ADDR);
+            xTaskCreate(battery_monitor_task, "g3k_bat", 3072, NULL, 3, NULL);
+        }
+    } else {
+        ESP_LOGW(TAG, "INA226 not detected at 0x%02X", G3K_INA226_ADDR);
+    }
+
+    /* Probe & attach RX8130CE RTC (0x32) */
+    if (i2c_master_probe(bus, G3K_RTC_RX8130_ADDR, 50) == ESP_OK) {
+        i2c_device_config_t cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = G3K_RTC_RX8130_ADDR,
+            .scl_speed_hz = 100000,
+        };
+        if (i2c_master_bus_add_device(bus, &cfg, &s_rtc_dev) == ESP_OK) {
+            ESP_LOGI(TAG, "RX8130CE RTC attached at 0x%02X", G3K_RTC_RX8130_ADDR);
+            struct tm rtc_tm = {0};
+            if (hal_rtc_read(&rtc_tm) == ESP_OK && rtc_tm.tm_year >= 120) {
+                time_t t = mktime(&rtc_tm);
+                struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
+                settimeofday(&tv, NULL);
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "RX8130CE RTC not detected at 0x%02X", G3K_RTC_RX8130_ADDR);
+    }
+
+    g3k_state_lock();
+    char tz[48];
+    snprintf(tz, sizeof(tz), "%s", g3k_state_get()->settings.timezone);
+    g3k_state_unlock();
+    hal_rtc_apply_timezone(tz);
+
+    return ESP_OK;
+}
+
+esp_err_t hal_power_update_battery(void)
+{
+    if (!s_ina226_dev) return ESP_ERR_NOT_FOUND;
+
+    uint8_t bus_raw[2] = {0}, shunt_raw[2] = {0};
+    if (i2c_read_reg(s_ina226_dev, INA226_REG_BUS_V, bus_raw, 2) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    i2c_read_reg(s_ina226_dev, INA226_REG_SHUNT_V, shunt_raw, 2);
+
+    uint16_t bus_u16 = ((uint16_t)bus_raw[0] << 8) | bus_raw[1];
+    int16_t shunt_i16 = (int16_t)(((uint16_t)shunt_raw[0] << 8) | shunt_raw[1]);
+
+    float voltage_v  = (bus_u16 * 5.0f / 4.0f) / 1000.0f;
+    float shunt_mv   = shunt_i16 * 0.0025f;
+    /* Negative shunt current flows into the NP-F550 pack (charging) */
+    float current_ma = -(shunt_mv / 0.005f);
+
+    int pct = (int)(((voltage_v - 6.20f) / (8.30f - 6.20f)) * 100.0f);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    g3k_state_lock();
+    g3k_state_t *s = g3k_state_get();
+    if (s->battery.present) {
+        s->battery.voltage_v  = voltage_v;
+        s->battery.current_ma = current_ma;
+        s->battery.percent    = pct;
+        s->battery.charging   = (shunt_i16 < -10);
+    }
+    g3k_state_unlock();
+
+    return ESP_OK;
+}
+
+esp_err_t hal_rtc_read(struct tm *out_tm)
+{
+    if (!s_rtc_dev || !out_tm) return ESP_ERR_INVALID_STATE;
+    uint8_t buf[7] = {0};
+    esp_err_t err = i2c_read_reg(s_rtc_dev, RX8130_REG_SEC, buf, sizeof(buf));
+    if (err != ESP_OK) return err;
+
+    memset(out_tm, 0, sizeof(*out_tm));
+    out_tm->tm_sec  = bcd2dec(buf[0] & 0x7F);
+    out_tm->tm_min  = bcd2dec(buf[1] & 0x7F);
+    out_tm->tm_hour = bcd2dec(buf[2] & 0x3F);
+    out_tm->tm_mday = bcd2dec(buf[4] & 0x3F);
+    out_tm->tm_mon  = bcd2dec(buf[5] & 0x1F) - 1;
+    out_tm->tm_year = bcd2dec(buf[6]) + 100;
+    return ESP_OK;
+}
+
+esp_err_t hal_rtc_write(const struct tm *tm_val)
+{
+    if (!tm_val) return ESP_ERR_INVALID_ARG;
+
+    struct tm copy = *tm_val;
+    time_t t = mktime(&copy);
+    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+
+    if (!s_rtc_dev) return ESP_OK;
+
+    uint8_t stop_bit = 0x40;
+    i2c_write_reg(s_rtc_dev, RX8130_REG_CTRL0, &stop_bit, 1);
+
+    uint8_t buf[7];
+    buf[0] = dec2bcd((uint8_t)tm_val->tm_sec);
+    buf[1] = dec2bcd((uint8_t)tm_val->tm_min);
+    buf[2] = dec2bcd((uint8_t)tm_val->tm_hour);
+    buf[3] = (uint8_t)(1U << (tm_val->tm_wday % 7));
+    buf[4] = dec2bcd((uint8_t)tm_val->tm_mday);
+    buf[5] = dec2bcd((uint8_t)(tm_val->tm_mon + 1));
+    buf[6] = dec2bcd((uint8_t)(tm_val->tm_year >= 100 ? tm_val->tm_year - 100 : 26));
+
+    esp_err_t err = i2c_write_reg(s_rtc_dev, RX8130_REG_SEC, buf, sizeof(buf));
+
+    uint8_t zero = 0x00;
+    i2c_write_reg(s_rtc_dev, RX8130_REG_CTRL0, &zero, 1);
+    return err;
+}
+
+void hal_rtc_apply_timezone(const char *posix_tz)
+{
+    if (!posix_tz || !posix_tz[0]) posix_tz = "UTC0";
+    setenv("TZ", posix_tz, 1);
+    tzset();
+}

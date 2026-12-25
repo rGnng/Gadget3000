@@ -1,0 +1,386 @@
+#include "hal/hal_audio.h"
+#include "core/sys_state.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "bsp/esp-bsp.h"
+#include "esp_codec_dev.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+
+static const char *TAG = "hal_audio";
+
+#define AUDIO_SR             48000
+#define AUDIO_BLOCK_FRAMES   192   /* 4 ms blocks at 48 kHz -> crisp latency */
+#define HEADPHONE_DETECT_PIN IO_EXPANDER_PIN_NUM_7
+#define JACK_POLL_US         15000 /* 15 ms */
+#define SPEAKER_DEBOUNCE_US  100000
+#define SPEAKER_IDLE_SLEEP_US 2500000 /* Auto-mute Class-D amp after 2.5s idle -> 0 noise floor */
+#define MAX_VOICES           4
+
+typedef struct {
+    int16_t *samples;
+    uint32_t count;
+} sfx_clip_t;
+
+typedef struct {
+    const int16_t *samples;
+    uint32_t       count;
+    uint32_t       pos;
+} voice_t;
+
+static sfx_clip_t s_clips[HAL_SFX_COUNT];
+static QueueHandle_t s_sfx_q = NULL;
+
+static volatile bool s_enabled = true;
+static volatile int  s_volume  = 40;
+static volatile bool s_hp_plugged = false;
+
+/* Map 0..100 UI volume cleanly to ES8388 hardware volume (low noise floor at modest levels) */
+static int map_es8388_vol(int pct)
+{
+    if (pct <= 0) return 0;
+    if (pct > 100) pct = 100;
+    /* 1..100% -> 24..82 on ES8388 (avoids analog hiss & harsh clipping at top) */
+    return 24 + (pct * 58) / 100;
+}
+
+/* Map 0..100 UI volume to fine PCM amplitude scale (0..256) */
+static int map_pcm_scale(int pct)
+{
+    if (pct <= 0) return 0;
+    if (pct > 100) pct = 100;
+    /* Smooth perceptual taper */
+    return 48 + (pct * 208) / 100;
+}
+
+static void synth_all_clips(void)
+{
+    const float two_pi = 6.28318530718f;
+
+    /* 1. HAL_SFX_NAV: 12 ms crisp mechanical wood/glass tick */
+    {
+        uint32_t n = (AUDIO_SR * 12) / 1000;
+        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            for (uint32_t i = 0; i < n; i++) {
+                float t = (float)i / AUDIO_SR;
+                float env = expf(-t * 420.0f);
+                if (i < 24) env *= (float)i / 24.0f;
+                float s = 0.65f * sinf(two_pi * 1450.0f * t) + 0.35f * sinf(two_pi * 2900.0f * t);
+                b[i] = (int16_t)(s * env * 13500.0f);
+            }
+            s_clips[HAL_SFX_NAV] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 2. HAL_SFX_CONFIRM: 34 ms crisp ascending two-tone chime */
+    {
+        uint32_t n = (AUDIO_SR * 34) / 1000;
+        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            uint32_t split = n / 2;
+            for (uint32_t i = 0; i < n; i++) {
+                float t = (float)i / AUDIO_SR;
+                float freq = (i < split) ? 980.0f : 1470.0f;
+                float lt = (i < split) ? t : (float)(i - split) / AUDIO_SR;
+                float env = expf(-lt * 130.0f);
+                if (i < 48) env *= (float)i / 48.0f;
+                if (n - 1 - i < 96) env *= (float)(n - 1 - i) / 96.0f;
+                float s = sinf(two_pi * freq * t);
+                b[i] = (int16_t)(s * env * 15000.0f);
+            }
+            s_clips[HAL_SFX_CONFIRM] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 3. HAL_SFX_BACK: 26 ms soft descending tick */
+    {
+        uint32_t n = (AUDIO_SR * 26) / 1000;
+        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            float phase = 0.0f;
+            for (uint32_t i = 0; i < n; i++) {
+                float frac = (float)i / (float)n;
+                float freq = 820.0f - 280.0f * frac;
+                phase += two_pi * freq / AUDIO_SR;
+                float env = expf(-frac * 3.8f);
+                if (i < 40) env *= (float)i / 40.0f;
+                if (n - 1 - i < 80) env *= (float)(n - 1 - i) / 80.0f;
+                b[i] = (int16_t)(sinf(phase) * env * 13500.0f);
+            }
+            s_clips[HAL_SFX_BACK] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 4. HAL_SFX_MENU: 18 ms clean ping */
+    {
+        uint32_t n = (AUDIO_SR * 18) / 1000;
+        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            for (uint32_t i = 0; i < n; i++) {
+                float t = (float)i / AUDIO_SR;
+                float env = expf(-t * 240.0f);
+                if (i < 32) env *= (float)i / 32.0f;
+                b[i] = (int16_t)(sinf(two_pi * 1180.0f * t) * env * 14000.0f);
+            }
+            s_clips[HAL_SFX_MENU] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 5. HAL_SFX_SHUTTER: 40 ms crisp two-stage mechanical shutter click */
+    {
+        uint32_t n = (AUDIO_SR * 40) / 1000;
+        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            uint32_t rng = 0x13579BDFu;
+            float lp = 0.0f;
+            for (uint32_t i = 0; i < n; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                float noise = ((float)(int32_t)(rng >> 16) / 32768.0f) - 0.5f;
+                lp = lp * 0.65f + noise * 0.35f;
+                float t_ms = (float)i * 1000.0f / AUDIO_SR;
+                float env = 0.0f;
+                if (t_ms < 8.0f) {
+                    env = expf(-t_ms * 0.65f);
+                } else if (t_ms >= 14.0f && t_ms < 26.0f) {
+                    env = 0.65f * expf(-(t_ms - 14.0f) * 0.55f);
+                }
+                float click = lp * 1.4f + 0.35f * sinf(two_pi * 1800.0f * (t_ms / 1000.0f));
+                int32_t v = (int32_t)(click * env * 16000.0f);
+                if (v > 28000) v = 28000;
+                if (v < -28000) v = -28000;
+                b[i] = (int16_t)v;
+            }
+            s_clips[HAL_SFX_SHUTTER] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 6. HAL_SFX_ERROR: 52 ms muted low double-thud */
+    {
+        uint32_t n = (AUDIO_SR * 52) / 1000;
+        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            for (uint32_t i = 0; i < n; i++) {
+                float t_ms = (float)i * 1000.0f / AUDIO_SR;
+                float env = 0.0f;
+                if (t_ms < 18.0f) env = expf(-t_ms * 0.18f);
+                else if (t_ms >= 26.0f) env = 0.85f * expf(-(t_ms - 26.0f) * 0.18f);
+                if (i < 48) env *= (float)i / 48.0f;
+                if (n - 1 - i < 80) env *= (float)(n - 1 - i) / 80.0f;
+                b[i] = (int16_t)(sinf(two_pi * 240.0f * (t_ms / 1000.0f)) * env * 14500.0f);
+            }
+            s_clips[HAL_SFX_ERROR] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+}
+
+static void audio_task(void *arg)
+{
+    (void)arg;
+    esp_codec_dev_handle_t codec = bsp_audio_codec_speaker_init();
+    if (!codec) {
+        ESP_LOGW(TAG, "ES8388 codec init failed");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* Immediately mute Class-D speaker amp before first PCM write (prevents boot pop / hiss) */
+    bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+
+    esp_codec_dev_sample_info_t fmt = {
+        .sample_rate = AUDIO_SR,
+        .channel = 2,
+        .bits_per_sample = 16,
+    };
+    if (esp_codec_dev_open(codec, &fmt) != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "Codec open failed");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    esp_io_expander_handle_t exp0 = bsp_io_expander_init();
+    if (exp0) {
+        esp_io_expander_set_dir(exp0, HEADPHONE_DETECT_PIN, IO_EXPANDER_INPUT);
+        esp_io_expander_set_pullupdown(exp0, HEADPHONE_DETECT_PIN, IO_EXPANDER_PULL_NONE);
+    }
+
+    int applied_vol = -1;
+    bool codec_muted = false;
+    int speaker_on = 0; /* 0 = off, 1 = on */
+    int last_jack = -1;
+    int64_t next_jack_poll = 0;
+    int64_t unplugged_since = 0;
+    int64_t jack_mute_until = 0;
+    int64_t last_active_us  = 0;
+
+    voice_t voices[MAX_VOICES];
+    memset(voices, 0, sizeof(voices));
+    int16_t out[AUDIO_BLOCK_FRAMES * 2];
+
+    /* Start muted until a sound plays */
+    esp_codec_dev_set_out_mute(codec, true);
+    codec_muted = true;
+
+    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz, jack-switch + idle amp mute)");
+
+    while (1) {
+        int64_t now = esp_timer_get_time();
+
+        /* 1. Poll 3.5 mm headphone jack (IO Expander 0 PIN 7) */
+        if (exp0 && now >= next_jack_poll) {
+            next_jack_poll = now + JACK_POLL_US;
+            uint32_t pins = 0;
+            if (esp_io_expander_get_level(exp0, HEADPHONE_DETECT_PIN, &pins) == ESP_OK) {
+                bool plugged = (pins & HEADPHONE_DETECT_PIN) != 0;
+                s_hp_plugged = plugged;
+                int jstate = plugged ? 1 : 0;
+                if (jstate != last_jack) {
+                    last_jack = jstate;
+                    ESP_LOGI(TAG, "3.5mm jack %s", plugged ? "plugged in" : "unplugged");
+                    if (plugged) {
+                        unplugged_since = 0;
+                        /* Briefly mute DAC while cutting speaker amp to avoid pop */
+                        if (speaker_on) {
+                            esp_codec_dev_set_out_mute(codec, true);
+                            codec_muted = true;
+                            jack_mute_until = now + SPEAKER_DEBOUNCE_US;
+                            esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
+                            speaker_on = 0;
+                        }
+                    } else {
+                        unplugged_since = now;
+                    }
+                }
+            }
+        }
+
+        /* 2. Dequeue incoming UI sound requests */
+        hal_sfx_t req;
+        bool new_sound = false;
+        while (xQueueReceive(s_sfx_q, &req, 0) == pdTRUE) {
+            if (!s_enabled || s_volume <= 0) continue;
+            if (req >= HAL_SFX_COUNT || !s_clips[req].samples) continue;
+            int slot = 0;
+            for (int v = 0; v < MAX_VOICES; v++) {
+                if (voices[v].pos >= voices[v].count) { slot = v; break; }
+            }
+            voices[slot].samples = s_clips[req].samples;
+            voices[slot].count   = s_clips[req].count;
+            voices[slot].pos     = 0;
+            last_active_us = now;
+            new_sound = true;
+        }
+
+        /* 3. Determine active voices & hardware mute / amp state */
+        bool any_active = false;
+        for (int v = 0; v < MAX_VOICES; v++) {
+            if (voices[v].pos < voices[v].count) { any_active = true; break; }
+        }
+        if (any_active) last_active_us = now;
+
+        bool audio_allowed = s_enabled && (s_volume > 0);
+        bool keep_awake = audio_allowed && (any_active || (last_active_us > 0 && (now - last_active_us) < SPEAKER_IDLE_SLEEP_US));
+
+        /* Update ES8388 hardware volume when changed */
+        int target_vol = audio_allowed ? map_es8388_vol(s_volume) : 0;
+        if (target_vol != applied_vol) {
+            if (esp_codec_dev_set_out_vol(codec, target_vol) == ESP_CODEC_DEV_OK) {
+                applied_vol = target_vol;
+            }
+        }
+
+        /* Manage speaker Class-D amp: OFF when headphones plugged, audio disabled, or idle > 2.5s */
+        bool can_speaker = keep_awake && !s_hp_plugged &&
+                           (unplugged_since == 0 || (now - unplugged_since) >= SPEAKER_DEBOUNCE_US);
+        int want_speaker = can_speaker ? 1 : 0;
+        if (exp0 && want_speaker != speaker_on) {
+            esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, want_speaker);
+            speaker_on = want_speaker;
+            if (want_speaker && new_sound) {
+                /* Write 12 ms of silence while Class-D amp wakes smoothly */
+                memset(out, 0, sizeof(out));
+                for (int k = 0; k < 3; k++) {
+                    esp_codec_dev_write(codec, out, sizeof(out));
+                }
+            }
+        }
+
+        /* Manage codec DAC mute */
+        bool want_mute = !keep_awake || (jack_mute_until && now < jack_mute_until);
+        if (jack_mute_until && now >= jack_mute_until) jack_mute_until = 0;
+        if (want_mute != codec_muted) {
+            if (esp_codec_dev_set_out_mute(codec, want_mute) == ESP_CODEC_DEV_OK) {
+                codec_muted = want_mute;
+            }
+        }
+
+        /* 4. Mix active voices or sleep cleanly when idle */
+        if (any_active && !want_mute) {
+            int scale = map_pcm_scale(s_volume);
+            for (int i = 0; i < AUDIO_BLOCK_FRAMES; i++) {
+                int32_t acc = 0;
+                for (int v = 0; v < MAX_VOICES; v++) {
+                    if (voices[v].pos < voices[v].count) {
+                        acc += voices[v].samples[voices[v].pos++];
+                    }
+                }
+                acc = (acc * scale) >> 8;
+                if (acc > 32767) acc = 32767;
+                if (acc < -32768) acc = -32768;
+                out[i * 2]     = (int16_t)acc;
+                out[i * 2 + 1] = (int16_t)acc;
+            }
+            esp_codec_dev_write(codec, out, sizeof(out));
+        } else if (keep_awake) {
+            /* Write silence while keeping low-latency window open */
+            memset(out, 0, sizeof(out));
+            esp_codec_dev_write(codec, out, sizeof(out));
+        } else {
+            /* Fully muted & amp off -> sleep cleanly with zero CPU / zero noise */
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
+    }
+}
+
+esp_err_t hal_audio_init(void)
+{
+    g3k_state_lock();
+    s_enabled = g3k_state_get()->settings.sound_enabled;
+    s_volume  = g3k_state_get()->settings.sound_volume;
+    g3k_state_unlock();
+
+    synth_all_clips();
+    s_sfx_q = xQueueCreate(16, sizeof(hal_sfx_t));
+    if (!s_sfx_q) return ESP_ERR_NO_MEM;
+
+    if (xTaskCreatePinnedToCore(audio_task, "g3k_audio", 4096, NULL, 6, NULL, 0) != pdPASS) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+void hal_audio_play(hal_sfx_t sfx)
+{
+    if (!s_sfx_q || !s_enabled || s_volume <= 0) return;
+    if (sfx >= HAL_SFX_COUNT) return;
+    xQueueSend(s_sfx_q, &sfx, 0);
+}
+
+void hal_audio_apply_settings(bool enabled, int volume_pct)
+{
+    if (volume_pct < 0) volume_pct = 0;
+    if (volume_pct > 100) volume_pct = 100;
+    s_enabled = enabled;
+    s_volume  = volume_pct;
+}
+
+bool hal_audio_headphones_connected(void)
+{
+    return s_hp_plugged;
+}

@@ -1,0 +1,2542 @@
+#include "ui/ui_launcher.h"
+#include "ui/ui_shell.h"
+#include "apps/app_markdown.h"
+#include "apps/app_serial.h"
+#include "apps/app_ssh.h"
+#include "apps/app_uvc.h"
+#include "apps/app_files.h"
+#include "apps/app_video.h"
+#include "apps/app_settings.h"
+#include "core/fonts.h"
+#include "core/ime.h"
+#include "core/ssh_key.h"
+#include "core/theme.h"
+#include "core/sys_state.h"
+#include "hal/hal_input.h"
+#include "hal/hal_audio.h"
+#include "hal/hal_bt.h"
+#include "hal/hal_sdcard.h"
+#include "hal/hal_launcher.h"
+#include "app_config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include "esp_system.h"
+
+typedef struct {
+    g3k_app_id_t id;
+    const char  *num;
+    const char  *title;
+    const char  *hdr;
+} launcher_item_t;
+
+static const launcher_item_t s_items[] = {
+    { G3K_APP_MARKDOWN, "1", "Markdown & Tables", "MARKDOWN & TABLES" },
+    { G3K_APP_SERIAL,   "2", "Serial Console",    "SERIAL CONSOLE" },
+    { G3K_APP_SSH,      "3", "Secure Shell",      "SECURE SHELL" },
+    { G3K_APP_UVC,      "4", "UVC Capture",       "UVC CAPTURE" },
+    { G3K_APP_FILES,    "5", "File Manager",      "FILE MANAGER" },
+    { G3K_APP_VIDEO,    "6", "Media Streaming",   "MEDIA STREAMING" },
+    { G3K_APP_SETTINGS, "9", "Settings",          "SETTINGS" },
+};
+
+#define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
+#define MAX_SUB_ITEMS  24
+
+#define L_BLE_UUID_FFE1   "0000ffe1-0000-1000-8000-00805f9b34fb"
+#define L_BLE_UUID_FFF6   "0000fff6-0000-1000-8000-00805f9b34fb"
+#define L_BLE_UUID_NUS_RX "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+#define L_BLE_UUID_NUS_TX "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+
+static const uint32_t s_ser_bauds[]  = { 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600 };
+static const char    *s_ser_eols[]   = { "CR", "CRLF", "LF", "None" };
+static const char    *s_ssh_terms[]  = { "dumb", "vt100", "xterm" };
+static const uint16_t s_ssh_kas[]    = { 0, 15, 30, 60, 120 };
+static const uint16_t s_ssh_tos[]    = { 5, 10, 15, 30, 60 };
+
+typedef enum {
+    SUB_ACT_MD_NEW_TABLE = 0,
+    SUB_ACT_MD_NEW_DOC,
+    SUB_ACT_MD_OPEN_DIR,
+    SUB_ACT_MD_OPEN_FILE,
+    SUB_ACT_SER_USB,
+    SUB_ACT_SER_BLE,
+    SUB_ACT_SER_LOGS,
+    SUB_ACT_SER_SET_BAUD,
+    SUB_ACT_SER_SET_LIVE,
+    SUB_ACT_SER_SET_EOL,
+    SUB_ACT_SER_SET_BLE_PROF,
+    SUB_ACT_SER_SET_BLE_RX,
+    SUB_ACT_SER_SET_BLE_TX,
+    SUB_ACT_SSH_NEW,
+    SUB_ACT_SSH_HOST,
+    SUB_ACT_SSH_PUBKEY,
+    SUB_ACT_SSH_SET_LIVE,
+    SUB_ACT_SSH_SET_TERM,
+    SUB_ACT_SSH_SET_KA,
+    SUB_ACT_SSH_SET_TO,
+    SUB_ACT_UVC_RES,
+    SUB_ACT_UVC_DCIM,
+    SUB_ACT_FILES_DIR,
+    SUB_ACT_VID_NEW,
+    SUB_ACT_VID_STREAM,
+    SUB_ACT_SET_TAB,
+} sub_act_t;
+
+typedef enum {
+    EDIT_FIELD_NONE = 0,
+    EDIT_FIELD_BLE_RX,
+    EDIT_FIELD_BLE_TX,
+} edit_field_t;
+
+static lv_obj_t    *s_edit_scrim = NULL;
+static lv_obj_t    *s_edit_ta    = NULL;
+static edit_field_t s_edit_field = EDIT_FIELD_NONE;
+
+/* SSH New/Edit Host modal state */
+static lv_obj_t    *s_host_scrim    = NULL;
+static lv_obj_t    *s_host_tas[5];  /* 0:Name, 1:Host, 2:Port, 3:User, 4:Pass */
+static int          s_host_focus    = 0;
+static int          s_host_edit_idx = -1; /* -1=New, >=0=Edit existing */
+
+/* SSH Delete Host confirmation modal state */
+static lv_obj_t    *s_del_scrim     = NULL;
+static lv_obj_t    *s_del_list      = NULL;
+static int          s_del_idx       = 0; /* 0:Delete, 1:Cancel */
+static int          s_del_host_idx  = -1;
+
+/* SSH Public Key modal state */
+static lv_obj_t    *s_pub_scrim     = NULL;
+
+/* Media Stream New/Edit modal state */
+static lv_obj_t    *s_vid_scrim     = NULL;
+static lv_obj_t    *s_vid_tas[2];   /* 0:Name, 1:URL */
+static lv_obj_t    *s_vid_codec_box = NULL;
+static lv_obj_t    *s_vid_codec_lbl = NULL;
+static int          s_vid_focus     = 0; /* 0:Name, 1:URL, 2:Codec */
+static uint8_t      s_vid_codec     = 0; /* 0:Auto, 1:MJPEG, 2:JPEG, 3:H.264 */
+static int          s_vid_edit_idx  = -1;
+
+/* Media Stream Delete confirmation modal state */
+static lv_obj_t    *s_vdel_scrim    = NULL;
+static lv_obj_t    *s_vdel_list     = NULL;
+static int          s_vdel_idx      = 0; /* 0:Delete, 1:Cancel */
+static int          s_vdel_st_idx   = -1;
+
+static void fmt_short_uuid(const char *u, char *out, size_t sz)
+{
+    if (!u || !u[0]) { snprintf(out, sz, "FFE1"); return; }
+    size_t n = strlen(u);
+    if (n == 36 && strncasecmp(u, "0000", 4) == 0 &&
+        strcasecmp(u + 8, "-0000-1000-8000-00805f9b34fb") == 0) {
+        char s4[5] = { (char)toupper((unsigned char)u[4]), (char)toupper((unsigned char)u[5]),
+                       (char)toupper((unsigned char)u[6]), (char)toupper((unsigned char)u[7]), '\0' };
+        snprintf(out, sz, "0x%s", s4);
+    } else if (n <= 12) {
+        snprintf(out, sz, "%s", u);
+    } else {
+        snprintf(out, sz, "%.8s...", u);
+    }
+}
+
+static int ble_prof_idx(const char *rx, const char *tx)
+{
+    if ((strcasecmp(rx, L_BLE_UUID_FFE1) == 0 || strcasecmp(rx, "ffe1") == 0) &&
+        (strcasecmp(tx, L_BLE_UUID_FFE1) == 0 || strcasecmp(tx, "ffe1") == 0)) return 0;
+    if ((strcasecmp(rx, L_BLE_UUID_FFF6) == 0 || strcasecmp(rx, "fff6") == 0) &&
+        (strcasecmp(tx, L_BLE_UUID_FFF6) == 0 || strcasecmp(tx, "fff6") == 0)) return 1;
+    if (strcasecmp(rx, L_BLE_UUID_NUS_RX) == 0 && strcasecmp(tx, L_BLE_UUID_NUS_TX) == 0) return 2;
+    return 3;
+}
+
+typedef struct {
+    const char *section;
+    char        shortcut;   /* 'q','w','e','r','t' for RECENT; '1'..'9','0' for fixed actions */
+    char        label[64];
+    char        right[48];
+    sub_act_t   act;
+    int         param;
+    char        path[160];
+} sub_item_t;
+
+typedef struct {
+    char   name[64];
+    char   full[160];
+    time_t mtime;
+} recent_file_t;
+
+static int cmp_recent_desc(const void *a, const void *b)
+{
+    const recent_file_t *ra = (const recent_file_t *)a;
+    const recent_file_t *rb = (const recent_file_t *)b;
+    if (rb->mtime > ra->mtime) return 1;
+    if (rb->mtime < ra->mtime) return -1;
+    return strcmp(ra->name, rb->name);
+}
+
+static int        s_sel           = 0;
+static bool       s_right_focused = false;
+static int        s_sub_idx       = 0;
+static size_t     s_sub_count     = 0;
+static sub_item_t s_sub_items[MAX_SUB_ITEMS];
+static bool       s_md_has_recent = false;
+static bool       s_ssh_has_hosts = false;
+static bool       s_vid_has_streams = false;
+static int        s_last_hint_mode = -1;
+
+static void update_launcher_hints(void);
+
+static lv_obj_t *s_rows[LAUNCHER_COUNT];
+static lv_obj_t *s_keys[LAUNCHER_COUNT];
+static lv_obj_t *s_titles[LAUNCHER_COUNT];
+static lv_obj_t *s_right_list    = NULL;
+static lv_obj_t *s_sub_rows[MAX_SUB_ITEMS];
+static lv_obj_t *s_sub_keys[MAX_SUB_ITEMS];
+static lv_obj_t *s_sub_lbls[MAX_SUB_ITEMS];
+static lv_obj_t *s_sub_rights[MAX_SUB_ITEMS];
+
+static void add_sub(const char *section, char shortcut, const char *label, const char *right,
+                    sub_act_t act, int param, const char *path)
+{
+    if (s_sub_count >= MAX_SUB_ITEMS) return;
+    sub_item_t *it = &s_sub_items[s_sub_count++];
+    memset(it, 0, sizeof(*it));
+    it->section  = section;
+    it->shortcut = shortcut;
+    snprintf(it->label, sizeof(it->label), "%s", label ? label : "");
+    snprintf(it->right, sizeof(it->right), "%s", right ? right : "");
+    it->act   = act;
+    it->param = param;
+    if (path) snprintf(it->path, sizeof(it->path), "%s", path);
+}
+
+static void build_sub_items(g3k_app_id_t app_id)
+{
+    static const char s_hist_keys[5] = { 'q', 'w', 'e', 'r', 't' };
+    s_sub_count = 0;
+    s_md_has_recent   = false;
+    s_ssh_has_hosts   = false;
+    s_vid_has_streams = false;
+
+    switch (app_id) {
+    case G3K_APP_MARKDOWN: {
+        /* Top section: RECENT files sorted newest-first -> shortcuts q w e r t */
+        if (hal_sdcard_is_mounted()) {
+            recent_file_t *rf = calloc(16, sizeof(recent_file_t));
+            if (rf) {
+                size_t rn = 0;
+                DIR *d = opendir(G3K_DIR_NOTES);
+                if (d) {
+                    struct dirent *ent;
+                    while ((ent = readdir(d)) != NULL && rn < 16) {
+                        if (ent->d_name[0] == '.') continue;
+                        snprintf(rf[rn].name, sizeof(rf[rn].name), "%.63s", ent->d_name);
+                        snprintf(rf[rn].full, sizeof(rf[rn].full), "%s/%.120s", G3K_DIR_NOTES, ent->d_name);
+                        struct stat st;
+                        if (stat(rf[rn].full, &st) == 0 && S_ISREG(st.st_mode)) {
+                            rf[rn].mtime = st.st_mtime;
+                            rn++;
+                        }
+                    }
+                    closedir(d);
+                }
+                if (rn > 1) qsort(rf, rn, sizeof(recent_file_t), cmp_recent_desc);
+                size_t limit = rn < 5 ? rn : 5;
+                for (size_t i = 0; i < limit; i++) {
+                    add_sub("RECENT", s_hist_keys[i], rf[i].name, "", SUB_ACT_MD_OPEN_FILE, 0, rf[i].full);
+                }
+                s_md_has_recent = (limit > 0);
+                free(rf);
+            }
+        }
+        /* Bottom section: FILE fixed actions -> shortcuts 1 2 3 */
+        add_sub("FILE", '1', "New Table",    "", SUB_ACT_MD_NEW_TABLE, 0, NULL);
+        add_sub("FILE", '2', "New Markdown", "", SUB_ACT_MD_NEW_DOC,   0, NULL);
+        add_sub("FILE", '3', "Open File",    "", SUB_ACT_MD_OPEN_DIR,  0, G3K_DIR_NOTES);
+        break;
+    }
+
+    case G3K_APP_SERIAL: {
+        g3k_state_lock();
+        g3k_sys_settings_t st = g3k_state_get()->settings;
+        g3k_state_unlock();
+
+        char usb_r[24], baud_r[24], rx_r[24], tx_r[24], ble_r[48];
+        snprintf(usb_r, sizeof(usb_r), "%lu 8N1", (unsigned long)st.serial_baud);
+        snprintf(baud_r, sizeof(baud_r), "%lu", (unsigned long)st.serial_baud);
+        fmt_short_uuid(st.serial_ble_rx, rx_r, sizeof(rx_r));
+        fmt_short_uuid(st.serial_ble_tx, tx_r, sizeof(tx_r));
+        int bp = ble_prof_idx(st.serial_ble_rx, st.serial_ble_tx);
+        const char *bp_name = (bp == 0) ? "HM-10 (FFE1)" : (bp == 1) ? "BT580 (FFF6)" : (bp == 2) ? "Nordic (NUS)" : "Custom";
+        if (st.serial_ble_name[0]) snprintf(ble_r, sizeof(ble_r), "%.30s", st.serial_ble_name);
+        else                       snprintf(ble_r, sizeof(ble_r), "%s", bp == 2 ? "NUS" : rx_r);
+
+        add_sub("CONNECT",    '1', "USB Serial",  usb_r,                                   SUB_ACT_SER_USB,          0, NULL);
+        add_sub("CONNECT",    '2', "BLE Serial",  ble_r,                                   SUB_ACT_SER_BLE,          0, NULL);
+        add_sub("CONNECT",    '3', "Open Logs",   "/Logs",                                 SUB_ACT_SER_LOGS,         0, G3K_DIR_LOGS);
+        add_sub("SETTINGS",    0,  "Send Mode",   st.serial_live ? "Live" : "Line",        SUB_ACT_SER_SET_LIVE,     0, NULL);
+        add_sub("SETTINGS",    0,  "Line Ending", s_ser_eols[st.serial_eol <= 3 ? st.serial_eol : 1], SUB_ACT_SER_SET_EOL, 0, NULL);
+        add_sub("USB SERIAL",  0,  "Baud Rate",   baud_r,                                  SUB_ACT_SER_SET_BAUD,     0, NULL);
+        add_sub("BLE SERIAL",  0,  "BLE Profile", bp_name,                                 SUB_ACT_SER_SET_BLE_PROF, 0, NULL);
+        add_sub("BLE SERIAL",  0,  "BLE RX UUID", rx_r,                                    SUB_ACT_SER_SET_BLE_RX,   0, NULL);
+        add_sub("BLE SERIAL",  0,  "BLE TX UUID", tx_r,                                    SUB_ACT_SER_SET_BLE_TX,   0, NULL);
+        break;
+    }
+
+    case G3K_APP_SSH: {
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        size_t n = st->ssh_host_count;
+        if (n > G3K_MAX_SSH_HOSTS) n = G3K_MAX_SSH_HOSTS;
+        for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 6; i++) {
+            char dst[48];
+            if (st->ssh_hosts[i].user[0]) {
+                snprintf(dst, sizeof(dst), "%.14s@%.22s:%u",
+                         st->ssh_hosts[i].user, st->ssh_hosts[i].host, (unsigned)st->ssh_hosts[i].port);
+            } else {
+                snprintf(dst, sizeof(dst), "%.38s:%u",
+                         st->ssh_hosts[i].host, (unsigned)st->ssh_hosts[i].port);
+            }
+            const char *nm = st->ssh_hosts[i].name[0] ? st->ssh_hosts[i].name : st->ssh_hosts[i].host;
+            char sc = (i < 5) ? s_hist_keys[i] : 0;
+            add_sub("HOSTS", sc, nm, dst, SUB_ACT_SSH_HOST, (int)i, NULL);
+        }
+        s_ssh_has_hosts = (n > 0);
+        bool     ssh_live = st->settings.ssh_live;
+        uint8_t  term_t   = st->settings.ssh_term_type < 3 ? st->settings.ssh_term_type : 0;
+        uint16_t ka       = st->settings.ssh_keepalive;
+        uint16_t to       = st->settings.ssh_timeout ? st->settings.ssh_timeout : 10;
+        g3k_state_unlock();
+
+        char ka_r[16], to_r[16];
+        if (ka == 0) snprintf(ka_r, sizeof(ka_r), "Off");
+        else         snprintf(ka_r, sizeof(ka_r), "%us", (unsigned)ka);
+        snprintf(to_r, sizeof(to_r), "%us", (unsigned)to);
+
+        add_sub("CONNECTION", 'N', "New Host",       "+",                        SUB_ACT_SSH_NEW,      -1, NULL);
+        add_sub("SETTINGS",    0,  "Send Mode",      ssh_live ? "Live" : "Line", SUB_ACT_SSH_SET_LIVE,  0, NULL);
+        add_sub("SETTINGS",    0,  "SSH Public Key", g3k_ssh_key_type_label(),   SUB_ACT_SSH_PUBKEY,    0, NULL);
+        add_sub("SETTINGS",    0,  "Terminal",       s_ssh_terms[term_t],        SUB_ACT_SSH_SET_TERM,  0, NULL);
+        add_sub("SETTINGS",    0,  "Keepalive",      ka_r,                       SUB_ACT_SSH_SET_KA,    0, NULL);
+        add_sub("SETTINGS",    0,  "Timeout",        to_r,                       SUB_ACT_SSH_SET_TO,    0, NULL);
+        break;
+    }
+
+    case G3K_APP_UVC:
+        add_sub("CAPTURE", '1', "Start 640x480",  "MJPEG", SUB_ACT_UVC_RES,  0, NULL);
+        add_sub("CAPTURE", '2', "Start 800x600",  "MJPEG", SUB_ACT_UVC_RES,  1, NULL);
+        add_sub("CAPTURE", '3', "Start 1280x720", "MJPEG", SUB_ACT_UVC_RES,  2, NULL);
+        add_sub("FILE",    '4', "Open Photos",    "/DCIM", SUB_ACT_UVC_DCIM, 0, G3K_DIR_DCIM);
+        break;
+
+    case G3K_APP_FILES:
+        add_sub("LOCATIONS", '1', "/sdcard",            "Root",   SUB_ACT_FILES_DIR, 0, G3K_SD_MOUNT);
+        add_sub("LOCATIONS", '2', "/sdcard/Notes",      "Notes",  SUB_ACT_FILES_DIR, 0, G3K_DIR_NOTES);
+        add_sub("LOCATIONS", '3', "/sdcard/DCIM",       "Photos", SUB_ACT_FILES_DIR, 0, G3K_DIR_DCIM);
+        add_sub("LOCATIONS", '4', "/sdcard/Logs",       "Logs",   SUB_ACT_FILES_DIR, 0, G3K_DIR_LOGS);
+        add_sub("LOCATIONS", '5', "/sdcard/Gadget3000", "Config", SUB_ACT_FILES_DIR, 0, G3K_DIR_CONFIG);
+        break;
+
+    case G3K_APP_VIDEO: {
+        static const char *cnames[] = { "AUTO", "MJPEG", "JPEG", "H.264" };
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        size_t n = st->stream_count;
+        if (n > G3K_MAX_STREAMS) n = G3K_MAX_STREAMS;
+        for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 2; i++) {
+            const char *nm = st->streams[i].name[0] ? st->streams[i].name : "Stream";
+            const char *cn = cnames[st->streams[i].codec < 4 ? st->streams[i].codec : 0];
+            char sc = (i < 5) ? s_hist_keys[i] : 0;
+            add_sub("STREAMS", sc, nm, cn, SUB_ACT_VID_STREAM, (int)i, NULL);
+        }
+        s_vid_has_streams = (n > 0);
+        g3k_state_unlock();
+        add_sub("STREAM", 'N', "New Stream", "+", SUB_ACT_VID_NEW, -1, NULL);
+        break;
+    }
+
+    case G3K_APP_SETTINGS: {
+        static const char *cats[] = {
+            "Network", "Date & Time", "Display", "Sound", "USB & Peripherals",
+            "Language", "SD Card", "Nextcloud", "Bluetooth", "About"
+        };
+        static const char s_set_keys[10] = { '1','2','3','4','5','6','7','8','9','0' };
+        for (int i = 0; i < 10; i++) {
+            add_sub("SYSTEM", s_set_keys[i], cats[i], "", SUB_ACT_SET_TAB, i, NULL);
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    if (s_sub_idx >= (int)s_sub_count) s_sub_idx = 0;
+}
+
+static void render_right_pane(void);
+
+static void close_edit_modal(void)
+{
+    if (s_edit_scrim) {
+        ui_shell_clear_custom_input(s_edit_scrim);
+        lv_obj_delete(s_edit_scrim);
+        s_edit_scrim = NULL;
+        s_edit_ta    = NULL;
+    }
+    s_edit_field = EDIT_FIELD_NONE;
+}
+
+static void confirm_edit_modal(void)
+{
+    if (!s_edit_ta) { close_edit_modal(); return; }
+    char val[64] = {0};
+    snprintf(val, sizeof(val), "%s", lv_textarea_get_text(s_edit_ta));
+    /* Trim whitespace */
+    char *p = val;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != val) memmove(val, p, strlen(p) + 1);
+    size_t len = strlen(val);
+    while (len > 0 && isspace((unsigned char)val[len - 1])) val[--len] = '\0';
+
+    edit_field_t f = s_edit_field;
+    close_edit_modal();
+
+    if (!val[0]) return;
+
+    if (f == EDIT_FIELD_BLE_RX || f == EDIT_FIELD_BLE_TX) {
+        char rx_u[40], tx_u[40];
+        g3k_state_lock();
+        snprintf(rx_u, sizeof(rx_u), "%s", g3k_state_get()->settings.serial_ble_rx);
+        snprintf(tx_u, sizeof(tx_u), "%s", g3k_state_get()->settings.serial_ble_tx);
+        g3k_state_unlock();
+        if (f == EDIT_FIELD_BLE_RX) snprintf(rx_u, sizeof(rx_u), "%.39s", val);
+        else                        snprintf(tx_u, sizeof(tx_u), "%.39s", val);
+
+        if (hal_bt_serial_set_uuids(rx_u, tx_u) != ESP_OK) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Invalid UUID");
+            return;
+        }
+        g3k_state_lock();
+        snprintf(g3k_state_get()->settings.serial_ble_rx, sizeof(g3k_state_get()->settings.serial_ble_rx), "%s", rx_u);
+        snprintf(g3k_state_get()->settings.serial_ble_tx, sizeof(g3k_state_get()->settings.serial_ble_tx), "%s", tx_u);
+        g3k_state_unlock();
+        g3k_state_save_settings();
+        hal_audio_play(HAL_SFX_CONFIRM);
+        ui_shell_toast("UUID saved");
+    }
+
+    build_sub_items(s_items[s_sel].id);
+    render_right_pane();
+}
+
+static bool edit_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)hid; (void)ctx;
+    if (!s_edit_ta) return true;
+    bool ctrl = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL)) != 0;
+    bool alt  = (mod & (HAL_MOD_LALT  | HAL_MOD_RALT))  != 0;
+    bool gui  = (mod & (HAL_MOD_LGUI  | HAL_MOD_RGUI))  != 0;
+
+    if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_edit_modal(); return true; }
+    if (lv_key == LV_KEY_ENTER) { confirm_edit_modal(); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(s_edit_ta, 0); return true; }
+    if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(s_edit_ta, LV_TEXTAREA_CURSOR_LAST); return true; }
+    if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        lv_textarea_add_char(s_edit_ta, lv_key);
+        return true;
+    }
+    return true;
+}
+
+static void edit_modal_commit_cb(const char *utf8, void *ctx)
+{
+    (void)ctx;
+    if (s_edit_ta && utf8 && utf8[0]) lv_textarea_add_text(s_edit_ta, utf8);
+}
+
+static void on_edit_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_edit_scrim) {
+        hal_audio_play(HAL_SFX_BACK);
+        close_edit_modal();
+    }
+}
+
+static void on_edit_cancel_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_BACK); close_edit_modal(); }
+static void on_edit_ok_btn(lv_event_t *e)     { (void)e; confirm_edit_modal(); }
+
+static void open_edit_modal(edit_field_t field)
+{
+    close_edit_modal();
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+    s_edit_field = field;
+
+    char init_val[64] = {0};
+    const char *title = "EDIT";
+    const char *ph    = "";
+    g3k_state_lock();
+    if (field == EDIT_FIELD_BLE_RX) {
+        title = "BLE RX UUID (-r)";
+        ph = "0000ffe1-0000-1000-8000-00805f9b34fb";
+        snprintf(init_val, sizeof(init_val), "%s", g3k_state_get()->settings.serial_ble_rx);
+    } else if (field == EDIT_FIELD_BLE_TX) {
+        title = "BLE TX UUID (-w)";
+        ph = "0000ffe1-0000-1000-8000-00805f9b34fb";
+        snprintf(init_val, sizeof(init_val), "%s", g3k_state_get()->settings.serial_ble_tx);
+    }
+    g3k_state_unlock();
+
+    s_edit_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_edit_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_edit_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_edit_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_edit_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_edit_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_edit_scrim, 0, 0);
+    lv_obj_set_style_radius(s_edit_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_edit_scrim, 0, 0);
+    lv_obj_add_event_cb(s_edit_scrim, on_edit_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_edit_scrim);
+    lv_obj_set_size(box, 760, LV_SIZE_CONTENT);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+
+    g3k_ui_pane_hdr(box, title, "ENTER", NULL);
+
+    lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(body, 14, 0);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 12, 0);
+
+    s_edit_ta = g3k_ui_input(body, ph, false);
+    lv_obj_set_size(s_edit_ta, LV_PCT(100), 44);
+    lv_textarea_set_max_length(s_edit_ta, 39);
+    lv_textarea_set_text(s_edit_ta, init_val);
+    lv_textarea_set_cursor_pos(s_edit_ta, LV_TEXTAREA_CURSOR_LAST);
+    lv_obj_scroll_to_x(s_edit_ta, 0, LV_ANIM_OFF);
+    lv_obj_add_state(s_edit_ta, LV_STATE_FOCUSED);
+    lv_group_t *grp = hal_input_get_group();
+    if (grp) lv_group_remove_obj(s_edit_ta);
+
+    lv_obj_t *acts = lv_obj_create(body);
+    lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(acts, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(acts, 0, 0);
+    lv_obj_set_style_pad_all(acts, 0, 0);
+    lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(acts, 8, 0);
+
+    lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_edit_cancel_btn, NULL);
+    lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_edit_ok_btn, NULL);
+    if (grp) {
+        lv_group_remove_obj(b_cancel);
+        lv_group_remove_obj(b_ok);
+    }
+
+    ui_shell_set_custom_input(edit_modal_key_cb, edit_modal_commit_cb, s_edit_scrim);
+}
+
+/* ==================== SSH NEW HOST MODAL ==================== */
+static void trim_inplace(char *s)
+{
+    if (!s) return;
+    char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+}
+
+static void close_ssh_host_modal(void)
+{
+    if (s_host_scrim) {
+        ui_shell_clear_custom_input(s_host_scrim);
+        lv_obj_delete(s_host_scrim);
+        s_host_scrim = NULL;
+    }
+    for (int i = 0; i < 5; i++) s_host_tas[i] = NULL;
+    s_host_focus    = 0;
+    s_host_edit_idx = -1;
+    update_launcher_hints();
+}
+
+static void focus_ssh_host_field(int idx)
+{
+    if (idx < 0) idx = 0;
+    if (idx > 4) idx = 4;
+    s_host_focus = idx;
+    for (int i = 0; i < 5; i++) {
+        if (!s_host_tas[i]) continue;
+        if (i == idx) {
+            lv_obj_add_state(s_host_tas[i], LV_STATE_FOCUSED);
+            lv_textarea_set_cursor_pos(s_host_tas[i], LV_TEXTAREA_CURSOR_LAST);
+        } else {
+            lv_obj_remove_state(s_host_tas[i], LV_STATE_FOCUSED);
+        }
+    }
+}
+
+static void confirm_ssh_host_modal(void)
+{
+    if (!s_host_tas[1]) { close_ssh_host_modal(); return; }
+
+    g3k_ssh_host_t h;
+    memset(&h, 0, sizeof(h));
+    snprintf(h.name, sizeof(h.name), "%s", lv_textarea_get_text(s_host_tas[0]));
+    snprintf(h.host, sizeof(h.host), "%s", lv_textarea_get_text(s_host_tas[1]));
+    const char *port_s = lv_textarea_get_text(s_host_tas[2]);
+    snprintf(h.user, sizeof(h.user), "%s", lv_textarea_get_text(s_host_tas[3]));
+    snprintf(h.pass, sizeof(h.pass), "%s", lv_textarea_get_text(s_host_tas[4]));
+
+    trim_inplace(h.name);
+    trim_inplace(h.host);
+    trim_inplace(h.user);
+
+    if (!h.host[0]) {
+        hal_audio_play(HAL_SFX_ERROR);
+        focus_ssh_host_field(1);
+        ui_shell_toast("Host required");
+        return;
+    }
+    int port = atoi(port_s ? port_s : "22");
+    if (port < 1 || port > 65535) port = 22;
+    h.port = (uint16_t)port;
+    if (!h.name[0]) {
+        snprintf(h.name, sizeof(h.name), "%.31s", h.host);
+    }
+
+    int target_idx = -1;
+    bool is_edit = (s_host_edit_idx >= 0);
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (is_edit && (size_t)s_host_edit_idx < st->ssh_host_count) {
+        target_idx = s_host_edit_idx;
+        st->ssh_hosts[target_idx] = h;
+    } else if (!is_edit && st->ssh_host_count < G3K_MAX_SSH_HOSTS) {
+        target_idx = (int)st->ssh_host_count;
+        st->ssh_hosts[st->ssh_host_count++] = h;
+    }
+    g3k_state_unlock();
+
+    if (target_idx < 0) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Host list full");
+        return;
+    }
+
+    g3k_state_save_ssh();
+    close_ssh_host_modal();
+    hal_audio_play(HAL_SFX_CONFIRM);
+    ui_shell_toast(is_edit ? "Host updated" : "Host saved");
+
+    build_sub_items(s_items[s_sel].id);
+    if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
+    render_right_pane();
+}
+
+static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)hid; (void)ctx;
+    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 5) ? s_host_tas[s_host_focus] : NULL;
+    if (!ta) return true;
+
+    bool ctrl = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL)) != 0;
+    bool alt  = (mod & (HAL_MOD_LALT  | HAL_MOD_RALT))  != 0;
+    bool gui  = (mod & (HAL_MOD_LGUI  | HAL_MOD_RGUI))  != 0;
+
+    if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_ssh_host_modal(); return true; }
+    if (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_DOWN) {
+        hal_audio_play(HAL_SFX_NAV);
+        focus_ssh_host_field((s_host_focus + 1) % 5);
+        return true;
+    }
+    if (lv_key == LV_KEY_PREV || lv_key == LV_KEY_UP) {
+        hal_audio_play(HAL_SFX_NAV);
+        focus_ssh_host_field((s_host_focus + 4) % 5);
+        return true;
+    }
+    if (lv_key == LV_KEY_ENTER) { confirm_ssh_host_modal(); return true; }
+    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; } /* Ctrl+U */
+    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
+    if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(ta); return true; }
+    if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(ta); return true; }
+    if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(ta, 0); return true; }
+    if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST); return true; }
+    if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        if (s_host_focus == 2 && !isdigit((int)lv_key)) return true; /* Port digits only */
+        lv_textarea_add_char(ta, lv_key);
+        return true;
+    }
+    return true;
+}
+
+static void ssh_host_modal_commit_cb(const char *utf8, void *ctx)
+{
+    (void)ctx;
+    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 5) ? s_host_tas[s_host_focus] : NULL;
+    if (ta && s_host_focus != 2 && utf8 && utf8[0]) {
+        lv_textarea_add_text(ta, utf8);
+    }
+}
+
+static void on_host_field_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    focus_ssh_host_field(idx);
+}
+
+static void on_host_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_host_scrim) {
+        hal_audio_play(HAL_SFX_BACK);
+        close_ssh_host_modal();
+    }
+}
+
+static void on_host_cancel_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_BACK); close_ssh_host_modal(); }
+static void on_host_save_btn(lv_event_t *e)   { (void)e; confirm_ssh_host_modal(); }
+
+static void open_ssh_host_modal(int edit_idx)
+{
+    close_edit_modal();
+    close_ssh_host_modal();
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+
+    g3k_ssh_host_t init_h;
+    memset(&init_h, 0, sizeof(init_h));
+    init_h.port = 22;
+    s_host_edit_idx = -1;
+    if (edit_idx >= 0) {
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        if ((size_t)edit_idx < st->ssh_host_count) {
+            init_h = st->ssh_hosts[edit_idx];
+            if (init_h.port == 0) init_h.port = 22;
+            s_host_edit_idx = edit_idx;
+        }
+        g3k_state_unlock();
+    }
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
+
+    s_host_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_host_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_host_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_host_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_host_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_host_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_host_scrim, 0, 0);
+    lv_obj_set_style_radius(s_host_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_host_scrim, 0, 0);
+    lv_obj_add_event_cb(s_host_scrim, on_host_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_host_scrim);
+    lv_obj_set_size(box, 660, LV_SIZE_CONTENT);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+
+    g3k_ui_pane_hdr(box, s_host_edit_idx >= 0 ? "EDIT HOST" : "NEW HOST", "TAB / ENTER", NULL);
+
+    lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(body, 16, 0);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 10, 0);
+
+    char port_init[12];
+    snprintf(port_init, sizeof(port_init), "%u", (unsigned)init_h.port);
+    const char *init_vals[5] = { init_h.name, init_h.host, port_init, init_h.user, init_h.pass };
+
+    static const struct {
+        const char *label;
+        const char *ph;
+        bool        pass;
+        uint32_t    max_len;
+    } fields[5] = {
+        { "Name",     "My Server",    false, 31 },
+        { "Host",     "192.168.1.10", false, 63 },
+        { "Port",     "22",           false, 5  },
+        { "User",     "root",         false, 31 },
+        { "Password", "Optional",     true,  63 },
+    };
+
+    for (int i = 0; i < 5; i++) {
+        lv_obj_t *row = lv_obj_create(body);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(row, 12, 0);
+
+        lv_obj_t *lbl = lv_label_create(row);
+        lv_label_set_text(lbl, fields[i].label);
+        lv_obj_set_width(lbl, 112);
+        lv_obj_set_style_text_font(lbl, f->ui_sm, 0);
+        lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+
+        lv_obj_t *ta = g3k_ui_input(row, fields[i].ph, fields[i].pass);
+        lv_obj_set_height(ta, 42);
+        if (i == 2) lv_obj_set_width(ta, 140);
+        else        lv_obj_set_flex_grow(ta, 1);
+        lv_textarea_set_max_length(ta, fields[i].max_len);
+        lv_textarea_set_text(ta, init_vals[i]);
+        lv_obj_add_event_cb(ta, on_host_field_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(ta);
+        s_host_tas[i] = ta;
+    }
+
+    lv_obj_t *acts = lv_obj_create(body);
+    lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(acts, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(acts, 0, 0);
+    lv_obj_set_style_pad_top(acts, 6, 0);
+    lv_obj_set_style_pad_bottom(acts, 0, 0);
+    lv_obj_set_style_pad_hor(acts, 0, 0);
+    lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(acts, 8, 0);
+
+    lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_host_cancel_btn, NULL);
+    lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_host_save_btn, NULL);
+    if (grp) {
+        lv_group_remove_obj(b_cancel);
+        lv_group_remove_obj(b_ok);
+    }
+
+    focus_ssh_host_field(0);
+    ui_shell_set_custom_input(ssh_host_modal_key_cb, ssh_host_modal_commit_cb, s_host_scrim);
+    update_launcher_hints();
+}
+
+/* ==================== SSH DELETE HOST CONFIRM MODAL ==================== */
+static void close_ssh_del_modal(void)
+{
+    if (s_del_scrim) {
+        ui_shell_clear_custom_input(s_del_scrim);
+        lv_obj_delete(s_del_scrim);
+        s_del_scrim = NULL;
+        s_del_list  = NULL;
+    }
+    s_del_host_idx = -1;
+    update_launcher_hints();
+}
+
+static void confirm_ssh_del_modal(void)
+{
+    int idx = s_del_host_idx;
+    close_ssh_del_modal();
+    if (idx < 0) return;
+
+    bool deleted = false;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if ((size_t)idx < st->ssh_host_count) {
+        for (size_t i = (size_t)idx; i + 1 < st->ssh_host_count; i++) {
+            st->ssh_hosts[i] = st->ssh_hosts[i + 1];
+        }
+        st->ssh_host_count--;
+        deleted = true;
+    }
+    g3k_state_unlock();
+
+    if (deleted) {
+        g3k_state_save_ssh();
+        hal_audio_play(HAL_SFX_CONFIRM);
+        ui_shell_toast("Host deleted");
+        build_sub_items(s_items[s_sel].id);
+        if (s_sub_idx >= (int)s_sub_count && s_sub_count > 0) s_sub_idx = (int)s_sub_count - 1;
+        render_right_pane();
+    }
+}
+
+static void run_del_choice(int idx)
+{
+    if (idx == 0) {
+        confirm_ssh_del_modal();
+    } else {
+        hal_audio_play(HAL_SFX_BACK);
+        close_ssh_del_modal();
+    }
+}
+
+static void on_del_row_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    run_del_choice(idx);
+}
+
+static void on_del_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_del_scrim) {
+        run_del_choice(1);
+    }
+}
+
+static void render_del_rows(void)
+{
+    if (!s_del_list) return;
+    lv_obj_clean(s_del_list);
+    lv_group_t *grp = hal_input_get_group();
+    static const char *const k_labels[2] = { "Delete", "Cancel" };
+    static const char *const k_rights[2] = { "Y",      "Esc"    };
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *row = g3k_ui_menu_row(s_del_list, k_labels[i], k_rights[i],
+                                        i == s_del_idx, false, 46,
+                                        on_del_row_click, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(row);
+    }
+}
+
+static bool ssh_del_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)mod; (void)hid; (void)ctx;
+    if (lv_key == LV_KEY_ESC || lv_key == 'n' || lv_key == 'N') {
+        run_del_choice(1);
+        return true;
+    }
+    if (lv_key == LV_KEY_UP || lv_key == LV_KEY_DOWN || lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV) {
+        s_del_idx = 1 - s_del_idx;
+        hal_audio_play(HAL_SFX_NAV);
+        render_del_rows();
+        return true;
+    }
+    if (lv_key == 'y' || lv_key == 'Y' || lv_key == 'd' || lv_key == 'D') {
+        run_del_choice(0);
+        return true;
+    }
+    if (lv_key == LV_KEY_ENTER) {
+        run_del_choice(s_del_idx);
+        return true;
+    }
+    return true;
+}
+
+static void open_ssh_del_modal(int host_idx)
+{
+    close_ssh_del_modal();
+    g3k_ssh_host_t h;
+    bool ok = false;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (host_idx >= 0 && (size_t)host_idx < st->ssh_host_count) {
+        h = st->ssh_hosts[host_idx];
+        ok = true;
+    }
+    g3k_state_unlock();
+    if (!ok) return;
+
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+    s_del_host_idx = host_idx;
+    s_del_idx      = 0;
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+
+    s_del_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_del_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_del_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_del_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_del_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_del_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_del_scrim, 0, 0);
+    lv_obj_set_style_radius(s_del_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_del_scrim, 0, 0);
+    lv_obj_add_event_cb(s_del_scrim, on_del_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_del_scrim);
+    lv_obj_set_size(box, 420, 40 + 40 + 2 * 46 + 2);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 0, 0);
+
+    g3k_ui_pane_hdr(box, "DELETE HOST", "ESC", NULL);
+
+    lv_obj_t *info = lv_obj_create(box);
+    lv_obj_remove_flag(info, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(info, LV_PCT(100), 40);
+    lv_obj_set_style_bg_color(info, G3K_COL_SURFACE_ALT, 0);
+    lv_obj_set_style_bg_opa(info, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(info, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(info, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(info, 1, 0);
+    lv_obj_set_style_radius(info, 0, 0);
+    lv_obj_set_style_pad_hor(info, 16, 0);
+    lv_obj_set_style_pad_ver(info, 0, 0);
+
+    const char *nm = h.name[0] ? h.name : h.host;
+    char msg[128];
+    if (h.user[0]) {
+        snprintf(msg, sizeof(msg), "%.24s  %.16s@%.36s:%u", nm, h.user, h.host, (unsigned)h.port);
+    } else {
+        snprintf(msg, sizeof(msg), "%.24s  %.48s:%u", nm, h.host, (unsigned)h.port);
+    }
+    lv_obj_t *lbl = lv_label_create(info);
+    lv_label_set_text(lbl, msg);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(lbl, LV_PCT(100));
+    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+
+    s_del_list = lv_obj_create(box);
+    lv_obj_set_size(s_del_list, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_grow(s_del_list, 1);
+    lv_obj_remove_flag(s_del_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_del_list, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(s_del_list, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_del_list, 0, 0);
+    lv_obj_set_style_radius(s_del_list, 0, 0);
+    lv_obj_set_style_pad_all(s_del_list, 0, 0);
+    lv_obj_set_flex_flow(s_del_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_del_list, 0, 0);
+
+    render_del_rows();
+    ui_shell_set_custom_input(ssh_del_modal_key_cb, NULL, s_del_scrim);
+    update_launcher_hints();
+}
+
+/* ==================== SSH PUBLIC KEY MODAL ==================== */
+static void close_ssh_pub_modal(void)
+{
+    if (s_pub_scrim) {
+        ui_shell_clear_custom_input(s_pub_scrim);
+        lv_obj_delete(s_pub_scrim);
+        s_pub_scrim = NULL;
+    }
+    update_launcher_hints();
+}
+
+static bool ssh_pub_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)mod; (void)hid; (void)ctx;
+    if (lv_key == LV_KEY_ESC || lv_key == LV_KEY_ENTER || lv_key == LV_KEY_BACKSPACE) {
+        hal_audio_play(HAL_SFX_BACK);
+        close_ssh_pub_modal();
+        return true;
+    }
+    return true;
+}
+
+static void on_pub_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_pub_scrim) { hal_audio_play(HAL_SFX_BACK); close_ssh_pub_modal(); }
+}
+static void on_pub_close_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_BACK); close_ssh_pub_modal(); }
+
+static void open_ssh_pub_modal(void)
+{
+    close_ssh_pub_modal();
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+
+    char pub[1024] = {0};
+    char path[96]  = {0};
+    bool ok = g3k_ssh_key_read_pub(pub, sizeof(pub), path, sizeof(path));
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
+
+    s_pub_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_pub_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_pub_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_pub_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_pub_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_pub_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_pub_scrim, 0, 0);
+    lv_obj_set_style_radius(s_pub_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_pub_scrim, 0, 0);
+    lv_obj_add_event_cb(s_pub_scrim, on_pub_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_pub_scrim);
+    lv_obj_set_size(box, 880, LV_SIZE_CONTENT);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+
+    g3k_ui_pane_hdr(box, "SSH PUBLIC KEY", "ESC", NULL);
+
+    lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(body, 16, 0);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 10, 0);
+
+    lv_obj_t *plbl = lv_label_create(body);
+    lv_label_set_text(plbl, ok ? path : "SD card not mounted");
+    lv_obj_set_style_text_font(plbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(plbl, G3K_COL_TEXT_MUTED, 0);
+
+    lv_obj_t *kbox = lv_obj_create(body);
+    lv_obj_set_size(kbox, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_max_height(kbox, 260, 0);
+    lv_obj_set_style_bg_color(kbox, G3K_COL_BG, 0);
+    lv_obj_set_style_bg_opa(kbox, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(kbox, G3K_COL_BORDER_STRONG, 0);
+    lv_obj_set_style_border_width(kbox, 1, 0);
+    lv_obj_set_style_radius(kbox, 0, 0);
+    lv_obj_set_style_pad_all(kbox, 12, 0);
+
+    lv_obj_t *klbl = lv_label_create(kbox);
+    lv_label_set_text(klbl, ok ? pub : "No SSH public key found in /sdcard/Gadget3000/ssh/");
+    lv_label_set_long_mode(klbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(klbl, LV_PCT(100));
+    lv_obj_set_style_text_font(klbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(klbl, G3K_COL_TEXT, 0);
+
+    lv_obj_t *acts = lv_obj_create(body);
+    lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(acts, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(acts, 0, 0);
+    lv_obj_set_style_pad_all(acts, 0, 0);
+    lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *b_close = g3k_ui_btn(acts, "Close", G3K_COL_ACCENT, on_pub_close_btn, NULL);
+    if (grp) lv_group_remove_obj(b_close);
+
+    ui_shell_set_custom_input(ssh_pub_modal_key_cb, NULL, s_pub_scrim);
+    update_launcher_hints();
+}
+
+/* ==================== MEDIA STREAM NEW/EDIT MODAL ==================== */
+static const char *const s_vid_codec_names[4] = { "Auto", "MJPEG", "JPEG", "H.264" };
+
+static void close_vid_stream_modal(void)
+{
+    if (s_vid_scrim) {
+        ui_shell_clear_custom_input(s_vid_scrim);
+        lv_obj_delete(s_vid_scrim);
+        s_vid_scrim = NULL;
+    }
+    s_vid_tas[0] = s_vid_tas[1] = NULL;
+    s_vid_codec_box = s_vid_codec_lbl = NULL;
+    s_vid_focus    = 0;
+    s_vid_edit_idx = -1;
+    update_launcher_hints();
+}
+
+static void update_vid_codec_ui(void)
+{
+    if (s_vid_codec_lbl) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "<  %s  >", s_vid_codec_names[s_vid_codec < 4 ? s_vid_codec : 0]);
+        lv_label_set_text(s_vid_codec_lbl, buf);
+    }
+}
+
+static void focus_vid_field(int idx)
+{
+    if (idx < 0) idx = 0;
+    if (idx > 2) idx = 2;
+    s_vid_focus = idx;
+    for (int i = 0; i < 2; i++) {
+        if (!s_vid_tas[i]) continue;
+        if (i == idx) {
+            lv_obj_add_state(s_vid_tas[i], LV_STATE_FOCUSED);
+            lv_textarea_set_cursor_pos(s_vid_tas[i], LV_TEXTAREA_CURSOR_LAST);
+        } else {
+            lv_obj_remove_state(s_vid_tas[i], LV_STATE_FOCUSED);
+        }
+    }
+    if (s_vid_codec_box) {
+        lv_obj_set_style_border_color(s_vid_codec_box,
+            idx == 2 ? G3K_COL_FOCUS_BG : G3K_COL_BORDER_STRONG, 0);
+    }
+}
+
+static void confirm_vid_stream_modal(void)
+{
+    if (!s_vid_tas[1]) { close_vid_stream_modal(); return; }
+
+    g3k_media_stream_t ms;
+    memset(&ms, 0, sizeof(ms));
+    snprintf(ms.name, sizeof(ms.name), "%s", lv_textarea_get_text(s_vid_tas[0]));
+    snprintf(ms.url,  sizeof(ms.url),  "%s", lv_textarea_get_text(s_vid_tas[1]));
+    ms.codec = s_vid_codec < 4 ? s_vid_codec : 0;
+
+    trim_inplace(ms.name);
+    trim_inplace(ms.url);
+
+    if (!ms.url[0]) {
+        hal_audio_play(HAL_SFX_ERROR);
+        focus_vid_field(1);
+        ui_shell_toast("URL required");
+        return;
+    }
+
+    int target_idx = -1;
+    bool is_edit = (s_vid_edit_idx >= 0);
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (!ms.name[0]) {
+        snprintf(ms.name, sizeof(ms.name), "Stream %u",
+                 (unsigned)(is_edit ? (s_vid_edit_idx + 1) : (st->stream_count + 1)));
+    }
+    if (is_edit && (size_t)s_vid_edit_idx < st->stream_count) {
+        target_idx = s_vid_edit_idx;
+        st->streams[target_idx] = ms;
+    } else if (!is_edit && st->stream_count < G3K_MAX_STREAMS) {
+        target_idx = (int)st->stream_count;
+        st->streams[st->stream_count++] = ms;
+    }
+    g3k_state_unlock();
+
+    if (target_idx < 0) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Stream list full");
+        return;
+    }
+
+    g3k_state_save_streams();
+    close_vid_stream_modal();
+    hal_audio_play(HAL_SFX_CONFIRM);
+    ui_shell_toast(is_edit ? "Stream updated" : "Stream saved");
+
+    build_sub_items(s_items[s_sel].id);
+    if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
+    render_right_pane();
+}
+
+static bool vid_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)ctx;
+    bool ctrl = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL)) != 0;
+    bool alt  = (mod & (HAL_MOD_LALT  | HAL_MOD_RALT))  != 0;
+    bool gui  = (mod & (HAL_MOD_LGUI  | HAL_MOD_RGUI))  != 0;
+
+    if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_vid_stream_modal(); return true; }
+    if (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_DOWN) {
+        hal_audio_play(HAL_SFX_NAV);
+        focus_vid_field((s_vid_focus + 1) % 3);
+        return true;
+    }
+    if (lv_key == LV_KEY_PREV || lv_key == LV_KEY_UP) {
+        hal_audio_play(HAL_SFX_NAV);
+        focus_vid_field((s_vid_focus + 2) % 3);
+        return true;
+    }
+    if (lv_key == LV_KEY_ENTER) { confirm_vid_stream_modal(); return true; }
+
+    if (s_vid_focus == 2) {
+        if (lv_key == LV_KEY_LEFT || lv_key == '[') {
+            s_vid_codec = (uint8_t)((s_vid_codec + 3) % 4);
+            hal_audio_play(HAL_SFX_NAV);
+            update_vid_codec_ui();
+            return true;
+        }
+        if (lv_key == LV_KEY_RIGHT || lv_key == ']' || lv_key == ' ') {
+            s_vid_codec = (uint8_t)((s_vid_codec + 1) % 4);
+            hal_audio_play(HAL_SFX_NAV);
+            update_vid_codec_ui();
+            return true;
+        }
+        return true;
+    }
+
+    lv_obj_t *ta = (s_vid_focus >= 0 && s_vid_focus < 2) ? s_vid_tas[s_vid_focus] : NULL;
+    if (!ta) return true;
+    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
+    if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(ta); return true; }
+    if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(ta); return true; }
+    if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(ta, 0); return true; }
+    if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST); return true; }
+    if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        lv_textarea_add_char(ta, lv_key);
+        return true;
+    }
+    return true;
+}
+
+static void vid_modal_commit_cb(const char *utf8, void *ctx)
+{
+    (void)ctx;
+    lv_obj_t *ta = (s_vid_focus >= 0 && s_vid_focus < 2) ? s_vid_tas[s_vid_focus] : NULL;
+    if (ta && utf8 && utf8[0]) lv_textarea_add_text(ta, utf8);
+}
+
+static void on_vid_field_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    focus_vid_field(idx);
+}
+
+static void on_vid_codec_click(lv_event_t *e)
+{
+    (void)e;
+    focus_vid_field(2);
+    s_vid_codec = (uint8_t)((s_vid_codec + 1) % 4);
+    hal_audio_play(HAL_SFX_NAV);
+    update_vid_codec_ui();
+}
+
+static void on_vid_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_vid_scrim) { hal_audio_play(HAL_SFX_BACK); close_vid_stream_modal(); }
+}
+static void on_vid_cancel_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_BACK); close_vid_stream_modal(); }
+static void on_vid_save_btn(lv_event_t *e)   { (void)e; confirm_vid_stream_modal(); }
+
+static void open_vid_stream_modal(int edit_idx)
+{
+    close_edit_modal();
+    close_vid_stream_modal();
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+
+    g3k_media_stream_t init_m;
+    memset(&init_m, 0, sizeof(init_m));
+    s_vid_edit_idx = -1;
+    if (edit_idx >= 0) {
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        if ((size_t)edit_idx < st->stream_count) {
+            init_m = st->streams[edit_idx];
+            s_vid_edit_idx = edit_idx;
+        }
+        g3k_state_unlock();
+    }
+    s_vid_codec = init_m.codec < 4 ? init_m.codec : 0;
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
+
+    s_vid_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_vid_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_vid_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_vid_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_vid_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_vid_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_vid_scrim, 0, 0);
+    lv_obj_set_style_radius(s_vid_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_vid_scrim, 0, 0);
+    lv_obj_add_event_cb(s_vid_scrim, on_vid_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_vid_scrim);
+    lv_obj_set_size(box, 760, LV_SIZE_CONTENT);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+
+    g3k_ui_pane_hdr(box, s_vid_edit_idx >= 0 ? "EDIT STREAM" : "NEW STREAM", "TAB / ENTER", NULL);
+
+    lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(body, 16, 0);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 10, 0);
+
+    const char *init_vals[2] = { init_m.name, init_m.url };
+    static const struct { const char *label; const char *ph; uint32_t max_len; } fields[2] = {
+        { "Name", "Front Cam",                      31  },
+        { "URL",  "http://192.168.1.10:8080/video", 159 },
+    };
+
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *row = lv_obj_create(body);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(row, 12, 0);
+
+        lv_obj_t *lbl = lv_label_create(row);
+        lv_label_set_text(lbl, fields[i].label);
+        lv_obj_set_width(lbl, 96);
+        lv_obj_set_style_text_font(lbl, f->ui_sm, 0);
+        lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+
+        lv_obj_t *ta = g3k_ui_input(row, fields[i].ph, false);
+        lv_obj_set_height(ta, 42);
+        lv_obj_set_flex_grow(ta, 1);
+        lv_textarea_set_max_length(ta, fields[i].max_len);
+        lv_textarea_set_text(ta, init_vals[i]);
+        lv_obj_scroll_to_x(ta, 0, LV_ANIM_OFF);
+        lv_obj_add_event_cb(ta, on_vid_field_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(ta);
+        s_vid_tas[i] = ta;
+    }
+
+    /* Codec selector row */
+    lv_obj_t *crow = lv_obj_create(body);
+    lv_obj_remove_flag(crow, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(crow, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(crow, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(crow, 0, 0);
+    lv_obj_set_style_pad_all(crow, 0, 0);
+    lv_obj_set_flex_flow(crow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(crow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(crow, 12, 0);
+
+    lv_obj_t *clbl = lv_label_create(crow);
+    lv_label_set_text(clbl, "Codec");
+    lv_obj_set_width(clbl, 96);
+    lv_obj_set_style_text_font(clbl, f->ui_sm, 0);
+    lv_obj_set_style_text_color(clbl, G3K_COL_TEXT_MUTED, 0);
+
+    s_vid_codec_box = lv_button_create(crow);
+    lv_obj_set_size(s_vid_codec_box, 200, 42);
+    lv_obj_set_style_bg_color(s_vid_codec_box, G3K_COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_vid_codec_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_vid_codec_box, G3K_COL_BORDER_STRONG, 0);
+    lv_obj_set_style_border_width(s_vid_codec_box, 1, 0);
+    lv_obj_set_style_radius(s_vid_codec_box, 0, 0);
+    lv_obj_set_style_shadow_width(s_vid_codec_box, 0, 0);
+    lv_obj_set_style_pad_all(s_vid_codec_box, 0, 0);
+    lv_obj_add_event_cb(s_vid_codec_box, on_vid_codec_click, LV_EVENT_CLICKED, NULL);
+    if (grp) lv_group_remove_obj(s_vid_codec_box);
+
+    s_vid_codec_lbl = lv_label_create(s_vid_codec_box);
+    lv_obj_set_style_text_font(s_vid_codec_lbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_vid_codec_lbl, G3K_COL_TEXT, 0);
+    lv_obj_center(s_vid_codec_lbl);
+    update_vid_codec_ui();
+
+    lv_obj_t *acts = lv_obj_create(body);
+    lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(acts, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(acts, 0, 0);
+    lv_obj_set_style_pad_top(acts, 6, 0);
+    lv_obj_set_style_pad_bottom(acts, 0, 0);
+    lv_obj_set_style_pad_hor(acts, 0, 0);
+    lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(acts, 8, 0);
+
+    lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_vid_cancel_btn, NULL);
+    lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_vid_save_btn, NULL);
+    if (grp) {
+        lv_group_remove_obj(b_cancel);
+        lv_group_remove_obj(b_ok);
+    }
+
+    focus_vid_field(0);
+    ui_shell_set_custom_input(vid_modal_key_cb, vid_modal_commit_cb, s_vid_scrim);
+    update_launcher_hints();
+}
+
+/* ==================== MEDIA STREAM DELETE CONFIRM MODAL ==================== */
+static void close_vid_del_modal(void)
+{
+    if (s_vdel_scrim) {
+        ui_shell_clear_custom_input(s_vdel_scrim);
+        lv_obj_delete(s_vdel_scrim);
+        s_vdel_scrim = NULL;
+        s_vdel_list  = NULL;
+    }
+    s_vdel_st_idx = -1;
+    update_launcher_hints();
+}
+
+static void confirm_vid_del_modal(void)
+{
+    int idx = s_vdel_st_idx;
+    close_vid_del_modal();
+    if (idx < 0) return;
+
+    bool deleted = false;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if ((size_t)idx < st->stream_count) {
+        for (size_t i = (size_t)idx; i + 1 < st->stream_count; i++) {
+            st->streams[i] = st->streams[i + 1];
+        }
+        st->stream_count--;
+        deleted = true;
+    }
+    g3k_state_unlock();
+
+    if (deleted) {
+        g3k_state_save_streams();
+        hal_audio_play(HAL_SFX_CONFIRM);
+        ui_shell_toast("Stream deleted");
+        build_sub_items(s_items[s_sel].id);
+        if (s_sub_idx >= (int)s_sub_count && s_sub_count > 0) s_sub_idx = (int)s_sub_count - 1;
+        render_right_pane();
+    }
+}
+
+static void run_vdel_choice(int idx)
+{
+    if (idx == 0) {
+        confirm_vid_del_modal();
+    } else {
+        hal_audio_play(HAL_SFX_BACK);
+        close_vid_del_modal();
+    }
+}
+
+static void on_vdel_row_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    run_vdel_choice(idx);
+}
+
+static void on_vdel_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_vdel_scrim) run_vdel_choice(1);
+}
+
+static void render_vdel_rows(void)
+{
+    if (!s_vdel_list) return;
+    lv_obj_clean(s_vdel_list);
+    lv_group_t *grp = hal_input_get_group();
+    static const char *const k_labels[2] = { "Delete", "Cancel" };
+    static const char *const k_rights[2] = { "Y",      "Esc"    };
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *row = g3k_ui_menu_row(s_vdel_list, k_labels[i], k_rights[i],
+                                        i == s_vdel_idx, false, 46,
+                                        on_vdel_row_click, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(row);
+    }
+}
+
+static bool vid_del_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)mod; (void)hid; (void)ctx;
+    if (lv_key == LV_KEY_ESC || lv_key == 'n' || lv_key == 'N') {
+        run_vdel_choice(1);
+        return true;
+    }
+    if (lv_key == LV_KEY_UP || lv_key == LV_KEY_DOWN || lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV) {
+        s_vdel_idx = 1 - s_vdel_idx;
+        hal_audio_play(HAL_SFX_NAV);
+        render_vdel_rows();
+        return true;
+    }
+    if (lv_key == 'y' || lv_key == 'Y' || lv_key == 'd' || lv_key == 'D') {
+        run_vdel_choice(0);
+        return true;
+    }
+    if (lv_key == LV_KEY_ENTER) {
+        run_vdel_choice(s_vdel_idx);
+        return true;
+    }
+    return true;
+}
+
+static void open_vid_del_modal(int stream_idx)
+{
+    close_vid_del_modal();
+    g3k_media_stream_t ms;
+    bool ok = false;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (stream_idx >= 0 && (size_t)stream_idx < st->stream_count) {
+        ms = st->streams[stream_idx];
+        ok = true;
+    }
+    g3k_state_unlock();
+    if (!ok) return;
+
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+    s_vdel_st_idx = stream_idx;
+    s_vdel_idx    = 0;
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+
+    s_vdel_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_vdel_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_vdel_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_vdel_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_vdel_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_vdel_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_vdel_scrim, 0, 0);
+    lv_obj_set_style_radius(s_vdel_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_vdel_scrim, 0, 0);
+    lv_obj_add_event_cb(s_vdel_scrim, on_vdel_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_vdel_scrim);
+    lv_obj_set_size(box, 420, 40 + 40 + 2 * 46 + 2);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 0, 0);
+
+    g3k_ui_pane_hdr(box, "DELETE STREAM", "ESC", NULL);
+
+    lv_obj_t *info = lv_obj_create(box);
+    lv_obj_remove_flag(info, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(info, LV_PCT(100), 40);
+    lv_obj_set_style_bg_color(info, G3K_COL_SURFACE_ALT, 0);
+    lv_obj_set_style_bg_opa(info, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(info, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(info, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(info, 1, 0);
+    lv_obj_set_style_radius(info, 0, 0);
+    lv_obj_set_style_pad_hor(info, 16, 0);
+    lv_obj_set_style_pad_ver(info, 0, 0);
+
+    const char *nm = ms.name[0] ? ms.name : "Stream";
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%.24s  %.64s", nm, ms.url);
+    lv_obj_t *lbl = lv_label_create(info);
+    lv_label_set_text(lbl, msg);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(lbl, LV_PCT(100));
+    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+
+    s_vdel_list = lv_obj_create(box);
+    lv_obj_set_size(s_vdel_list, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_grow(s_vdel_list, 1);
+    lv_obj_remove_flag(s_vdel_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_vdel_list, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(s_vdel_list, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_vdel_list, 0, 0);
+    lv_obj_set_style_radius(s_vdel_list, 0, 0);
+    lv_obj_set_style_pad_all(s_vdel_list, 0, 0);
+    lv_obj_set_flex_flow(s_vdel_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_vdel_list, 0, 0);
+
+    render_vdel_rows();
+    ui_shell_set_custom_input(vid_del_modal_key_cb, NULL, s_vdel_scrim);
+    update_launcher_hints();
+}
+
+static bool is_adjustable_act(sub_act_t act)
+{
+    return act == SUB_ACT_SER_SET_BAUD || act == SUB_ACT_SER_SET_LIVE ||
+           act == SUB_ACT_SER_SET_EOL || act == SUB_ACT_SER_SET_BLE_PROF ||
+           act == SUB_ACT_SSH_SET_LIVE || act == SUB_ACT_SSH_SET_TERM ||
+           act == SUB_ACT_SSH_SET_KA || act == SUB_ACT_SSH_SET_TO;
+}
+
+static void update_launcher_hints(void)
+{
+    if (!s_right_list) return;
+    int mode = 0; /* 0=left, 1=right_default, 2=right_ssh_host, 3=right_adjust, 4=form_modal, 5=del_modal, 6=pub_modal, 7=right_vid_stream */
+    if (s_del_scrim || s_vdel_scrim) {
+        mode = 5;
+    } else if (s_host_scrim || s_vid_scrim) {
+        mode = 4;
+    } else if (s_pub_scrim) {
+        mode = 6;
+    } else if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
+        sub_act_t act = s_sub_items[s_sub_idx].act;
+        if (act == SUB_ACT_SSH_HOST)        mode = 2;
+        else if (act == SUB_ACT_VID_STREAM) mode = 7;
+        else if (is_adjustable_act(act))    mode = 3;
+        else                                mode = 1;
+    }
+    if (mode == s_last_hint_mode) return;
+    s_last_hint_mode = mode;
+
+    if (mode == 5) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Enter",   "Confirm" },
+            { "Esc",     "Cancel" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (mode == 4) {
+        const g3k_hint_t h[] = {
+            { "Tab",     "Field" },
+            { "Enter",   "Save" },
+            { "Esc",     "Cancel" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (mode == 6) {
+        const g3k_hint_t h[] = {
+            { "Esc",     "Close" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (mode == 2 || mode == 7) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Left",    "Back" },
+            { "Enter",   mode == 2 ? "Connect" : "Play" },
+            { "Space",   "Edit" },
+            { "Del",     "Delete" },
+            { "Alt+Z",   "Menu" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (mode == 3) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Left",    "Back" },
+            { "[/]",     "Adjust" },
+            { "Alt+Z",   "Menu" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (mode == 1) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Left",    "Back" },
+            { "Enter",   "Open" },
+            { "Alt+Z",   "Menu" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else {
+        const g3k_hint_t h[] = {
+            { "Up/Down",    "Select" },
+            { "Left/Right", "Pane" },
+            { "Enter",      "Open" },
+            { "Alt+Z",      "Menu" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    }
+}
+
+static bool adjust_sub_item(int idx, int delta)
+{
+    if (idx < 0 || (size_t)idx >= s_sub_count) return false;
+    sub_act_t act = s_sub_items[idx].act;
+    bool changed = false;
+
+    g3k_state_lock();
+    g3k_sys_settings_t *s = &g3k_state_get()->settings;
+    switch (act) {
+    case SUB_ACT_SER_SET_BAUD: {
+        size_t cnt = sizeof(s_ser_bauds) / sizeof(s_ser_bauds[0]);
+        int cur = 4;
+        for (size_t i = 0; i < cnt; i++) {
+            if (s_ser_bauds[i] == s->serial_baud) { cur = (int)i; break; }
+        }
+        int nxt = cur + (delta > 0 ? 1 : -1);
+        if (nxt < 0) nxt = 0;
+        if (nxt >= (int)cnt) nxt = (int)cnt - 1;
+        if (nxt != cur) { s->serial_baud = s_ser_bauds[nxt]; changed = true; }
+        break;
+    }
+    case SUB_ACT_SER_SET_LIVE: {
+        s->serial_live = !s->serial_live;
+        changed = true;
+        break;
+    }
+    case SUB_ACT_SER_SET_EOL: {
+        int cur = s->serial_eol <= 3 ? s->serial_eol : 1;
+        int nxt = (cur + (delta > 0 ? 1 : -1) + 4) % 4;
+        s->serial_eol = (uint8_t)nxt;
+        changed = true;
+        break;
+    }
+    case SUB_ACT_SER_SET_BLE_PROF: {
+        int cur = ble_prof_idx(s->serial_ble_rx, s->serial_ble_tx);
+        int nxt = (cur >= 3) ? 0 : (cur + (delta > 0 ? 1 : -1) + 3) % 3;
+        if (nxt == 0) {
+            strcpy(s->serial_ble_rx, L_BLE_UUID_FFE1);
+            strcpy(s->serial_ble_tx, L_BLE_UUID_FFE1);
+        } else if (nxt == 1) {
+            strcpy(s->serial_ble_rx, L_BLE_UUID_FFF6);
+            strcpy(s->serial_ble_tx, L_BLE_UUID_FFF6);
+        } else {
+            strcpy(s->serial_ble_rx, L_BLE_UUID_NUS_RX);
+            strcpy(s->serial_ble_tx, L_BLE_UUID_NUS_TX);
+        }
+        hal_bt_serial_set_uuids(s->serial_ble_rx, s->serial_ble_tx);
+        changed = true;
+        break;
+    }
+    case SUB_ACT_SSH_SET_LIVE: {
+        s->ssh_live = !s->ssh_live;
+        changed = true;
+        break;
+    }
+    case SUB_ACT_SSH_SET_TERM: {
+        int cur = s->ssh_term_type < 3 ? s->ssh_term_type : 0;
+        s->ssh_term_type = (uint8_t)((cur + (delta > 0 ? 1 : -1) + 3) % 3);
+        changed = true;
+        break;
+    }
+    case SUB_ACT_SSH_SET_KA: {
+        size_t cnt = sizeof(s_ssh_kas) / sizeof(s_ssh_kas[0]);
+        int cur = 2;
+        for (size_t i = 0; i < cnt; i++) {
+            if (s_ssh_kas[i] == s->ssh_keepalive) { cur = (int)i; break; }
+        }
+        int nxt = cur + (delta > 0 ? 1 : -1);
+        if (nxt < 0) nxt = 0;
+        if (nxt >= (int)cnt) nxt = (int)cnt - 1;
+        if (nxt != cur) { s->ssh_keepalive = s_ssh_kas[nxt]; changed = true; }
+        break;
+    }
+    case SUB_ACT_SSH_SET_TO: {
+        size_t cnt = sizeof(s_ssh_tos) / sizeof(s_ssh_tos[0]);
+        int cur = 1;
+        for (size_t i = 0; i < cnt; i++) {
+            if (s_ssh_tos[i] == s->ssh_timeout) { cur = (int)i; break; }
+        }
+        int nxt = cur + (delta > 0 ? 1 : -1);
+        if (nxt < 0) nxt = 0;
+        if (nxt >= (int)cnt) nxt = (int)cnt - 1;
+        if (nxt != cur) { s->ssh_timeout = s_ssh_tos[nxt]; changed = true; }
+        break;
+    }
+    default:
+        break;
+    }
+    g3k_state_unlock();
+
+    if (changed) {
+        g3k_state_save_settings();
+        hal_audio_play(HAL_SFX_NAV);
+        build_sub_items(s_items[s_sel].id);
+        render_right_pane();
+    }
+    return changed ||
+           act == SUB_ACT_SER_SET_BAUD || act == SUB_ACT_SER_SET_LIVE ||
+           act == SUB_ACT_SER_SET_EOL ||
+           act == SUB_ACT_SER_SET_BLE_PROF ||
+           act == SUB_ACT_SSH_SET_LIVE ||
+           act == SUB_ACT_SSH_SET_TERM || act == SUB_ACT_SSH_SET_KA ||
+           act == SUB_ACT_SSH_SET_TO;
+}
+
+static void execute_sub_item(int idx)
+{
+    if (idx < 0 || (size_t)idx >= s_sub_count) return;
+    const sub_item_t *it = &s_sub_items[idx];
+
+    switch (it->act) {
+    case SUB_ACT_SER_SET_BAUD:
+    case SUB_ACT_SER_SET_LIVE:
+    case SUB_ACT_SER_SET_EOL:
+    case SUB_ACT_SER_SET_BLE_PROF:
+    case SUB_ACT_SSH_SET_LIVE:
+    case SUB_ACT_SSH_SET_TERM:
+    case SUB_ACT_SSH_SET_KA:
+    case SUB_ACT_SSH_SET_TO:
+        adjust_sub_item(idx, 1);
+        return;
+    case SUB_ACT_SER_SET_BLE_RX:
+        open_edit_modal(EDIT_FIELD_BLE_RX);
+        return;
+    case SUB_ACT_SER_SET_BLE_TX:
+        open_edit_modal(EDIT_FIELD_BLE_TX);
+        return;
+    case SUB_ACT_SSH_NEW:
+        open_ssh_host_modal(-1);
+        return;
+    case SUB_ACT_SSH_PUBKEY:
+        open_ssh_pub_modal();
+        return;
+    case SUB_ACT_VID_NEW:
+        open_vid_stream_modal(-1);
+        return;
+    default:
+        break;
+    }
+
+    hal_audio_play(HAL_SFX_CONFIRM);
+
+    switch (it->act) {
+    case SUB_ACT_MD_NEW_TABLE:
+        app_markdown_set_next_mode(true);
+        ui_shell_open_app(G3K_APP_MARKDOWN);
+        break;
+    case SUB_ACT_MD_NEW_DOC:
+        app_markdown_set_next_mode(false);
+        ui_shell_open_app(G3K_APP_MARKDOWN);
+        break;
+    case SUB_ACT_MD_OPEN_FILE:
+        ui_shell_open_markdown_file(it->path);
+        break;
+    case SUB_ACT_SER_USB:
+        app_serial_set_next_transport(false);
+        ui_shell_open_app(G3K_APP_SERIAL);
+        break;
+    case SUB_ACT_SER_BLE:
+        app_serial_set_next_transport(true);
+        ui_shell_open_app(G3K_APP_SERIAL);
+        break;
+    case SUB_ACT_MD_OPEN_DIR:
+    case SUB_ACT_SER_LOGS:
+    case SUB_ACT_UVC_DCIM:
+    case SUB_ACT_FILES_DIR:
+        app_files_set_next_dir(it->path);
+        ui_shell_open_app(G3K_APP_FILES);
+        break;
+    case SUB_ACT_SSH_HOST:
+        app_ssh_set_next_launch(it->param);
+        ui_shell_open_app(G3K_APP_SSH);
+        break;
+    case SUB_ACT_UVC_RES:
+        app_uvc_set_next_res((uint32_t)it->param);
+        ui_shell_open_app(G3K_APP_UVC);
+        break;
+    case SUB_ACT_VID_STREAM:
+        app_video_set_next_launch(it->param);
+        ui_shell_open_app(G3K_APP_VIDEO);
+        break;
+    case SUB_ACT_SET_TAB:
+        app_settings_set_next_tab(it->param);
+        ui_shell_open_app(G3K_APP_SETTINGS);
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_sub_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    s_right_focused = true;
+    s_sub_idx = idx;
+    execute_sub_item(idx);
+}
+
+static void add_section_hdr(lv_obj_t *parent, const char *title)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_obj_t *h = lv_obj_create(parent);
+    lv_obj_remove_flag(h, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(h, LV_PCT(100), 34);
+    lv_obj_set_style_bg_color(h, G3K_COL_SURFACE_ALT, 0);
+    lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(h, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(h, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(h, 1, 0);
+    lv_obj_set_style_radius(h, 0, 0);
+    lv_obj_set_style_pad_hor(h, 16, 0);
+    lv_obj_set_style_pad_ver(h, 0, 0);
+
+    lv_obj_t *lbl = lv_label_create(h);
+    lv_label_set_text(lbl, title ? title : "");
+    lv_obj_set_style_text_font(lbl, f->ui_xs, 0);
+    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+}
+
+static void add_empty_hint(lv_obj_t *parent, const char *text)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(row, LV_PCT(100), 46);
+    lv_obj_set_style_bg_color(row, G3K_COL_SURFACE, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(row, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_radius(row, 0, 0);
+    lv_obj_set_style_pad_hor(row, 16, 0);
+    lv_obj_set_style_pad_ver(row, 0, 0);
+
+    lv_obj_t *lbl = lv_label_create(row);
+    lv_label_set_text(lbl, text ? text : "");
+    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_DIM, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+}
+
+static void render_right_pane(void)
+{
+    if (!s_right_list) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
+
+    lv_obj_clean(s_right_list);
+    memset(s_sub_rows,   0, sizeof(s_sub_rows));
+    memset(s_sub_keys,   0, sizeof(s_sub_keys));
+    memset(s_sub_lbls,   0, sizeof(s_sub_lbls));
+    memset(s_sub_rights, 0, sizeof(s_sub_rights));
+
+    if (s_items[s_sel].id == G3K_APP_MARKDOWN && !s_md_has_recent) {
+        add_section_hdr(s_right_list, "RECENT");
+        add_empty_hint(s_right_list, "No recent files");
+    } else if (s_items[s_sel].id == G3K_APP_SSH && !s_ssh_has_hosts) {
+        add_section_hdr(s_right_list, "HOSTS");
+        add_empty_hint(s_right_list, "No saved hosts");
+    } else if (s_items[s_sel].id == G3K_APP_VIDEO && !s_vid_has_streams) {
+        add_section_hdr(s_right_list, "STREAMS");
+        add_empty_hint(s_right_list, "No saved streams");
+    }
+
+    const char *prev_sec = NULL;
+    for (size_t i = 0; i < s_sub_count; i++) {
+        const sub_item_t *it = &s_sub_items[i];
+        const char *sec = it->section;
+        if (sec && (!prev_sec || strcmp(sec, prev_sec) != 0)) {
+            add_section_hdr(s_right_list, sec);
+            prev_sec = sec;
+        }
+        bool foc = s_right_focused && ((int)i == s_sub_idx);
+
+        lv_obj_t *row = lv_button_create(s_right_list);
+        lv_obj_set_size(row, LV_PCT(100), 56);
+        lv_obj_set_style_bg_color(row, foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+        lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+        lv_obj_set_style_border_color(row, G3K_COL_BORDER, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_radius(row, 0, 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_set_style_pad_hor(row, 18, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(row, on_sub_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(row);
+
+        lv_obj_t *rl = lv_obj_create(row);
+        lv_obj_remove_flag(rl, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(rl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_grow(rl, 1);
+        lv_obj_set_style_bg_opa(rl, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(rl, 0, 0);
+        lv_obj_set_style_pad_all(rl, 0, 0);
+        lv_obj_set_flex_flow(rl, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(rl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(rl, 14, 0);
+
+        char kstr[2] = { it->shortcut ? it->shortcut : ' ', '\0' };
+        lv_obj_t *kl = lv_label_create(rl);
+        lv_label_set_text(kl, kstr);
+        lv_obj_set_width(kl, 20);
+        lv_obj_set_style_text_align(kl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(kl, f->mono_sm, 0);
+        lv_obj_set_style_text_color(kl, foc ? G3K_COL_FOCUS_MUTED :
+            (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
+
+        lv_obj_t *tl = lv_label_create(rl);
+        lv_label_set_text(tl, it->label);
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_CLIP);
+        lv_obj_set_style_text_font(tl, foc ? f->ui_bold_sm : f->ui_sm, 0);
+        lv_obj_set_style_text_color(tl, foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+        lv_obj_set_flex_grow(tl, 1);
+
+        lv_obj_t *mr = NULL;
+        if (it->right[0]) {
+            mr = lv_label_create(row);
+            lv_label_set_text(mr, it->right);
+            lv_obj_set_style_text_font(mr, f->mono_sm, 0);
+            lv_obj_set_style_text_color(mr, foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+        }
+
+        s_sub_rows[i]   = row;
+        s_sub_keys[i]   = kl;
+        s_sub_lbls[i]   = tl;
+        s_sub_rights[i] = mr;
+
+        if (foc) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+    }
+    update_launcher_hints();
+}
+
+static void update_right_selection(void)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    for (size_t i = 0; i < s_sub_count; i++) {
+        if (!s_sub_rows[i]) continue;
+        bool foc = s_right_focused && ((int)i == s_sub_idx);
+        lv_obj_set_style_bg_color(s_sub_rows[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+        if (s_sub_keys[i]) {
+            lv_obj_set_style_text_color(s_sub_keys[i], foc ? G3K_COL_FOCUS_MUTED :
+                (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
+        }
+        if (s_sub_lbls[i]) {
+            lv_obj_set_style_text_font(s_sub_lbls[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
+            lv_obj_set_style_text_color(s_sub_lbls[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+        }
+        if (s_sub_rights[i]) {
+            lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+        }
+        if (foc) lv_obj_scroll_to_view(s_sub_rows[i], LV_ANIM_OFF);
+    }
+    update_launcher_hints();
+}
+
+static void update_left_selection(void)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
+        if (!s_rows[i]) continue;
+        bool is_cur = ((int)i == s_sel);
+        bool foc    = is_cur && !s_right_focused;
+        bool sel    = is_cur && s_right_focused;
+
+        lv_obj_set_style_bg_color(s_rows[i], foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
+        lv_obj_set_style_text_color(s_keys[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
+        lv_obj_set_style_text_color(s_titles[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+        lv_obj_set_style_text_font(s_titles[i], foc ? f->ui_bold_md : f->ui_md, 0);
+    }
+}
+
+static void on_left_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || (size_t)idx >= LAUNCHER_COUNT) return;
+    hal_audio_play(HAL_SFX_NAV);
+    s_sel = idx;
+    s_right_focused = false;
+    s_sub_idx = 0;
+    build_sub_items(s_items[s_sel].id);
+    update_left_selection();
+    render_right_pane();
+}
+
+/* Home context menu actions */
+static void ctx_toggle_theme(void *ud)
+{
+    (void)ud;
+    g3k_theme_id_t next = (g3k_theme_get() == G3K_THEME_GRAY) ? G3K_THEME_AQUA : G3K_THEME_GRAY;
+    g3k_state_lock();
+    g3k_state_get()->settings.theme = (uint8_t)next;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    g3k_theme_set(next);
+    ui_shell_refresh_theme();
+}
+
+static void ctx_cycle_font(void *ud)
+{
+    (void)ud;
+    g3k_state_lock();
+    int cur = g3k_state_get()->settings.font_delta;
+    int next = (cur == 6) ? 9 : 6;
+    g3k_state_get()->settings.font_delta = next;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    g3k_fonts_set_delta(next);
+    g3k_theme_set(g3k_theme_get());
+    ui_shell_refresh_fonts();
+}
+
+static void ctx_toggle_sound(void *ud)
+{
+    (void)ud;
+    g3k_state_lock();
+    bool next = !g3k_state_get()->settings.sound_enabled;
+    int vol = g3k_state_get()->settings.sound_volume;
+    g3k_state_get()->settings.sound_enabled = next;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    hal_audio_apply_settings(next, vol);
+    if (next) hal_audio_play(HAL_SFX_CONFIRM);
+    ui_shell_toast(next ? "UI Sound On" : "UI Sound Off");
+}
+
+static void ctx_toggle_ime(void *ud)
+{
+    (void)ud;
+    g3k_ime_toggle_scheme();
+    bool wb = (g3k_ime_get_cn_scheme() == G3K_IME_WB86);
+    g3k_state_lock();
+    g3k_state_get()->settings.ime_scheme = wb ? 1 : 0;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    ui_shell_refresh_ime_ui();
+    ui_shell_toast(wb ? "IME: Wubi86 (五)" : "IME: Pinyin (拼)");
+}
+
+static void ctx_tab5launcher(void *ud) { (void)ud; hal_launcher_return(); }
+static void ctx_reboot(void *ud)       { (void)ud; esp_restart(); }
+
+static void adj_home_sound(int delta, char *out, size_t sz, void *ud)
+{
+    (void)delta; (void)ud;
+    g3k_state_lock();
+    bool next = !g3k_state_get()->settings.sound_enabled;
+    int vol = g3k_state_get()->settings.sound_volume;
+    g3k_state_get()->settings.sound_enabled = next;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    hal_audio_apply_settings(next, vol);
+    snprintf(out, sz, "%s", next ? "On" : "Off");
+}
+
+static void adj_home_ime(int delta, char *out, size_t sz, void *ud)
+{
+    (void)delta; (void)ud;
+    g3k_ime_toggle_scheme();
+    bool wb = (g3k_ime_get_cn_scheme() == G3K_IME_WB86);
+    g3k_state_lock();
+    g3k_state_get()->settings.ime_scheme = wb ? 1 : 0;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    ui_shell_refresh_ime_ui();
+    snprintf(out, sz, "%s", wb ? "Wubi86" : "Pinyin");
+}
+
+static void ctx_ssh_edit_host(void *ud)
+{
+    open_ssh_host_modal((int)(intptr_t)ud);
+}
+
+static void ctx_ssh_del_host(void *ud)
+{
+    open_ssh_del_modal((int)(intptr_t)ud);
+}
+
+static void ctx_vid_edit_stream(void *ud)
+{
+    open_vid_stream_modal((int)(intptr_t)ud);
+}
+
+static void ctx_vid_del_stream(void *ud)
+{
+    open_vid_del_modal((int)(intptr_t)ud);
+}
+
+static void open_home_ctx(void)
+{
+    g3k_state_lock();
+    bool snd_on = g3k_state_get()->settings.sound_enabled;
+    int fdelta  = g3k_state_get()->settings.font_delta;
+    g3k_state_unlock();
+
+    g3k_ctx_item_t items[10];
+    size_t cnt = 0;
+
+    if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
+        sub_act_t act = s_sub_items[s_sub_idx].act;
+        void *idx_p = (void *)(intptr_t)s_sub_items[s_sub_idx].param;
+        if (act == SUB_ACT_SSH_HOST) {
+            items[cnt++] = (g3k_ctx_item_t){ "Edit Host",     "Space", ctx_ssh_edit_host,   idx_p, NULL };
+            items[cnt++] = (g3k_ctx_item_t){ "Delete Host",   "Del",   ctx_ssh_del_host,    idx_p, NULL };
+        } else if (act == SUB_ACT_VID_STREAM) {
+            items[cnt++] = (g3k_ctx_item_t){ "Edit Stream",   "Space", ctx_vid_edit_stream, idx_p, NULL };
+            items[cnt++] = (g3k_ctx_item_t){ "Delete Stream", "Del",   ctx_vid_del_stream,  idx_p, NULL };
+        }
+    }
+
+    items[cnt++] = (g3k_ctx_item_t){ "Theme",        g3k_theme_get() == G3K_THEME_GRAY ? "Gray" : "Aqua", ctx_toggle_theme, NULL, NULL };
+    items[cnt++] = (g3k_ctx_item_t){ "Font Size",    fdelta >= 9 ? "Large" : "Normal", ctx_cycle_font,   NULL, NULL };
+    items[cnt++] = (g3k_ctx_item_t){ "UI Sound",     snd_on ? "On" : "Off",    ctx_toggle_sound, NULL, adj_home_sound };
+    items[cnt++] = (g3k_ctx_item_t){ "Chinese IME",  g3k_ime_get_cn_scheme() == G3K_IME_WB86 ? "Wubi86" : "Pinyin", ctx_toggle_ime, NULL, adj_home_ime };
+    items[cnt++] = (g3k_ctx_item_t){ "Tab5Launcher", "Exit",                   ctx_tab5launcher, NULL, NULL };
+    items[cnt++] = (g3k_ctx_item_t){ "Reboot",       "",                       ctx_reboot,       NULL, NULL };
+
+    ui_shell_open_ctx("SYSTEM", items, cnt);
+}
+
+static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)ctx;
+
+    if (s_edit_scrim || s_host_scrim || s_del_scrim || s_pub_scrim || s_vid_scrim || s_vdel_scrim) {
+        return true;
+    }
+
+    if (HAL_IS_MENU_KEY(lv_key, mod, hid)) {
+        open_home_ctx();
+        return true;
+    }
+
+    if (!s_right_focused) {
+        /* Left pane: numeric 1..6 / 9 selects app & hands focus to right pane */
+        int target = -1;
+        switch (lv_key) {
+        case '1': target = 0; break;
+        case '2': target = 1; break;
+        case '3': target = 2; break;
+        case '4': target = 3; break;
+        case '5': target = 4; break;
+        case '6': target = 5; break;
+        case '9': target = 6; break;
+        default: break;
+        }
+        if (target >= 0 && (size_t)target < LAUNCHER_COUNT) {
+            s_sel = target;
+            s_sub_idx = 0;
+            build_sub_items(s_items[s_sel].id);
+            s_right_focused = (s_sub_count > 0);
+            hal_audio_play(HAL_SFX_NAV);
+            update_left_selection();
+            render_right_pane();
+            return true;
+        }
+
+        if (lv_key == LV_KEY_ESC) {
+            if (s_sel != 0) {
+                s_sel = 0;
+                s_sub_idx = 0;
+                hal_audio_play(HAL_SFX_BACK);
+                build_sub_items(s_items[s_sel].id);
+                update_left_selection();
+                render_right_pane();
+            }
+            return true;
+        }
+        if (lv_key == LV_KEY_DOWN) {
+            s_sel = (s_sel + 1) % (int)LAUNCHER_COUNT;
+            s_sub_idx = 0;
+            hal_audio_play(HAL_SFX_NAV);
+            build_sub_items(s_items[s_sel].id);
+            update_left_selection();
+            render_right_pane();
+            return true;
+        }
+        if (lv_key == LV_KEY_UP) {
+            s_sel = (s_sel - 1 + (int)LAUNCHER_COUNT) % (int)LAUNCHER_COUNT;
+            s_sub_idx = 0;
+            hal_audio_play(HAL_SFX_NAV);
+            build_sub_items(s_items[s_sel].id);
+            update_left_selection();
+            render_right_pane();
+            return true;
+        }
+        if ((lv_key == LV_KEY_RIGHT || lv_key == LV_KEY_ENTER) && s_sub_count > 0) {
+            s_right_focused = true;
+            s_sub_idx = 0;
+            hal_audio_play(HAL_SFX_NAV);
+            update_left_selection();
+            update_right_selection();
+            return true;
+        }
+        if (lv_key == LV_KEY_ENTER) {
+            hal_audio_play(HAL_SFX_CONFIRM);
+            ui_shell_open_app(s_items[s_sel].id);
+            return true;
+        }
+    } else {
+        if (lv_key == LV_KEY_LEFT || lv_key == LV_KEY_ESC || lv_key == LV_KEY_BACKSPACE) {
+            s_right_focused = false;
+            hal_audio_play(HAL_SFX_BACK);
+            update_left_selection();
+            update_right_selection();
+            return true;
+        }
+        if (lv_key == LV_KEY_DOWN && s_sub_count > 0) {
+            s_sub_idx = (s_sub_idx + 1) % (int)s_sub_count;
+            hal_audio_play(HAL_SFX_NAV);
+            update_right_selection();
+            return true;
+        }
+        if (lv_key == LV_KEY_UP && s_sub_count > 0) {
+            s_sub_idx = (s_sub_idx - 1 + (int)s_sub_count) % (int)s_sub_count;
+            hal_audio_play(HAL_SFX_NAV);
+            update_right_selection();
+            return true;
+        }
+        if (s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
+            sub_act_t act = s_sub_items[s_sub_idx].act;
+            int param = s_sub_items[s_sub_idx].param;
+            if (act == SUB_ACT_SSH_HOST) {
+                if (lv_key == LV_KEY_DEL) { open_ssh_del_modal(param); return true; }
+                if (lv_key == ' ' || lv_key == 0x05) { open_ssh_host_modal(param); return true; }
+            } else if (act == SUB_ACT_VID_STREAM) {
+                if (lv_key == LV_KEY_DEL) { open_vid_del_modal(param); return true; }
+                if (lv_key == ' ' || lv_key == 0x05) { open_vid_stream_modal(param); return true; }
+            }
+        }
+        if (lv_key == '[') {
+            if (adjust_sub_item(s_sub_idx, -1)) return true;
+        }
+        if (lv_key == ']') {
+            if (adjust_sub_item(s_sub_idx, 1)) return true;
+        }
+        if (lv_key == LV_KEY_ENTER) {
+            execute_sub_item(s_sub_idx);
+            return true;
+        }
+
+        /* Right-pane direct shortcut keys: q/w/e/r/t for hosts/recent, N for New Host, 1..9/0 for actions */
+        if (lv_key >= 0x20 && lv_key <= 0x7E) {
+            char ch = (char)tolower((int)lv_key);
+            for (size_t i = 0; i < s_sub_count; i++) {
+                if (s_sub_items[i].shortcut && tolower((unsigned char)s_sub_items[i].shortcut) == ch) {
+                    s_sub_idx = (int)i;
+                    execute_sub_item((int)i);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void ui_launcher_create(lv_obj_t *parent)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
+    s_last_hint_mode = -1;
+
+    lv_obj_t *split = g3k_ui_pane(parent, G3K_COL_BG);
+    lv_obj_set_size(split, LV_PCT(100), LV_PCT(100));
+    lv_obj_remove_flag(split, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(split, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(split, 0, 0);
+
+    /* ---------- Left Column: Main Menu (440px, no redundant header) ---------- */
+    lv_obj_t *left = g3k_ui_pane(split, G3K_COL_SURFACE);
+    lv_obj_set_size(left, 440, LV_PCT(100));
+    lv_obj_remove_flag(left, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_border_side(left, LV_BORDER_SIDE_RIGHT, 0);
+    lv_obj_set_style_border_color(left, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(left, 1, 0);
+    lv_obj_set_flex_flow(left, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(left, 0, 0);
+
+    lv_obj_t *menu = g3k_ui_pane(left, G3K_COL_SURFACE);
+    lv_obj_set_size(menu, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_grow(menu, 1);
+    lv_obj_remove_flag(menu, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(menu, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(menu, 0, 0);
+
+    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
+        const launcher_item_t *it = &s_items[i];
+
+        if (it->id == G3K_APP_SETTINGS) {
+            lv_obj_t *sp = lv_obj_create(menu);
+            lv_obj_remove_flag(sp, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_size(sp, LV_PCT(100), 1);
+            lv_obj_set_flex_grow(sp, 1);
+            lv_obj_set_style_bg_opa(sp, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(sp, 0, 0);
+            lv_obj_set_style_pad_all(sp, 0, 0);
+        }
+
+        lv_obj_t *row = lv_button_create(menu);
+        lv_obj_set_size(row, LV_PCT(100), 62);
+        lv_obj_set_style_bg_color(row, G3K_COL_SURFACE, 0);
+        lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_side(row, it->id == G3K_APP_SETTINGS ? LV_BORDER_SIDE_TOP : LV_BORDER_SIDE_BOTTOM, 0);
+        lv_obj_set_style_border_color(row, G3K_COL_BORDER, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_radius(row, 0, 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_set_style_pad_hor(row, 20, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(row, on_left_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(row);
+
+        lv_obj_t *rl = lv_obj_create(row);
+        lv_obj_remove_flag(rl, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(rl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(rl, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(rl, 0, 0);
+        lv_obj_set_style_pad_all(rl, 0, 0);
+        lv_obj_set_flex_flow(rl, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(rl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(rl, 16, 0);
+
+        lv_obj_t *key = lv_label_create(rl);
+        lv_label_set_text(key, it->num);
+        lv_obj_set_width(key, 18);
+        lv_obj_set_style_text_align(key, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(key, f->mono_md, 0);
+
+        lv_obj_t *title = lv_label_create(rl);
+        lv_label_set_text(title, it->title);
+        lv_obj_set_style_text_font(title, f->ui_md, 0);
+
+        s_rows[i]   = row;
+        s_keys[i]   = key;
+        s_titles[i] = title;
+    }
+
+    /* ---------- Right Column: Direct Actions / Items (no redundant subtitle) ---------- */
+    s_right_list = g3k_ui_pane(split, G3K_COL_BG);
+    lv_obj_set_flex_grow(s_right_list, 1);
+    lv_obj_set_height(s_right_list, LV_PCT(100));
+    lv_obj_set_flex_flow(s_right_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_right_list, 0, 0);
+
+    build_sub_items(s_items[s_sel].id);
+    if (s_sub_count == 0) {
+        s_right_focused = false;
+        s_sub_idx = 0;
+    } else if (s_sub_idx < 0) {
+        s_sub_idx = 0;
+    } else if (s_sub_idx >= (int)s_sub_count) {
+        s_sub_idx = (int)s_sub_count - 1;
+    }
+    update_left_selection();
+    render_right_pane();
+
+    ui_shell_set_app_key_cb(launcher_key_cb, NULL);
+}
+
+void ui_launcher_destroy(void)
+{
+    close_edit_modal();
+    close_ssh_host_modal();
+    close_ssh_del_modal();
+    close_ssh_pub_modal();
+    close_vid_stream_modal();
+    close_vid_del_modal();
+    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
+        s_rows[i] = s_keys[i] = s_titles[i] = NULL;
+    }
+    memset(s_sub_rows,   0, sizeof(s_sub_rows));
+    memset(s_sub_keys,   0, sizeof(s_sub_keys));
+    memset(s_sub_lbls,   0, sizeof(s_sub_lbls));
+    memset(s_sub_rights, 0, sizeof(s_sub_rights));
+    s_right_list = NULL;
+    s_sub_count = 0;
+    s_last_hint_mode = -1;
+}

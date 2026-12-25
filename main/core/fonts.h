@@ -1,0 +1,52 @@
+#pragma once
+
+#include "lvgl.h"
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    lv_font_t *ui_xs;      /* Inter Regular 13 + delta */
+    lv_font_t *ui_sm;      /* Inter Regular 15 + delta */
+    lv_font_t *ui_md;      /* Inter Regular 18 + delta */
+    lv_font_t *ui_lg;      /* Inter SemiBold 22 + delta */
+    lv_font_t *ui_xl;      /* Inter SemiBold 30 + delta */
+    lv_font_t *ui_bold_sm; /* Inter SemiBold 15 + delta */
+    lv_font_t *ui_bold_md; /* Inter SemiBold 18 + delta */
+    lv_font_t *mono_sm;    /* JetBrainsMono Regular 14 + delta */
+    lv_font_t *mono_md;    /* JetBrainsMono Regular 16 + delta */
+    lv_font_t *cjk_sm;     /* NotoSansSC Subset fallback (small) */
+    lv_font_t *cjk_md;     /* NotoSansSC Subset fallback (medium) */
+    lv_font_t *cjk_lg;     /* NotoSansSC Subset fallback (large) */
+    const lv_font_t *sym_md; /* Built-in LVGL symbol font */
+    const lv_font_t *sym_lg; /* Built-in LVGL symbol font */
+} g3k_fonts_t;
+
+esp_err_t          g3k_fonts_init(int delta_px);
+esp_err_t          g3k_fonts_set_delta(int delta_px);
+void               g3k_fonts_release_old(void);
+const g3k_fonts_t *g3k_fonts_get(void);
+int                g3k_fonts_get_delta(void);
+
+/* Dedicated scalable font set for the text editor (Ctrl+= / Ctrl+-) */
+typedef struct {
+    lv_font_t *cjk_sm;
+    lv_font_t *cjk_md;
+    lv_font_t *cjk_lg;
+    lv_font_t *mono_sm;
+    lv_font_t *mono_md;
+    lv_font_t *ui_md;
+    lv_font_t *ui_bold_sm;
+    lv_font_t *ui_bold_md;
+    lv_font_t *ui_lg;
+    int        mono_px;
+} g3k_editor_fonts_t;
+
+bool g3k_fonts_create_editor_set(g3k_editor_fonts_t *out, int zoom_delta);
+void g3k_fonts_destroy_editor_set(g3k_editor_fonts_t *set);
+
+#ifdef __cplusplus
+}
+#endif

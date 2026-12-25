@@ -1,0 +1,35 @@
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HAL_WIFI_MAX_APS 24
+
+typedef struct {
+    char   ssid[33];
+    int8_t rssi;
+    bool   auth_open;
+} hal_wifi_ap_t;
+
+esp_err_t hal_wifi_init(void);
+esp_err_t hal_wifi_set_enabled(bool enable);
+esp_err_t hal_wifi_connect(const char *ssid, const char *password);
+esp_err_t hal_wifi_disconnect(void);
+
+/* Async scan; poll results via hal_wifi_get_scan_results */
+esp_err_t hal_wifi_scan_start(void);
+bool      hal_wifi_is_scanning(void);
+size_t    hal_wifi_get_scan_results(hal_wifi_ap_t *out, size_t max_count);
+
+/* SNTP sync */
+void      hal_wifi_sync_ntp(void);
+
+#ifdef __cplusplus
+}
+#endif

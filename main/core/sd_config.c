@@ -1,0 +1,371 @@
+#include "core/sd_config.h"
+#include "core/sys_state.h"
+#include "hal/hal_sdcard.h"
+#include "app_config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "esp_log.h"
+
+static const char *TAG = "sd_config";
+static SemaphoreHandle_t s_io_mtx = NULL;
+
+static void io_lock(void)
+{
+    if (!s_io_mtx) s_io_mtx = xSemaphoreCreateMutex();
+    if (s_io_mtx) xSemaphoreTake(s_io_mtx, portMAX_DELAY);
+}
+
+static void io_unlock(void)
+{
+    if (s_io_mtx) xSemaphoreGive(s_io_mtx);
+}
+
+static void copy_json_str(const cJSON *obj, const char *key, char *dst, size_t max_len)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsString(it) && it->valuestring) {
+        snprintf(dst, max_len, "%.*s", (int)(max_len - 1), it->valuestring);
+    }
+}
+
+static bool get_json_bool(const cJSON *obj, const char *key, bool def)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsBool(it) ? cJSON_IsTrue(it) : def;
+}
+
+static int get_json_int(const cJSON *obj, const char *key, int def)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsNumber(it) ? it->valueint : def;
+}
+
+static const char *codec_to_str(uint8_t c)
+{
+    switch (c) {
+    case 1: return "mjpeg";
+    case 2: return "jpeg";
+    case 3: return "h264";
+    default: return "auto";
+    }
+}
+
+static uint8_t str_to_codec(const char *s)
+{
+    if (!s) return 0;
+    if (strcasecmp(s, "mjpeg") == 0) return 1;
+    if (strcasecmp(s, "jpeg") == 0 || strcasecmp(s, "jpg") == 0) return 2;
+    if (strcasecmp(s, "h264") == 0 || strcasecmp(s, "h.264") == 0) return 3;
+    return 0;
+}
+
+bool g3k_sd_config_exists(void)
+{
+    if (!hal_sdcard_is_mounted()) return false;
+    struct stat st;
+    return stat(G3K_CONFIG_PATH, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+esp_err_t g3k_sd_config_load(void)
+{
+    if (!hal_sdcard_is_mounted()) return ESP_ERR_INVALID_STATE;
+
+    FILE *fp = fopen(G3K_CONFIG_PATH, "rb");
+    if (!fp) return ESP_ERR_NOT_FOUND;
+
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0 || sz > 64 * 1024) {
+        fclose(fp);
+        ESP_LOGW(TAG, "Invalid config size (%ld)", sz);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(fp);
+        return ESP_ERR_NO_MEM;
+    }
+    size_t rd = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    buf[rd] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        ESP_LOGW(TAG, "Failed to parse %s", G3K_CONFIG_PATH);
+        return ESP_FAIL;
+    }
+
+    g3k_state_lock();
+    g3k_state_t *s = g3k_state_get();
+
+    const cJSON *set = cJSON_GetObjectItemCaseSensitive(root, "settings");
+    if (cJSON_IsObject(set)) {
+        copy_json_str(set, "timezone", s->settings.timezone, sizeof(s->settings.timezone));
+        copy_json_str(set, "language", s->settings.language, sizeof(s->settings.language));
+        s->settings.ntp_enabled   = get_json_bool(set, "ntp_enabled", s->settings.ntp_enabled);
+        s->settings.use_24h       = get_json_bool(set, "use_24h", s->settings.use_24h);
+        s->settings.sound_enabled = get_json_bool(set, "sound_enabled", s->settings.sound_enabled);
+        s->settings.md_render     = get_json_bool(set, "md_render", s->settings.md_render);
+
+        int br = get_json_int(set, "brightness", s->settings.brightness);
+        if (br >= 10 && br <= 100) s->settings.brightness = br;
+
+        int fd = get_json_int(set, "font_delta", s->settings.font_delta);
+        if (fd >= 6 && fd <= 12) s->settings.font_delta = (fd >= 9) ? 9 : 6;
+        else                     s->settings.font_delta = 6;
+
+        int vol = get_json_int(set, "sound_volume", s->settings.sound_volume);
+        if (vol >= 0 && vol <= 100) s->settings.sound_volume = vol;
+
+        int ez = get_json_int(set, "editor_zoom", s->settings.editor_zoom);
+        if (ez >= -8 && ez <= 16) s->settings.editor_zoom = ez;
+
+        const cJSON *usbc = cJSON_GetObjectItemCaseSensitive(set, "usbc_mode");
+        if (cJSON_IsString(usbc) && usbc->valuestring) {
+            s->settings.usbc_mode = (strcasecmp(usbc->valuestring, "otg_host") == 0)
+                                    ? G3K_USBC_OTG_HOST : G3K_USBC_SERIAL_JTAG;
+        }
+        const cJSON *th = cJSON_GetObjectItemCaseSensitive(set, "theme");
+        if (cJSON_IsString(th) && th->valuestring) {
+            s->settings.theme = (strcasecmp(th->valuestring, "aqua") == 0)
+                                ? G3K_THEME_AQUA : G3K_THEME_GRAY;
+        }
+        const cJSON *ime = cJSON_GetObjectItemCaseSensitive(set, "ime_scheme");
+        if (cJSON_IsString(ime) && ime->valuestring) {
+            s->settings.ime_scheme = (strcasecmp(ime->valuestring, "wubi86") == 0) ? 1 : 0;
+        }
+    }
+
+    const cJSON *ser = cJSON_GetObjectItemCaseSensitive(root, "serial");
+    if (cJSON_IsObject(ser)) {
+        int baud = get_json_int(ser, "baud", (int)s->settings.serial_baud);
+        if (baud >= 1200 && baud <= 2000000) s->settings.serial_baud = (uint32_t)baud;
+        int eol = get_json_int(ser, "eol", (int)s->settings.serial_eol);
+        if (eol >= 0 && eol <= 3) s->settings.serial_eol = (uint8_t)eol;
+        s->settings.serial_hex        = get_json_bool(ser, "hex", s->settings.serial_hex);
+        s->settings.serial_live       = get_json_bool(ser, "live_mode", s->settings.serial_live);
+        s->settings.serial_local_echo = get_json_bool(ser, "local_echo", s->settings.serial_local_echo);
+        copy_json_str(ser, "ble_rx_uuid", s->settings.serial_ble_rx, sizeof(s->settings.serial_ble_rx));
+        copy_json_str(ser, "ble_tx_uuid", s->settings.serial_ble_tx, sizeof(s->settings.serial_ble_tx));
+        copy_json_str(ser, "ble_mac",     s->settings.serial_ble_mac, sizeof(s->settings.serial_ble_mac));
+        s->settings.serial_ble_atype = (uint8_t)get_json_int(ser, "ble_addr_type", s->settings.serial_ble_atype);
+        copy_json_str(ser, "ble_name",    s->settings.serial_ble_name, sizeof(s->settings.serial_ble_name));
+    }
+
+    const cJSON *ssh_cfg = cJSON_GetObjectItemCaseSensitive(root, "ssh_settings");
+    if (cJSON_IsObject(ssh_cfg)) {
+        int port = get_json_int(ssh_cfg, "default_port", (int)s->settings.ssh_default_port);
+        if (port > 0 && port <= 65535) s->settings.ssh_default_port = (uint16_t)port;
+        int term = get_json_int(ssh_cfg, "term_type", (int)s->settings.ssh_term_type);
+        if (term >= 0 && term <= 2) s->settings.ssh_term_type = (uint8_t)term;
+        int ka = get_json_int(ssh_cfg, "keepalive", (int)s->settings.ssh_keepalive);
+        if (ka >= 0 && ka <= 600) s->settings.ssh_keepalive = (uint16_t)ka;
+        int to = get_json_int(ssh_cfg, "timeout", (int)s->settings.ssh_timeout);
+        if (to >= 3 && to <= 120) s->settings.ssh_timeout = (uint16_t)to;
+        s->settings.ssh_live = get_json_bool(ssh_cfg, "live_mode", s->settings.ssh_live);
+    }
+
+    const cJSON *wifi = cJSON_GetObjectItemCaseSensitive(root, "wifi");
+    if (cJSON_IsObject(wifi)) {
+        s->wifi.enabled = get_json_bool(wifi, "enabled", s->wifi.enabled);
+        const cJSON *ssid = cJSON_GetObjectItemCaseSensitive(wifi, "ssid");
+        if (cJSON_IsString(ssid) && ssid->valuestring && ssid->valuestring[0]) {
+            copy_json_str(wifi, "ssid", s->wifi.ssid, sizeof(s->wifi.ssid));
+            copy_json_str(wifi, "password", s->wifi.password, sizeof(s->wifi.password));
+        }
+    }
+
+    const cJSON *nc = cJSON_GetObjectItemCaseSensitive(root, "nextcloud");
+    if (cJSON_IsObject(nc)) {
+        copy_json_str(nc, "url",        s->nextcloud.url,        sizeof(s->nextcloud.url));
+        copy_json_str(nc, "username",   s->nextcloud.username,   sizeof(s->nextcloud.username));
+        copy_json_str(nc, "password",   s->nextcloud.password,   sizeof(s->nextcloud.password));
+        copy_json_str(nc, "remote_dir", s->nextcloud.remote_dir, sizeof(s->nextcloud.remote_dir));
+        s->nextcloud.auto_sync = get_json_bool(nc, "auto_sync", s->nextcloud.auto_sync);
+        if (s->nextcloud.url[0]) {
+            s->nextcloud.status = G3K_NC_IDLE;
+            strcpy(s->nextcloud.last_sync_msg, "Ready");
+        }
+    }
+
+    const cJSON *ssh = cJSON_GetObjectItemCaseSensitive(root, "ssh_hosts");
+    if (cJSON_IsArray(ssh)) {
+        s->ssh_host_count = 0;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, ssh) {
+            if (!cJSON_IsObject(item) || s->ssh_host_count >= G3K_MAX_SSH_HOSTS) break;
+            g3k_ssh_host_t *h = &s->ssh_hosts[s->ssh_host_count];
+            memset(h, 0, sizeof(*h));
+            copy_json_str(item, "name", h->name, sizeof(h->name));
+            copy_json_str(item, "host", h->host, sizeof(h->host));
+            copy_json_str(item, "user", h->user, sizeof(h->user));
+            copy_json_str(item, "pass", h->pass, sizeof(h->pass));
+            int port = get_json_int(item, "port", 22);
+            h->port = (port > 0 && port <= 65535) ? (uint16_t)port : 22;
+            if (h->host[0]) s->ssh_host_count++;
+        }
+    }
+
+    const cJSON *streams = cJSON_GetObjectItemCaseSensitive(root, "media_streams");
+    if (cJSON_IsArray(streams)) {
+        s->stream_count = 0;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, streams) {
+            if (!cJSON_IsObject(item) || s->stream_count >= G3K_MAX_STREAMS) break;
+            g3k_media_stream_t *st = &s->streams[s->stream_count];
+            memset(st, 0, sizeof(*st));
+            copy_json_str(item, "name", st->name, sizeof(st->name));
+            copy_json_str(item, "url",  st->url,  sizeof(st->url));
+            const cJSON *co = cJSON_GetObjectItemCaseSensitive(item, "codec");
+            if (cJSON_IsString(co))      st->codec = str_to_codec(co->valuestring);
+            else if (cJSON_IsNumber(co)) st->codec = (uint8_t)co->valueint;
+            if (st->url[0]) s->stream_count++;
+        }
+    }
+
+    g3k_state_unlock();
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "Loaded config from %s", G3K_CONFIG_PATH);
+    return ESP_OK;
+}
+
+esp_err_t g3k_sd_config_save(void)
+{
+    if (!hal_sdcard_is_mounted()) return ESP_ERR_INVALID_STATE;
+
+    mkdir(G3K_DIR_CONFIG, 0775);
+
+    g3k_state_t *snap = malloc(sizeof(g3k_state_t));
+    if (!snap) return ESP_ERR_NO_MEM;
+    g3k_state_lock();
+    *snap = *g3k_state_get();
+    g3k_state_unlock();
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) { free(snap); return ESP_ERR_NO_MEM; }
+
+    cJSON_AddNumberToObject(root, "version", 1);
+
+    cJSON *set = cJSON_AddObjectToObject(root, "settings");
+    cJSON_AddStringToObject(set, "timezone", snap->settings.timezone);
+    cJSON_AddBoolToObject(set,   "ntp_enabled", snap->settings.ntp_enabled);
+    cJSON_AddBoolToObject(set,   "use_24h", snap->settings.use_24h);
+    cJSON_AddNumberToObject(set, "brightness", snap->settings.brightness);
+    cJSON_AddNumberToObject(set, "font_delta", snap->settings.font_delta);
+    cJSON_AddStringToObject(set, "usbc_mode",
+                            snap->settings.usbc_mode == G3K_USBC_OTG_HOST ? "otg_host" : "serial_jtag");
+    cJSON_AddStringToObject(set, "theme",
+                            snap->settings.theme == G3K_THEME_AQUA ? "aqua" : "gray");
+    cJSON_AddBoolToObject(set,   "sound_enabled", snap->settings.sound_enabled);
+    cJSON_AddNumberToObject(set, "sound_volume", snap->settings.sound_volume);
+    cJSON_AddStringToObject(set, "ime_scheme", snap->settings.ime_scheme == 1 ? "wubi86" : "pinyin");
+    cJSON_AddBoolToObject(set,   "md_render", snap->settings.md_render);
+    cJSON_AddNumberToObject(set, "editor_zoom", snap->settings.editor_zoom);
+    cJSON_AddStringToObject(set, "language", snap->settings.language);
+
+    cJSON *ser = cJSON_AddObjectToObject(root, "serial");
+    cJSON_AddNumberToObject(ser, "baud", snap->settings.serial_baud);
+    cJSON_AddNumberToObject(ser, "eol", snap->settings.serial_eol);
+    cJSON_AddBoolToObject(ser,   "hex", snap->settings.serial_hex);
+    cJSON_AddBoolToObject(ser,   "live_mode", snap->settings.serial_live);
+    cJSON_AddBoolToObject(ser,   "local_echo", snap->settings.serial_local_echo);
+    cJSON_AddStringToObject(ser, "ble_rx_uuid", snap->settings.serial_ble_rx);
+    cJSON_AddStringToObject(ser, "ble_tx_uuid", snap->settings.serial_ble_tx);
+    cJSON_AddStringToObject(ser, "ble_mac", snap->settings.serial_ble_mac);
+    cJSON_AddNumberToObject(ser, "ble_addr_type", snap->settings.serial_ble_atype);
+    cJSON_AddStringToObject(ser, "ble_name", snap->settings.serial_ble_name);
+
+    cJSON *ssh_cfg = cJSON_AddObjectToObject(root, "ssh_settings");
+    cJSON_AddNumberToObject(ssh_cfg, "default_port", snap->settings.ssh_default_port);
+    cJSON_AddNumberToObject(ssh_cfg, "term_type", snap->settings.ssh_term_type);
+    cJSON_AddNumberToObject(ssh_cfg, "keepalive", snap->settings.ssh_keepalive);
+    cJSON_AddNumberToObject(ssh_cfg, "timeout", snap->settings.ssh_timeout);
+    cJSON_AddBoolToObject(ssh_cfg,   "live_mode", snap->settings.ssh_live);
+
+    cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
+    cJSON_AddBoolToObject(wifi,   "enabled", snap->wifi.enabled);
+    cJSON_AddStringToObject(wifi, "ssid", snap->wifi.ssid);
+    cJSON_AddStringToObject(wifi, "password", snap->wifi.password);
+
+    cJSON *nc = cJSON_AddObjectToObject(root, "nextcloud");
+    cJSON_AddStringToObject(nc, "url", snap->nextcloud.url);
+    cJSON_AddStringToObject(nc, "username", snap->nextcloud.username);
+    cJSON_AddStringToObject(nc, "password", snap->nextcloud.password);
+    cJSON_AddStringToObject(nc, "remote_dir", snap->nextcloud.remote_dir);
+    cJSON_AddBoolToObject(nc,   "auto_sync", snap->nextcloud.auto_sync);
+
+    cJSON *ssh = cJSON_AddArrayToObject(root, "ssh_hosts");
+    for (size_t i = 0; i < snap->ssh_host_count && i < G3K_MAX_SSH_HOSTS; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "name", snap->ssh_hosts[i].name);
+        cJSON_AddStringToObject(it, "host", snap->ssh_hosts[i].host);
+        cJSON_AddNumberToObject(it, "port", snap->ssh_hosts[i].port);
+        cJSON_AddStringToObject(it, "user", snap->ssh_hosts[i].user);
+        cJSON_AddStringToObject(it, "pass", snap->ssh_hosts[i].pass);
+        cJSON_AddItemToArray(ssh, it);
+    }
+
+    cJSON *streams = cJSON_AddArrayToObject(root, "media_streams");
+    for (size_t i = 0; i < snap->stream_count && i < G3K_MAX_STREAMS; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "name", snap->streams[i].name);
+        cJSON_AddStringToObject(it, "url",  snap->streams[i].url);
+        cJSON_AddStringToObject(it, "codec", codec_to_str(snap->streams[i].codec));
+        cJSON_AddItemToArray(streams, it);
+    }
+
+    free(snap);
+
+    char *json = cJSON_Print(root);
+    cJSON_Delete(root);
+    if (!json) return ESP_ERR_NO_MEM;
+
+    /* Atomic write: write tmp -> fsync -> rename (serialized across tasks) */
+    io_lock();
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", G3K_CONFIG_PATH);
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        io_unlock();
+        cJSON_free(json);
+        ESP_LOGW(TAG, "Cannot open %s for write", tmp_path);
+        return ESP_FAIL;
+    }
+    size_t len = strlen(json);
+    size_t wr = fwrite(json, 1, len, fp);
+    fputc('\n', fp);
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+    cJSON_free(json);
+
+    if (wr != len) {
+        unlink(tmp_path);
+        io_unlock();
+        return ESP_FAIL;
+    }
+
+    unlink(G3K_CONFIG_PATH);
+    if (rename(tmp_path, G3K_CONFIG_PATH) != 0) {
+        io_unlock();
+        ESP_LOGW(TAG, "Atomic rename failed for %s", G3K_CONFIG_PATH);
+        return ESP_FAIL;
+    }
+    io_unlock();
+
+    ESP_LOGI(TAG, "Saved config to %s (%u bytes)", G3K_CONFIG_PATH, (unsigned)len);
+    return ESP_OK;
+}

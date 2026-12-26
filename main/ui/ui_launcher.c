@@ -217,7 +217,7 @@ static void add_sub(const char *section, char shortcut, const char *label, const
 
 static void build_sub_items(g3k_app_id_t app_id)
 {
-    static const char s_hist_keys[5] = { 'q', 'w', 'e', 'r', 't' };
+    static const char s_hist_keys[9] = { 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o' };
     s_sub_count = 0;
     s_md_has_recent   = false;
     s_ssh_has_hosts   = false;
@@ -225,15 +225,15 @@ static void build_sub_items(g3k_app_id_t app_id)
 
     switch (app_id) {
     case G3K_APP_MARKDOWN: {
-        /* Top section: RECENT files sorted newest-first -> shortcuts q w e r t */
+        /* Top section: RECENT files sorted newest-first (up to 9) -> shortcuts q w e r t y u i o */
         if (hal_sdcard_is_mounted()) {
-            recent_file_t *rf = calloc(16, sizeof(recent_file_t));
+            recent_file_t *rf = calloc(64, sizeof(recent_file_t));
             if (rf) {
                 size_t rn = 0;
                 DIR *d = opendir(G3K_DIR_NOTES);
                 if (d) {
                     struct dirent *ent;
-                    while ((ent = readdir(d)) != NULL && rn < 16) {
+                    while ((ent = readdir(d)) != NULL && rn < 64) {
                         if (ent->d_name[0] == '.') continue;
                         snprintf(rf[rn].name, sizeof(rf[rn].name), "%.63s", ent->d_name);
                         snprintf(rf[rn].full, sizeof(rf[rn].full), "%s/%.120s", G3K_DIR_NOTES, ent->d_name);
@@ -246,7 +246,7 @@ static void build_sub_items(g3k_app_id_t app_id)
                     closedir(d);
                 }
                 if (rn > 1) qsort(rf, rn, sizeof(recent_file_t), cmp_recent_desc);
-                size_t limit = rn < 5 ? rn : 5;
+                size_t limit = rn < 9 ? rn : 9;
                 for (size_t i = 0; i < limit; i++) {
                     add_sub("RECENT", s_hist_keys[i], rf[i].name, "", SUB_ACT_MD_OPEN_FILE, 0, rf[i].full);
                 }
@@ -303,7 +303,7 @@ static void build_sub_items(g3k_app_id_t app_id)
                          st->ssh_hosts[i].host, (unsigned)st->ssh_hosts[i].port);
             }
             const char *nm = st->ssh_hosts[i].name[0] ? st->ssh_hosts[i].name : st->ssh_hosts[i].host;
-            char sc = (i < 5) ? s_hist_keys[i] : 0;
+            char sc = (i < 9) ? s_hist_keys[i] : 0;
             add_sub("HOSTS", sc, nm, dst, SUB_ACT_SSH_HOST, (int)i, NULL);
         }
         s_ssh_has_hosts = (n > 0);
@@ -351,7 +351,7 @@ static void build_sub_items(g3k_app_id_t app_id)
         for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 2; i++) {
             const char *nm = st->streams[i].name[0] ? st->streams[i].name : "Stream";
             const char *cn = cnames[st->streams[i].codec < 4 ? st->streams[i].codec : 0];
-            char sc = (i < 5) ? s_hist_keys[i] : 0;
+            char sc = (i < 9) ? s_hist_keys[i] : 0;
             add_sub("STREAMS", sc, nm, cn, SUB_ACT_VID_STREAM, (int)i, NULL);
         }
         s_vid_has_streams = (n > 0);
@@ -1706,12 +1706,13 @@ static void update_launcher_hints(void)
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 2 || mode == 7) {
         const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Left",    "Back" },
-            { "Enter",   mode == 2 ? "Connect" : "Play" },
-            { "Space",   "Edit" },
-            { "Del",     "Delete" },
-            { "Alt+Z",   "Menu" },
+            { "Up/Down",  "Select" },
+            { "Left",     "Back" },
+            { "Enter",    mode == 2 ? "Connect" : "Play" },
+            { "Space",    "Edit" },
+            { "Del",      "Delete" },
+            { "Ctrl+[/]", "Move" },
+            { "Alt+Z",    "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 3) {
@@ -2127,6 +2128,54 @@ static void on_left_click(lv_event_t *e)
     render_right_pane();
 }
 
+static bool move_ssh_host(int idx, int delta)
+{
+    bool moved = false;
+    int dst = idx + delta;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (idx >= 0 && dst >= 0 &&
+        (size_t)idx < st->ssh_host_count && (size_t)dst < st->ssh_host_count) {
+        g3k_ssh_host_t tmp = st->ssh_hosts[idx];
+        st->ssh_hosts[idx] = st->ssh_hosts[dst];
+        st->ssh_hosts[dst] = tmp;
+        moved = true;
+    }
+    g3k_state_unlock();
+    if (moved) {
+        g3k_state_save_ssh();
+        s_sub_idx += delta;
+        build_sub_items(G3K_APP_SSH);
+        render_right_pane();
+        hal_audio_play(HAL_SFX_NAV);
+    }
+    return moved;
+}
+
+static bool move_vid_stream(int idx, int delta)
+{
+    bool moved = false;
+    int dst = idx + delta;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (idx >= 0 && dst >= 0 &&
+        (size_t)idx < st->stream_count && (size_t)dst < st->stream_count) {
+        g3k_media_stream_t tmp = st->streams[idx];
+        st->streams[idx] = st->streams[dst];
+        st->streams[dst] = tmp;
+        moved = true;
+    }
+    g3k_state_unlock();
+    if (moved) {
+        g3k_state_save_streams();
+        s_sub_idx += delta;
+        build_sub_items(G3K_APP_VIDEO);
+        render_right_pane();
+        hal_audio_play(HAL_SFX_NAV);
+    }
+    return moved;
+}
+
 static void ctx_ssh_edit_host(void *ud)
 {
     open_ssh_host_modal((int)(intptr_t)ud);
@@ -2136,6 +2185,9 @@ static void ctx_ssh_del_host(void *ud)
 {
     open_ssh_del_modal((int)(intptr_t)ud);
 }
+
+static void ctx_ssh_move_up(void *ud)   { move_ssh_host((int)(intptr_t)ud, -1); }
+static void ctx_ssh_move_down(void *ud) { move_ssh_host((int)(intptr_t)ud, +1); }
 
 static void ctx_vid_edit_stream(void *ud)
 {
@@ -2147,6 +2199,9 @@ static void ctx_vid_del_stream(void *ud)
     open_vid_del_modal((int)(intptr_t)ud);
 }
 
+static void ctx_vid_move_up(void *ud)   { move_vid_stream((int)(intptr_t)ud, -1); }
+static void ctx_vid_move_down(void *ud) { move_vid_stream((int)(intptr_t)ud, +1); }
+
 static void open_home_ctx(void)
 {
     if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
@@ -2154,18 +2209,22 @@ static void open_home_ctx(void)
         void *idx_p = (void *)(intptr_t)s_sub_items[s_sub_idx].param;
         if (act == SUB_ACT_SSH_HOST) {
             const g3k_ctx_item_t items[] = {
-                { "Edit Host",   "Space", ctx_ssh_edit_host, idx_p, NULL },
-                { "Delete Host", "Del",   ctx_ssh_del_host,  idx_p, NULL },
+                { "Edit Host",   "Space",  ctx_ssh_edit_host, idx_p, NULL },
+                { "Move Up",     "Ctrl+[", ctx_ssh_move_up,   idx_p, NULL },
+                { "Move Down",   "Ctrl+]", ctx_ssh_move_down, idx_p, NULL },
+                { "Delete Host", "Del",    ctx_ssh_del_host,  idx_p, NULL },
             };
-            ui_shell_open_ctx("HOST", items, 2);
+            ui_shell_open_ctx("HOST", items, 4);
             return;
         }
         if (act == SUB_ACT_VID_STREAM) {
             const g3k_ctx_item_t items[] = {
-                { "Edit Stream",   "Space", ctx_vid_edit_stream, idx_p, NULL },
-                { "Delete Stream", "Del",   ctx_vid_del_stream,  idx_p, NULL },
+                { "Edit Stream",   "Space",  ctx_vid_edit_stream, idx_p, NULL },
+                { "Move Up",       "Ctrl+[", ctx_vid_move_up,     idx_p, NULL },
+                { "Move Down",     "Ctrl+]", ctx_vid_move_down,   idx_p, NULL },
+                { "Delete Stream", "Del",    ctx_vid_del_stream,  idx_p, NULL },
             };
-            ui_shell_open_ctx("STREAM", items, 2);
+            ui_shell_open_ctx("STREAM", items, 4);
             return;
         }
     }
@@ -2270,21 +2329,26 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
             update_right_selection();
             return true;
         }
+        bool ctrl = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL)) != 0;
         if (s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
             sub_act_t act = s_sub_items[s_sub_idx].act;
             int param = s_sub_items[s_sub_idx].param;
             if (act == SUB_ACT_SSH_HOST) {
+                if (ctrl && (lv_key == '[' || hid == 0x2F)) { move_ssh_host(param, -1); return true; }
+                if (ctrl && (lv_key == ']' || hid == 0x30)) { move_ssh_host(param, +1); return true; }
                 if (lv_key == LV_KEY_DEL) { open_ssh_del_modal(param); return true; }
                 if (lv_key == ' ' || lv_key == 0x05) { open_ssh_host_modal(param); return true; }
             } else if (act == SUB_ACT_VID_STREAM) {
+                if (ctrl && (lv_key == '[' || hid == 0x2F)) { move_vid_stream(param, -1); return true; }
+                if (ctrl && (lv_key == ']' || hid == 0x30)) { move_vid_stream(param, +1); return true; }
                 if (lv_key == LV_KEY_DEL) { open_vid_del_modal(param); return true; }
                 if (lv_key == ' ' || lv_key == 0x05) { open_vid_stream_modal(param); return true; }
             }
         }
-        if (lv_key == '[') {
+        if (!ctrl && lv_key == '[') {
             if (adjust_sub_item(s_sub_idx, -1)) return true;
         }
-        if (lv_key == ']') {
+        if (!ctrl && lv_key == ']') {
             if (adjust_sub_item(s_sub_idx, 1)) return true;
         }
         if (lv_key == LV_KEY_ENTER) {
@@ -2292,8 +2356,8 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
             return true;
         }
 
-        /* Right-pane direct shortcut keys: q/w/e/r/t for hosts/recent, N for New Host, 1..9/0 for actions */
-        if (lv_key >= 0x20 && lv_key <= 0x7E) {
+        /* Right-pane direct shortcut keys: q..o for hosts/streams/recent, N for New, 1..9/0 for actions */
+        if (!ctrl && lv_key >= 0x20 && lv_key <= 0x7E) {
             char ch = (char)tolower((int)lv_key);
             for (size_t i = 0; i < s_sub_count; i++) {
                 if (s_sub_items[i].shortcut && tolower((unsigned char)s_sub_items[i].shortcut) == ch) {

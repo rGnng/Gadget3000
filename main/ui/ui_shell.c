@@ -279,7 +279,7 @@ void ui_shell_refresh_ime_ui(void)
         if (mode == G3K_IME_PY)        icon = &g3k_st_icon_ime_py;
         else if (mode == G3K_IME_WB86) icon = &g3k_st_icon_ime_wb;
         lv_image_set_src(s_img_ime, icon);
-        lv_obj_set_style_image_recolor(s_img_ime, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_image_recolor(s_img_ime, G3K_COL_BAR_MUTED, 0);
         lv_obj_center(s_img_ime);
     }
 
@@ -1353,9 +1353,9 @@ static void apply_shell_styles(void)
     }
     if (s_lbl_periph_plus) {
         lv_obj_set_style_text_font(s_lbl_periph_plus, f->mono_sm, 0);
-        lv_obj_set_style_text_color(s_lbl_periph_plus, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_text_color(s_lbl_periph_plus, G3K_COL_BAR_MUTED, 0);
     }
-    if (s_img_periph) lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_TEXT, 0);
+    if (s_img_periph) lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_MUTED, 0);
     if (s_lbl_bat)    lv_obj_set_style_text_font(s_lbl_bat, f->mono_md, 0);
     if (s_content)    lv_obj_set_style_bg_color(s_content, G3K_COL_BG, 0);
     if (s_keybar) {
@@ -1521,11 +1521,11 @@ static void status_timer_cb(lv_timer_t *t)
     }
     lv_label_set_text(s_lbl_clock, clk);
 
-    /* Nextcloud sync status: idle/synced = cloud (normal), syncing = iOS 5 spinner, error = cloud+X */
+    /* Nextcloud sync status: idle/synced = cloud (clock color), syncing = iOS 5 spinner, error = cloud+X */
     switch (nc_stat) {
     case G3K_NC_SYNCING:
         lv_image_set_src(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame]);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         nc_spin_set_active(true);
         break;
@@ -1533,7 +1533,7 @@ static void status_timer_cb(lv_timer_t *t)
     case G3K_NC_IDLE:
         nc_spin_set_active(false);
         lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         break;
     case G3K_NC_ERROR:
@@ -1561,31 +1561,30 @@ static void status_timer_cb(lv_timer_t *t)
         else if (periph.periph_mask & G3K_PERIPH_USB_SERIAL) picon = &g3k_st_icon_usb_plug;
 
         lv_image_set_src(s_img_periph, picon);
-        lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_MUTED, 0);
         if (pcount > 1) lv_obj_remove_flag(s_lbl_periph_plus, LV_OBJ_FLAG_HIDDEN);
         else            lv_obj_add_flag(s_lbl_periph_plus, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_periph_box, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* Bluetooth (dim when not connected, normal when connected) */
-    if (bt.connected) {
-        lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_TEXT, 0);
-    } else {
-        lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_MUTED, 0);
-    }
+    /* Bluetooth (dim when not connected, clock color when connected) */
+    lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_MUTED, 0);
+    lv_obj_set_style_image_opa(s_img_bt, bt.connected ? LV_OPA_COVER : LV_OPA_40, 0);
 
     /* Wi-Fi (Bootstrap SVG icon) */
     if (wifi.connected) {
         lv_image_set_src(s_img_wifi, &g3k_st_icon_wifi);
-        lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
+        lv_obj_set_style_image_opa(s_img_wifi, LV_OPA_COVER, 0);
     } else {
         lv_image_set_src(s_img_wifi, &g3k_st_icon_wifi_off);
         lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
+        lv_obj_set_style_image_opa(s_img_wifi, LV_OPA_40, 0);
     }
 
     /* Battery / USB Power (36x20 V2 iOS proportional icon + percentage; red only on low battery) */
     char btxt[16];
-    lv_color_t bcol = G3K_COL_BAR_TEXT;
+    lv_color_t bcol = G3K_COL_BAR_MUTED;
     const lv_image_dsc_t *bicon = &g3k_st_icon_bat_100;
     if (!bat.present) {
         bicon = &g3k_st_icon_plug;
@@ -1730,7 +1729,7 @@ void ui_shell_init(void)
 
     s_img_nc = lv_image_create(right);
     lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
-    lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_TEXT, 0);
+    lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
     lv_obj_set_style_image_recolor_opa(s_img_nc, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
 
@@ -1748,7 +1747,7 @@ void ui_shell_init(void)
 
     s_img_ime = lv_image_create(s_btn_ime);
     lv_image_set_src(s_img_ime, &g3k_st_icon_ime_en);
-    lv_obj_set_style_image_recolor(s_img_ime, G3K_COL_BAR_TEXT, 0);
+    lv_obj_set_style_image_recolor(s_img_ime, G3K_COL_BAR_MUTED, 0);
     lv_obj_set_style_image_recolor_opa(s_img_ime, LV_OPA_COVER, 0);
     lv_obj_center(s_img_ime);
 
@@ -1766,7 +1765,7 @@ void ui_shell_init(void)
 
     s_img_periph = lv_image_create(s_periph_box);
     lv_image_set_src(s_img_periph, &g3k_st_icon_usb_plug);
-    lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_TEXT, 0);
+    lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_MUTED, 0);
     lv_obj_set_style_image_recolor_opa(s_img_periph, LV_OPA_COVER, 0);
 
     s_lbl_periph_plus = lv_label_create(s_periph_box);
@@ -1777,11 +1776,13 @@ void ui_shell_init(void)
     lv_image_set_src(s_img_bt, &g3k_st_icon_bluetooth);
     lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_MUTED, 0);
     lv_obj_set_style_image_recolor_opa(s_img_bt, LV_OPA_COVER, 0);
+    lv_obj_set_style_image_opa(s_img_bt, LV_OPA_40, 0);
 
     s_img_wifi = lv_image_create(right);
     lv_image_set_src(s_img_wifi, &g3k_st_icon_wifi_off);
     lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
     lv_obj_set_style_image_recolor_opa(s_img_wifi, LV_OPA_COVER, 0);
+    lv_obj_set_style_image_opa(s_img_wifi, LV_OPA_40, 0);
 
     /* Battery icon + percentage */
     s_bat_box = lv_obj_create(right);
@@ -1796,7 +1797,7 @@ void ui_shell_init(void)
 
     s_img_bat = lv_image_create(s_bat_box);
     lv_image_set_src(s_img_bat, &g3k_st_icon_bat_100);
-    lv_obj_set_style_image_recolor(s_img_bat, G3K_COL_BAR_TEXT, 0);
+    lv_obj_set_style_image_recolor(s_img_bat, G3K_COL_BAR_MUTED, 0);
     lv_obj_set_style_image_recolor_opa(s_img_bat, LV_OPA_COVER, 0);
 
     s_lbl_bat = lv_label_create(s_bat_box);

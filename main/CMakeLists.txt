@@ -21,6 +21,7 @@ idf_component_register(
         "ui/ui_shell.c"
         "ui/ui_key_icons.c"
         "ui/ui_status_icons.c"
+        "ui/ui_cursor_icon.c"
         "ui/ui_launcher.c"
         "ui/ui_editor.c"
         "apps/app_settings.c"

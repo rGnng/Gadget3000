@@ -1461,9 +1461,17 @@ static bool files_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
             move_selection(s_selected - 1, false);
             return true;
         }
-        if (lv_key == LV_KEY_ENTER || lv_key == LV_KEY_RIGHT) {
+        if (lv_key == LV_KEY_ENTER) {
             hal_audio_play(HAL_SFX_CONFIRM);
             do_open_selected();
+            return true;
+        }
+        if (lv_key == LV_KEY_RIGHT) {
+            if (s_entries && s_selected >= 0 && (size_t)s_selected < s_entry_count &&
+                s_entries[s_selected].is_dir && !s_entries[s_selected].is_up) {
+                hal_audio_play(HAL_SFX_NAV);
+                do_open_selected();
+            }
             return true;
         }
     }

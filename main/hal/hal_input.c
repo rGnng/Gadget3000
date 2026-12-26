@@ -1,5 +1,6 @@
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
+#include "ui/ui_cursor_icon.h"
 #include "app_config.h"
 
 #include <string.h>
@@ -266,13 +267,10 @@ esp_err_t hal_input_init(lv_display_t *disp)
     lv_indev_set_display(s_mouse_indev, disp);
     lv_indev_set_read_cb(s_mouse_indev, mouse_read_cb);
 
-    /* Minimal crisp square pointer cursor (shown when mouse moves) */
-    s_cursor_obj = lv_obj_create(lv_layer_sys());
-    lv_obj_set_size(s_cursor_obj, 10, 10);
-    lv_obj_set_style_radius(s_cursor_obj, 0, 0);
-    lv_obj_set_style_bg_color(s_cursor_obj, lv_color_hex(0xE8E8E8), 0);
-    lv_obj_set_style_border_color(s_cursor_obj, lv_color_hex(0x080808), 0);
-    lv_obj_set_style_border_width(s_cursor_obj, 1, 0);
+    /* Crisp ARGB8888 arrow pointer cursor (white fill + black outline, hotspot at top-left tip) */
+    s_cursor_obj = lv_image_create(lv_layer_sys());
+    lv_image_set_src(s_cursor_obj, &g3k_cursor_arrow);
+    lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
     lv_indev_set_cursor(s_mouse_indev, s_cursor_obj);
 

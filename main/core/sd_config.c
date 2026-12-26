@@ -121,6 +121,12 @@ esp_err_t g3k_sd_config_load(void)
 
         int br = get_json_int(set, "brightness", s->settings.brightness);
         if (br >= 10 && br <= 100) s->settings.brightness = br;
+        int dm = get_json_int(set, "dim_after_min", (int)s->settings.dim_after_min);
+        if (dm >= 0 && dm <= 120) s->settings.dim_after_min = (uint16_t)dm;
+        int sm = get_json_int(set, "sleep_after_min", (int)s->settings.sleep_after_min);
+        if (sm >= 0 && sm <= 240) s->settings.sleep_after_min = (uint16_t)sm;
+        int om = get_json_int(set, "poweroff_after_min", (int)s->settings.poweroff_after_min);
+        if (om >= 0 && om <= 480) s->settings.poweroff_after_min = (uint16_t)om;
 
         int fd = get_json_int(set, "font_delta", s->settings.font_delta);
         if (fd >= 6 && fd <= 12) s->settings.font_delta = (fd >= 9) ? 9 : 6;
@@ -263,6 +269,9 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddBoolToObject(set,   "ntp_enabled", snap->settings.ntp_enabled);
     cJSON_AddBoolToObject(set,   "use_24h", snap->settings.use_24h);
     cJSON_AddNumberToObject(set, "brightness", snap->settings.brightness);
+    cJSON_AddNumberToObject(set, "dim_after_min", snap->settings.dim_after_min);
+    cJSON_AddNumberToObject(set, "sleep_after_min", snap->settings.sleep_after_min);
+    cJSON_AddNumberToObject(set, "poweroff_after_min", snap->settings.poweroff_after_min);
     cJSON_AddNumberToObject(set, "font_delta", snap->settings.font_delta);
     cJSON_AddStringToObject(set, "usbc_mode",
                             snap->settings.usbc_mode == G3K_USBC_OTG_HOST ? "otg_host" : "serial_jtag");

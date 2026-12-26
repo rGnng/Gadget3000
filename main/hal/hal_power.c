@@ -10,6 +10,8 @@
 #include "freertos/semphr.h"
 #include "bsp/esp-bsp.h"
 #include "driver/i2c_master.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 static const char *TAG = "hal_power";
@@ -23,10 +25,11 @@ static SemaphoreHandle_t       s_exp1_mtx   = NULL;
 #define INA226_REG_SHUNT_V   0x01
 #define INA226_REG_BUS_V     0x02
 
-/* Tab5 IO Expander 1 (0x44) charger control pins (from tab5tris board_power.cpp) */
+/* Tab5 IO Expander 1 (0x44) charger & poweroff control pins */
 #define TAB5_CHG_ENABLE_PIN  IO_EXPANDER_PIN_NUM_7
 #define TAB5_CHG_STATUS_PIN  IO_EXPANDER_PIN_NUM_6
 #define TAB5_CHG_NORMAL_PIN  IO_EXPANDER_PIN_NUM_5
+#define TAB5_PWROFF_PIN      IO_EXPANDER_PIN_NUM_4
 #define TAB5_MIN_PACK_MV     5500
 #define TAB5_MAX_PACK_MV     9000
 
@@ -93,7 +96,120 @@ static bool  s_chg_latched   = false;
 static int   s_chg_on_cnt    = 0;
 static int   s_chg_off_cnt   = 0;
 
-/* Background battery monitor matching M5Unified Tab5 (INA226 + IP2326):
+static volatile hal_pwr_state_t s_pwr_state      = HAL_PWR_AWAKE;
+static volatile int64_t         s_last_act_us    = 0;
+static hal_pwr_state_cb_t       s_pwr_state_cb   = NULL;
+
+static void set_pwr_state(hal_pwr_state_t next)
+{
+    if (s_pwr_state == next) return;
+    s_pwr_state = next;
+
+    g3k_state_lock();
+    int user_br = g3k_state_get()->settings.brightness;
+    g3k_state_unlock();
+    if (user_br < 10)  user_br = 10;
+    if (user_br > 100) user_br = 100;
+
+    if (next == HAL_PWR_AWAKE) {
+        bsp_display_brightness_set(user_br);
+    } else if (next == HAL_PWR_DIMMED) {
+        int dim_br = (user_br > 10) ? 10 : (user_br > 4 ? user_br / 2 : 4);
+        bsp_display_brightness_set(dim_br);
+    } else if (next == HAL_PWR_SLEEP) {
+        bsp_display_brightness_set(0);
+    }
+
+    if (s_pwr_state_cb) {
+        s_pwr_state_cb(next);
+    }
+}
+
+void hal_power_set_state_cb(hal_pwr_state_cb_t cb)
+{
+    s_pwr_state_cb = cb;
+}
+
+hal_pwr_state_t hal_power_get_state(void)
+{
+    return s_pwr_state;
+}
+
+void hal_power_note_activity(void)
+{
+    s_last_act_us = esp_timer_get_time();
+    if (s_pwr_state != HAL_PWR_AWAKE) {
+        set_pwr_state(HAL_PWR_AWAKE);
+    }
+}
+
+bool hal_power_wake_if_asleep(void)
+{
+    s_last_act_us = esp_timer_get_time();
+    if (s_pwr_state == HAL_PWR_SLEEP) {
+        set_pwr_state(HAL_PWR_AWAKE);
+        return true; /* Caller should swallow the wake-up event */
+    }
+    if (s_pwr_state == HAL_PWR_DIMMED) {
+        set_pwr_state(HAL_PWR_AWAKE);
+    }
+    return false;
+}
+
+void hal_power_shutdown(void)
+{
+    ESP_LOGW(TAG, "Auto power-off triggered");
+    bsp_display_brightness_set(0);
+
+    if (s_exp1_mtx) xSemaphoreTake(s_exp1_mtx, pdMS_TO_TICKS(500));
+    esp_io_expander_handle_t io = bsp_io_expander1_init();
+    if (io) {
+        esp_io_expander_set_dir(io, TAB5_PWROFF_PIN, IO_EXPANDER_OUTPUT);
+        esp_io_expander_set_output_mode(io, TAB5_PWROFF_PIN, IO_EXPANDER_OUTPUT_MODE_PUSH_PULL);
+        /* Official Tab5 poweroff pulse sequence (3x HIGH 100ms / LOW 100ms) */
+        for (int i = 0; i < 3; i++) {
+            esp_io_expander_set_level(io, TAB5_PWROFF_PIN, 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_io_expander_set_level(io, TAB5_PWROFF_PIN, 0);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+    if (s_exp1_mtx) xSemaphoreGive(s_exp1_mtx);
+
+    /* Fallback if USB-C keeps power rail alive after PWROFF pulse */
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_deep_sleep_start();
+}
+
+static void check_idle_power(void)
+{
+    if (s_last_act_us == 0) {
+        s_last_act_us = esp_timer_get_time();
+        return;
+    }
+    int64_t idle_sec = (esp_timer_get_time() - s_last_act_us) / 1000000LL;
+    if (idle_sec < 0) idle_sec = 0;
+
+    g3k_state_lock();
+    uint16_t dim_m = g3k_state_get()->settings.dim_after_min;
+    uint16_t slp_m = g3k_state_get()->settings.sleep_after_min;
+    uint16_t off_m = g3k_state_get()->settings.poweroff_after_min;
+    g3k_state_unlock();
+
+    if (off_m > 0 && idle_sec >= (int64_t)off_m * 60LL) {
+        hal_power_shutdown();
+        return;
+    }
+    if (slp_m > 0 && idle_sec >= (int64_t)slp_m * 60LL) {
+        if (s_pwr_state != HAL_PWR_SLEEP) set_pwr_state(HAL_PWR_SLEEP);
+        return;
+    }
+    if (dim_m > 0 && idle_sec >= (int64_t)dim_m * 60LL) {
+        if (s_pwr_state == HAL_PWR_AWAKE) set_pwr_state(HAL_PWR_DIMMED);
+    }
+}
+
+/* Background battery & idle-power monitor matching M5Unified Tab5 (INA226 + IP2326):
  * Probe pack presence ONCE at boot (or while pack is absent); NEVER pause
  * CHG_EN while a battery is present, because toggling IP2326 CHG_EN resets
  * its charge-complete latch and forces repeated top-off cycles when full. */
@@ -103,10 +219,13 @@ static void battery_monitor_task(void *arg)
     bool pack_present = false;
     bool need_probe   = true;
     int  no_pack_wait = 0;
+    s_last_act_us     = esp_timer_get_time();
 
     while (1) {
+        check_idle_power();
+
         if (!s_ina226_dev) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
 
@@ -188,11 +307,11 @@ esp_err_t hal_power_init(void)
             uint8_t init_cfg[2] = { 0x45, 0x27 };
             i2c_write_reg(s_ina226_dev, INA226_REG_CONFIG, init_cfg, 2);
             ESP_LOGI(TAG, "INA226 battery monitor attached at 0x%02X", G3K_INA226_ADDR);
-            xTaskCreate(battery_monitor_task, "g3k_bat", 3072, NULL, 3, NULL);
         }
     } else {
         ESP_LOGW(TAG, "INA226 not detected at 0x%02X", G3K_INA226_ADDR);
     }
+    xTaskCreate(battery_monitor_task, "g3k_bat", 4096, NULL, 3, NULL);
 
     /* Probe & attach RX8130CE RTC (0x32) */
     if (i2c_master_probe(bus, G3K_RTC_RX8130_ADDR, 50) == ESP_OK) {
@@ -253,9 +372,14 @@ esp_err_t hal_power_update_battery(void)
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
 
-    /* Hysteresis + debounce on charging flag so momentary load spikes don't flicker icon */
+    /* External power / charging indicator with hysteresis:
+     * - Plugged in & charging: current_ma > +20 mA
+     * - Plugged in & 100% full (external power carries system load): current_ma ~ -5..+5 mA
+     * - Unplugged (battery powering Tab5): current_ma <= -120..-500 mA
+     * Keep charging icon ON whenever external power is present (even when full),
+     * and turn OFF cleanly once genuine battery discharge (<= -60 mA) occurs. */
     if (!s_chg_latched) {
-        if (current_ma >= 25.0f) {
+        if (current_ma >= -25.0f) {
             if (++s_chg_on_cnt >= 2) {
                 s_chg_latched = true;
                 s_chg_off_cnt = 0;
@@ -264,8 +388,8 @@ esp_err_t hal_power_update_battery(void)
             s_chg_on_cnt = 0;
         }
     } else {
-        if (current_ma <= 5.0f) {
-            if (++s_chg_off_cnt >= 4) {
+        if (current_ma <= -60.0f) {
+            if (++s_chg_off_cnt >= 2) {
                 s_chg_latched = false;
                 s_chg_on_cnt  = 0;
             }

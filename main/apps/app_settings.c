@@ -89,6 +89,11 @@ static const char *s_tz_values[] = {
 };
 #define TZ_COUNT (sizeof(s_tz_values) / sizeof(s_tz_values[0]))
 
+static const uint16_t s_dim_opts[] = { 0, 1, 2, 5, 10, 15, 30 };
+static const uint16_t s_slp_opts[] = { 0, 2, 5, 10, 15, 30, 60 };
+static const uint16_t s_off_opts[] = { 0, 15, 30, 60, 120 };
+#define ARR_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
 static void render_panel(void);
 static void open_edit_modal(set_edit_field_t field);
 static void close_edit_modal(void);
@@ -99,7 +104,7 @@ static int item_count(settings_tab_t tab)
     switch (tab) {
     case SET_TAB_NETWORK:   return 6 + (int)s_wifi_ap_n;
     case SET_TAB_DATETIME:  return 6;
-    case SET_TAB_DISPLAY:   return 3;
+    case SET_TAB_DISPLAY:   return 6;
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
@@ -115,7 +120,7 @@ static bool item_is_adjustable(settings_tab_t tab, int idx)
     switch (tab) {
     case SET_TAB_NETWORK:   return idx == 0;
     case SET_TAB_DATETIME:  return idx <= 2;
-    case SET_TAB_DISPLAY:   return idx <= 2;
+    case SET_TAB_DISPLAY:   return idx <= 5;
     case SET_TAB_SOUND:     return idx <= 1;
     case SET_TAB_USBC:      return idx == 0;
     case SET_TAB_LANGUAGE:  return idx == 1;
@@ -333,6 +338,37 @@ static void adjust_brightness(int delta)
     int br = g3k_state_get()->settings.brightness;
     g3k_state_unlock();
     set_brightness_val(br + delta);
+}
+
+static uint16_t step_u16_opt(uint16_t cur, const uint16_t *opts, size_t n, int delta)
+{
+    size_t idx = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (opts[i] == cur) { idx = i; break; }
+        if (opts[i] < cur) idx = i;
+    }
+    int next = ((int)idx + delta + (int)n) % (int)n;
+    return opts[next];
+}
+
+static void fmt_min_opt(uint16_t m, char *out, size_t sz)
+{
+    if (m == 0)              snprintf(out, sz, "Off");
+    else if (m >= 60 && (m % 60) == 0) snprintf(out, sz, "%uh", (unsigned)(m / 60));
+    else                     snprintf(out, sz, "%um", (unsigned)m);
+}
+
+static void adjust_power_timer(int which, int delta)
+{
+    g3k_state_lock();
+    g3k_sys_settings_t *ss = &g3k_state_get()->settings;
+    if (which == 0)      ss->dim_after_min      = step_u16_opt(ss->dim_after_min,      s_dim_opts, ARR_LEN(s_dim_opts), delta);
+    else if (which == 1) ss->sleep_after_min    = step_u16_opt(ss->sleep_after_min,    s_slp_opts, ARR_LEN(s_slp_opts), delta);
+    else if (which == 2) ss->poweroff_after_min = step_u16_opt(ss->poweroff_after_min, s_off_opts, ARR_LEN(s_off_opts), delta);
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    hal_power_note_activity();
+    render_panel();
 }
 
 static void step_brightness(void)
@@ -783,6 +819,9 @@ static void activate_item(int idx)
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); cycle_theme(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_NAV); cycle_font_size(); }
         else if (idx == 2) { hal_audio_play(HAL_SFX_NAV); step_brightness(); }
+        else if (idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, 1); }
+        else if (idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, 1); }
+        else if (idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, 1); }
         break;
     case SET_TAB_SOUND:
         if (idx == 0)      { toggle_sound_enabled(); }
@@ -846,6 +885,9 @@ static bool adjust_item(int delta)
             return true;
         }
         if (s_idx == 2) { hal_audio_play(HAL_SFX_NAV); adjust_brightness(delta * 10); return true; }
+        if (s_idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, delta); return true; }
+        if (s_idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, delta); return true; }
+        if (s_idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, delta); return true; }
         break;
     case SET_TAB_SOUND:
         if (s_idx == 0) { toggle_sound_enabled(); return true; }
@@ -1003,15 +1045,25 @@ static void render_panel(void)
 
     case SET_TAB_DISPLAY: {
         g3k_state_lock();
-        int fdelta = g3k_state_get()->settings.font_delta;
-        int bright = g3k_state_get()->settings.brightness;
+        int      fdelta = g3k_state_get()->settings.font_delta;
+        int      bright = g3k_state_get()->settings.brightness;
+        uint16_t dim_m  = g3k_state_get()->settings.dim_after_min;
+        uint16_t slp_m  = g3k_state_get()->settings.sleep_after_min;
+        uint16_t off_m  = g3k_state_get()->settings.poweroff_after_min;
         g3k_state_unlock();
 
-        char br[16];
+        char br[16], dim_s[16], slp_s[16], off_s[16];
         snprintf(br, sizeof(br), "%d%%", bright);
-        make_opt_row(s_body, "Theme",      g3k_theme_get() == G3K_THEME_GRAY ? "Gray" : "Aqua", foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Font Size",  fdelta >= 9 ? "Large" : "Normal",                    foc && s_idx == 1, on_row_click, (void *)1, NULL);
-        make_opt_row(s_body, "Brightness", br,                                                  foc && s_idx == 2, on_row_click, (void *)2, NULL);
+        fmt_min_opt(dim_m, dim_s, sizeof(dim_s));
+        fmt_min_opt(slp_m, slp_s, sizeof(slp_s));
+        fmt_min_opt(off_m, off_s, sizeof(off_s));
+
+        make_opt_row(s_body, "Theme",          g3k_theme_get() == G3K_THEME_GRAY ? "Gray" : "Aqua", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_opt_row(s_body, "Font Size",      fdelta >= 9 ? "Large" : "Normal",                    foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_opt_row(s_body, "Brightness",     br,                                                  foc && s_idx == 2, on_row_click, (void *)2, NULL);
+        make_opt_row(s_body, "Dim After",      dim_s,                                               foc && s_idx == 3, on_row_click, (void *)3, NULL);
+        make_opt_row(s_body, "Sleep After",    slp_s,                                               foc && s_idx == 4, on_row_click, (void *)4, NULL);
+        make_opt_row(s_body, "Turn Off After", off_s,                                               foc && s_idx == 5, on_row_click, (void *)5, NULL);
         break;
     }
 

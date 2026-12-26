@@ -1,4 +1,5 @@
 #include "hal/hal_input.h"
+#include "hal/hal_power.h"
 #include "app_config.h"
 
 #include <string.h>
@@ -102,7 +103,9 @@ uint32_t hal_input_hid_to_lvkey(uint8_t mod, uint8_t code)
 
 void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode)
 {
-    if (!s_key_q || hid_keycode == 0) return;
+    if (hid_keycode == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    if (!s_key_q) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
     if (lv_key == 0) return;
     key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode };
@@ -111,7 +114,9 @@ void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode)
 
 void hal_input_push_hid_repeat(uint8_t modifier, uint8_t hid_keycode)
 {
-    if (!s_key_q || hid_keycode == 0) return;
+    if (hid_keycode == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    if (!s_key_q) return;
     /* Never pile up auto-repeat events while LVGL hasn't drained the previous step */
     if (uxQueueMessagesWaiting(s_key_q) > 0) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
@@ -122,7 +127,9 @@ void hal_input_push_hid_repeat(uint8_t modifier, uint8_t hid_keycode)
 
 void hal_input_push_key(uint32_t lv_key)
 {
-    if (!s_key_q || lv_key == 0) return;
+    if (lv_key == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    if (!s_key_q) return;
     key_ev_t ev = { .lv_key = lv_key, .mod = 0, .hid = 0 };
     xQueueSend(s_key_q, &ev, 0);
 }
@@ -130,6 +137,11 @@ void hal_input_push_key(uint32_t lv_key)
 void hal_input_push_mouse(int dx, int dy, bool left_btn, int8_t wheel)
 {
     (void)wheel;
+    if (dx != 0 || dy != 0 || left_btn || wheel != 0) {
+        if (hal_power_wake_if_asleep()) {
+            left_btn = false;
+        }
+    }
     s_mouse_x += dx;
     s_mouse_y += dy;
     if (s_mouse_x < 0) s_mouse_x = 0;

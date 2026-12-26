@@ -36,6 +36,9 @@ esp_err_t g3k_state_init(void)
     s_state.battery.percent = 100;
     s_state.battery.voltage_v = 7.80f;
     s_state.settings.brightness = 85;
+    s_state.settings.dim_after_min      = 5;
+    s_state.settings.sleep_after_min    = 10;
+    s_state.settings.poweroff_after_min = 0;
     s_state.settings.font_delta = 6;
     s_state.settings.usbc_mode     = G3K_USBC_SERIAL_JTAG;
     s_state.settings.theme         = G3K_THEME_GRAY;
@@ -75,6 +78,10 @@ esp_err_t g3k_state_init(void)
         if (nvs_get_i32(h, "bright", &br) == ESP_OK && br >= 10 && br <= 100) {
             s_state.settings.brightness = (int)br;
         }
+        uint16_t pm = 0;
+        if (nvs_get_u16(h, "dim_m", &pm) == ESP_OK && pm <= 120) s_state.settings.dim_after_min = pm;
+        if (nvs_get_u16(h, "slp_m", &pm) == ESP_OK && pm <= 240) s_state.settings.sleep_after_min = pm;
+        if (nvs_get_u16(h, "off_m", &pm) == ESP_OK && pm <= 480) s_state.settings.poweroff_after_min = pm;
         int32_t fd = 6;
         if (nvs_get_i32(h, "fdelta", &fd) == ESP_OK && fd >= 6 && fd <= 12) {
             s_state.settings.font_delta = (fd >= 9) ? 9 : 6;
@@ -231,6 +238,9 @@ static esp_err_t save_settings_nvs(void)
     nvs_set_u8(h, "ntp", s_state.settings.ntp_enabled ? 1 : 0);
     nvs_set_u8(h, "use24h", s_state.settings.use_24h ? 1 : 0);
     nvs_set_i32(h, "bright", s_state.settings.brightness);
+    nvs_set_u16(h, "dim_m", s_state.settings.dim_after_min);
+    nvs_set_u16(h, "slp_m", s_state.settings.sleep_after_min);
+    nvs_set_u16(h, "off_m", s_state.settings.poweroff_after_min);
     nvs_set_i32(h, "fdelta", s_state.settings.font_delta);
     nvs_set_u8(h, "usbc", s_state.settings.usbc_mode);
     nvs_set_u8(h, "theme", s_state.settings.theme);

@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
@@ -35,6 +36,7 @@ static lv_obj_t *s_key_left   = NULL;
 static lv_obj_t *s_key_hints  = NULL;
 static lv_obj_t *s_key_right  = NULL;
 static lv_obj_t *s_ime_bar    = NULL;
+static lv_obj_t *s_sleep_overlay = NULL;
 static lv_obj_t *s_focus_sink = NULL;
 
 /* Status bar widgets */
@@ -1392,10 +1394,44 @@ static void nc_spin_set_active(bool active)
     }
 }
 
+static void sync_sleep_overlay(hal_pwr_state_t st)
+{
+    if (!s_sleep_overlay) return;
+    if (st == HAL_PWR_SLEEP) lv_obj_remove_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+    else                     lv_obj_add_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void on_pwr_state_changed(hal_pwr_state_t st)
+{
+    if (!s_sleep_overlay) return;
+    if (bsp_display_lock(80)) {
+        sync_sleep_overlay(st);
+        bsp_display_unlock();
+    }
+}
+
+static void on_sleep_overlay_press(lv_event_t *e)
+{
+    (void)e;
+    hal_power_wake_if_asleep();
+    sync_sleep_overlay(HAL_PWR_AWAKE);
+}
+
+static void on_pointer_activity(lv_event_t *e)
+{
+    (void)e;
+    if (hal_power_get_state() != HAL_PWR_SLEEP) {
+        hal_power_note_activity();
+    }
+}
+
 /* ==================== STATUS BAR LIVE UPDATE ==================== */
 static void status_timer_cb(lv_timer_t *t)
 {
     (void)t;
+
+    /* Status bar live update */
+    sync_sleep_overlay(hal_power_get_state());
 
     time_t now = 0;
     struct tm tm_now = {0};
@@ -1772,6 +1808,29 @@ void ui_shell_init(void)
 
     lv_timer_create(status_timer_cb, 1000, NULL);
     status_timer_cb(NULL);
+
+    /* Transparent full-screen wake shield (active only in SLEEP so first touch wakes cleanly) */
+    s_sleep_overlay = lv_obj_create(lv_layer_sys());
+    lv_obj_set_size(s_sleep_overlay, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_sleep_overlay, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_sleep_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(s_sleep_overlay, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_sleep_overlay, 0, 0);
+    lv_obj_set_style_radius(s_sleep_overlay, 0, 0);
+    lv_obj_set_style_pad_all(s_sleep_overlay, 0, 0);
+    lv_obj_add_event_cb(s_sleep_overlay, on_sleep_overlay_press, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+    if (grp) lv_group_remove_obj(s_sleep_overlay);
+
+    /* Reset idle timer & wake from DIMMED on any touch/pointer tap */
+    lv_indev_t *ind = lv_indev_get_next(NULL);
+    while (ind) {
+        if (lv_indev_get_type(ind) == LV_INDEV_TYPE_POINTER) {
+            lv_indev_add_event_cb(ind, on_pointer_activity, LV_EVENT_PRESSED, NULL);
+        }
+        ind = lv_indev_get_next(ind);
+    }
+    hal_power_set_state_cb(on_pwr_state_changed);
 
     ui_shell_open_app(G3K_APP_LAUNCHER);
     s_shell_ready = true;

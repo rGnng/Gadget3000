@@ -1486,7 +1486,7 @@ static void status_timer_cb(lv_timer_t *t)
         lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
     }
 
-    /* Battery / USB Power (Bootstrap SVG icon + percentage) */
+    /* Battery / USB Power (Lucide SVG icon + percentage; only tint on low battery) */
     char btxt[16];
     lv_color_t bcol = G3K_COL_BAR_TEXT;
     const lv_image_dsc_t *bicon = &g3k_st_icon_bat_full;
@@ -1498,13 +1498,11 @@ static void status_timer_cb(lv_timer_t *t)
         int pct = bat.percent;
         if (bat.charging) {
             bicon = &g3k_st_icon_bat_charging;
-            bcol = G3K_COL_SUCCESS;
-        } else if (pct <= 15) {
+        } else if (pct <= 20) {
             bicon = &g3k_st_icon_bat_empty;
             bcol = G3K_COL_DANGER;
         } else if (pct <= 35) {
             bicon = &g3k_st_icon_bat_empty;
-            bcol = G3K_COL_WARN;
         } else if (pct <= 75) {
             bicon = &g3k_st_icon_bat_half;
         } else {

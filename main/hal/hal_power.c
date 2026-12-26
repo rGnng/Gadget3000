@@ -87,12 +87,20 @@ static void charger_set_paused(bool paused)
     xSemaphoreGive(s_exp1_mtx);
 }
 
+static bool  s_bat_ema_init  = false;
+static float s_bat_v_ema     = 0.0f;
+static bool  s_chg_latched   = false;
+static int   s_chg_on_cnt    = 0;
+static int   s_chg_off_cnt   = 0;
+
 /* Background battery monitor matching Tab5 NP-F550 charger/pack probe behavior */
 static void battery_monitor_task(void *arg)
 {
     (void)arg;
-    int probe_in = 0;
     bool pack_present = false;
+    bool need_probe   = true;
+    int  no_pack_wait = 0;
+    int  zero_cur_sec = 0;
 
     while (1) {
         if (!s_ina226_dev) {
@@ -100,10 +108,10 @@ static void battery_monitor_task(void *arg)
             continue;
         }
 
-        if (probe_in <= 0) {
-            /* Pause charger briefly so unloaded connector voltage decays when pack is absent */
+        if (need_probe) {
+            /* Pause charger briefly ONLY at boot, when no pack is present, or after sustained ~0 mA float */
             charger_set_paused(true);
-            vTaskDelay(pdMS_TO_TICKS(1500));
+            vTaskDelay(pdMS_TO_TICKS(1200));
             uint8_t bus_raw[2] = {0};
             int probe_mv = -1;
             if (i2c_read_reg(s_ina226_dev, INA226_REG_BUS_V, bus_raw, 2) == ESP_OK) {
@@ -116,21 +124,46 @@ static void battery_monitor_task(void *arg)
             g3k_state_lock();
             g3k_state_get()->battery.present = pack_present;
             if (!pack_present) {
-                g3k_state_get()->battery.voltage_v = probe_mv > 0 ? (probe_mv / 1000.0f) : 0.0f;
+                g3k_state_get()->battery.voltage_v  = probe_mv > 0 ? (probe_mv / 1000.0f) : 0.0f;
                 g3k_state_get()->battery.current_ma = 0.0f;
-                g3k_state_get()->battery.percent = 0;
-                g3k_state_get()->battery.charging = false;
+                g3k_state_get()->battery.percent    = 0;
+                g3k_state_get()->battery.charging   = false;
+                s_bat_ema_init = false;
+                s_chg_latched  = false;
+                s_chg_on_cnt   = 0;
+                s_chg_off_cnt  = 0;
             }
             g3k_state_unlock();
 
-            probe_in = pack_present ? 30 : 15;
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            need_probe   = false;
+            no_pack_wait = 15;
+            zero_cur_sec = 0;
+            /* Give IP2326 charger 1.5s to ramp current back up before reading shunt */
+            vTaskDelay(pdMS_TO_TICKS(1500));
             continue;
         }
 
-        probe_in--;
         if (pack_present) {
             hal_power_update_battery();
+            g3k_state_lock();
+            float v  = g3k_state_get()->battery.voltage_v;
+            float ma = g3k_state_get()->battery.current_ma;
+            g3k_state_unlock();
+
+            /* Only re-probe if pack voltage goes out of range or floats near 0 mA for 20s straight */
+            if (v < (TAB5_MIN_PACK_MV / 1000.0f) || v > (TAB5_MAX_PACK_MV / 1000.0f)) {
+                need_probe = true;
+            } else if (v >= 8.20f && ma > -25.0f && ma < 25.0f) {
+                if (++zero_cur_sec >= 20) {
+                    need_probe = true;
+                }
+            } else {
+                zero_cur_sec = 0;
+            }
+        } else {
+            if (--no_pack_wait <= 0) {
+                need_probe = true;
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -213,20 +246,49 @@ esp_err_t hal_power_update_battery(void)
 
     float voltage_v  = (bus_u16 * 5.0f / 4.0f) / 1000.0f;
     float shunt_mv   = shunt_i16 * 0.0025f;
-    /* Negative shunt current flows into the NP-F550 pack (charging) */
+    /* Positive current_ma = charging into NP-F550 pack; negative = discharging */
     float current_ma = -(shunt_mv / 0.005f);
 
-    int pct = (int)(((voltage_v - 6.20f) / (8.30f - 6.20f)) * 100.0f);
+    /* Smooth voltage with light EMA so percentage doesn't jitter on Wi-Fi bursts */
+    if (!s_bat_ema_init) {
+        s_bat_v_ema    = voltage_v;
+        s_bat_ema_init = true;
+    } else {
+        s_bat_v_ema = 0.30f * voltage_v + 0.70f * s_bat_v_ema;
+    }
+
+    int pct = (int)(((s_bat_v_ema - 6.20f) / (8.30f - 6.20f)) * 100.0f);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+
+    /* Hysteresis + debounce on charging flag so momentary load spikes don't flicker icon */
+    if (!s_chg_latched) {
+        if (current_ma >= 25.0f) {
+            if (++s_chg_on_cnt >= 2) {
+                s_chg_latched = true;
+                s_chg_off_cnt = 0;
+            }
+        } else {
+            s_chg_on_cnt = 0;
+        }
+    } else {
+        if (current_ma <= 5.0f) {
+            if (++s_chg_off_cnt >= 4) {
+                s_chg_latched = false;
+                s_chg_on_cnt  = 0;
+            }
+        } else {
+            s_chg_off_cnt = 0;
+        }
+    }
 
     g3k_state_lock();
     g3k_state_t *s = g3k_state_get();
     if (s->battery.present) {
-        s->battery.voltage_v  = voltage_v;
+        s->battery.voltage_v  = s_bat_v_ema;
         s->battery.current_ma = current_ma;
         s->battery.percent    = pct;
-        s->battery.charging   = (shunt_i16 < -10);
+        s->battery.charging   = s_chg_latched;
     }
     g3k_state_unlock();
 

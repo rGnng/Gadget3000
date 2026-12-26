@@ -136,12 +136,17 @@ static void handle_serial_cmd(const char *line)
         uint32_t vdrop = app_video_get_dropped();
         uint32_t vgap  = app_video_get_max_gap_ms();
         if (lv_ok) bsp_display_unlock();
-        printf("@STAT lv=%s app=%d sram=%u psram=%u fps=%lu drop=%lu gap_ms=%lu fs=%d sig=%d jpg_us=%lu ppa_us=%lu tick=%lu\n",
+        g3k_state_lock();
+        g3k_battery_state_t bat = g3k_state_get()->battery;
+        g3k_state_unlock();
+        printf("@STAT lv=%s app=%d sram=%u psram=%u fps=%lu drop=%lu gap_ms=%lu fs=%d sig=%d jpg_us=%lu ppa_us=%lu bat=%d:%.2fV:%.0fmA:%d%%:chg%d tick=%lu\n",
                lv_ok ? "OK" : "LOCKED", (int)app,
                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                (unsigned long)vfps, (unsigned long)vdrop, (unsigned long)vgap, (int)vfs, (int)vsig,
-               (unsigned long)jpg_us, (unsigned long)ppa_us, (unsigned long)lv_tick_get());
+               (unsigned long)jpg_us, (unsigned long)ppa_us,
+               (int)bat.present, bat.voltage_v, bat.current_ma, bat.percent, (int)bat.charging,
+               (unsigned long)lv_tick_get());
     } else if (strcasecmp(line, "hosts") == 0) {
         g3k_state_lock();
         g3k_state_t *st = g3k_state_get();

@@ -3,6 +3,7 @@
 #include "core/fonts.h"
 #include "core/theme.h"
 #include "core/sys_state.h"
+#include "core/nextcloud.h"
 #include "hal/hal_sdcard.h"
 #include "hal/hal_input.h"
 #include "hal/hal_audio.h"
@@ -1515,7 +1516,7 @@ static void do_snapshot(void)
 
     if (s_meta_mtx && xSemaphoreTake(s_meta_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
         FILE *f = fopen(full, "wb");
-        if (f) { fwrite(s_last_jpg, 1, s_last_jpg_len, f); fclose(f); hal_audio_play(HAL_SFX_SHUTTER); ui_shell_toast(fname); }
+        if (f) { fwrite(s_last_jpg, 1, s_last_jpg_len, f); fclose(f); g3k_nextcloud_notify_dirty(); hal_audio_play(HAL_SFX_SHUTTER); ui_shell_toast(fname); }
         else   { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("Write error"); }
         xSemaphoreGive(s_meta_mtx);
     }
@@ -1711,7 +1712,7 @@ void app_video_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_nosig_bg, on_nosig_draw, LV_EVENT_DRAW_MAIN, NULL);
 
     s_hud_left  = make_hud_badge(vf, LV_ALIGN_TOP_LEFT,  16, 14, "");
-    s_hud_right = make_hud_badge(vf, LV_ALIGN_TOP_RIGHT, -16, 14, "SD /DCIM");
+    s_hud_right = make_hud_badge(vf, LV_ALIGN_TOP_RIGHT, -16, 14, "SD /Gadget3000/dcim");
     update_chrome(true);
 
     if (s_has_stream) {

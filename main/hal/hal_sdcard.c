@@ -3,7 +3,10 @@
 #include "core/ssh_key.h"
 #include "app_config.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <dirent.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,6 +27,29 @@ static void ensure_mtx(void)
     if (!s_sd_mtx) s_sd_mtx = xSemaphoreCreateRecursiveMutex();
 }
 
+static void migrate_legacy_dir(const char *old_dir, const char *new_dir)
+{
+    DIR *d = opendir(old_dir);
+    if (!d) return;
+    struct dirent *ent;
+    int moved = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char src[300], dst[300];
+        snprintf(src, sizeof(src), "%.120s/%.160s", old_dir, ent->d_name);
+        snprintf(dst, sizeof(dst), "%.120s/%.160s", new_dir, ent->d_name);
+        struct stat st;
+        if (stat(dst, &st) != 0) {
+            if (rename(src, dst) == 0) moved++;
+        }
+    }
+    closedir(d);
+    if (moved > 0) {
+        ESP_LOGI(TAG, "Migrated %d item(s) from %s -> %s", moved, old_dir, new_dir);
+    }
+    rmdir(old_dir); /* Only removes if now empty */
+}
+
 void hal_sdcard_ensure_default_dirs(void)
 {
     if (!s_mounted) return;
@@ -32,6 +58,9 @@ void hal_sdcard_ensure_default_dirs(void)
     mkdir(G3K_DIR_NOTES, 0775);
     mkdir(G3K_DIR_DCIM, 0775);
     mkdir(G3K_DIR_LOGS, 0775);
+    migrate_legacy_dir("/sdcard/Notes", G3K_DIR_NOTES);
+    migrate_legacy_dir("/sdcard/DCIM",  G3K_DIR_DCIM);
+    migrate_legacy_dir("/sdcard/Logs",  G3K_DIR_LOGS);
     g3k_ssh_key_ensure_test_key();
 }
 

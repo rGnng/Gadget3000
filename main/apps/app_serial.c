@@ -3,6 +3,7 @@
 #include "core/fonts.h"
 #include "core/theme.h"
 #include "core/sys_state.h"
+#include "core/nextcloud.h"
 #include "hal/hal_usb.h"
 #include "hal/hal_bt.h"
 #include "hal/hal_sdcard.h"
@@ -207,6 +208,7 @@ static void log_session_end(void)
     fclose(s_log_fp);
     s_log_fp = NULL;
     s_log_dirty = false;
+    g3k_nextcloud_notify_dirty();
     ESP_LOGI(TAG, "Closed serial session log at %s", ts);
 }
 

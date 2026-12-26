@@ -103,7 +103,7 @@ static int item_count(settings_tab_t tab)
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
-    case SET_TAB_NEXTCLOUD: return 6;
+    case SET_TAB_NEXTCLOUD: return 7;
     case SET_TAB_BLUETOOTH: return 3 + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
     default:                return 0;
@@ -119,6 +119,7 @@ static bool item_is_adjustable(settings_tab_t tab, int idx)
     case SET_TAB_SOUND:     return idx <= 1;
     case SET_TAB_USBC:      return idx == 0;
     case SET_TAB_LANGUAGE:  return idx == 1;
+    case SET_TAB_NEXTCLOUD: return idx == 0;
     case SET_TAB_BLUETOOTH: return idx == 0;
     default:                return false;
     }
@@ -398,6 +399,17 @@ static void toggle_ime_scheme(void)
     g3k_state_unlock();
     g3k_state_save_settings();
     ui_shell_refresh_ime_ui();
+    render_panel();
+}
+
+static void toggle_nc_auto_sync(void)
+{
+    g3k_state_lock();
+    bool next = !g3k_state_get()->nextcloud.auto_sync;
+    g3k_state_get()->nextcloud.auto_sync = next;
+    g3k_state_unlock();
+    g3k_state_save_nextcloud();
+    if (next) g3k_nextcloud_notify_dirty();
     render_panel();
 }
 
@@ -784,12 +796,13 @@ static void activate_item(int idx)
         if (idx == 1)      { hal_audio_play(HAL_SFX_CONFIRM); toggle_ime_scheme(); }
         break;
     case SET_TAB_NEXTCLOUD:
-        if (idx == 0)      { open_edit_modal(EDIT_NC_URL); }
-        else if (idx == 1) { open_edit_modal(EDIT_NC_USER); }
-        else if (idx == 2) { open_edit_modal(EDIT_NC_PASS); }
-        else if (idx == 3) { open_edit_modal(EDIT_NC_DIR); }
-        else if (idx == 4) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_test_async(); ui_shell_toast("Testing..."); render_panel(); }
-        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); ui_shell_toast("Syncing..."); render_panel(); }
+        if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_nc_auto_sync(); }
+        else if (idx == 1) { open_edit_modal(EDIT_NC_URL); }
+        else if (idx == 2) { open_edit_modal(EDIT_NC_USER); }
+        else if (idx == 3) { open_edit_modal(EDIT_NC_PASS); }
+        else if (idx == 4) { open_edit_modal(EDIT_NC_DIR); }
+        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_test_async(); ui_shell_toast("Testing..."); render_panel(); }
+        else if (idx == 6) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); ui_shell_toast("Syncing..."); render_panel(); }
         break;
     case SET_TAB_BLUETOOTH:
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_bluetooth(); }
@@ -843,6 +856,9 @@ static bool adjust_item(int delta)
         break;
     case SET_TAB_LANGUAGE:
         if (s_idx == 1) { hal_audio_play(HAL_SFX_NAV); toggle_ime_scheme(); return true; }
+        break;
+    case SET_TAB_NEXTCLOUD:
+        if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_nc_auto_sync(); return true; }
         break;
     case SET_TAB_BLUETOOTH:
         if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_bluetooth(); return true; }
@@ -1066,12 +1082,13 @@ static void render_panel(void)
         const char *sync_msg = (nc.status != G3K_NC_IDLE && nc.status != G3K_NC_UNCONFIGURED)
                                ? nc.last_sync_msg : "";
 
-        make_opt_row(s_body, "Server",   url_s,    foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Username", usr_s,    foc && s_idx == 1, on_row_click, (void *)1, NULL);
-        make_opt_row(s_body, "Password", pw_s,     foc && s_idx == 2, on_row_click, (void *)2, NULL);
-        make_opt_row(s_body, "Folder",   dir_s,    foc && s_idx == 3, on_row_click, (void *)3, NULL);
-        make_opt_row(s_body, "Test",     "",       foc && s_idx == 4, on_row_click, (void *)4, NULL);
-        make_opt_row(s_body, "Sync",     sync_msg, foc && s_idx == 5, on_row_click, (void *)5, &s_live_nc_lbl);
+        make_opt_row(s_body, "Auto Sync", nc.auto_sync ? "On" : "Off", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_opt_row(s_body, "Server",    url_s,                       foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_opt_row(s_body, "Username",  usr_s,                       foc && s_idx == 2, on_row_click, (void *)2, NULL);
+        make_opt_row(s_body, "Password",  pw_s,                        foc && s_idx == 3, on_row_click, (void *)3, NULL);
+        make_opt_row(s_body, "Folder",    dir_s,                       foc && s_idx == 4, on_row_click, (void *)4, NULL);
+        make_opt_row(s_body, "Test",      "",                          foc && s_idx == 5, on_row_click, (void *)5, NULL);
+        make_opt_row(s_body, "Sync Now",  sync_msg,                    foc && s_idx == 6, on_row_click, (void *)6, &s_live_nc_lbl);
         break;
     }
 

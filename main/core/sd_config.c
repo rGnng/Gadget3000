@@ -193,7 +193,7 @@ esp_err_t g3k_sd_config_load(void)
         copy_json_str(nc, "username",   s->nextcloud.username,   sizeof(s->nextcloud.username));
         copy_json_str(nc, "password",   s->nextcloud.password,   sizeof(s->nextcloud.password));
         copy_json_str(nc, "remote_dir", s->nextcloud.remote_dir, sizeof(s->nextcloud.remote_dir));
-        s->nextcloud.auto_sync = get_json_bool(nc, "auto_sync", s->nextcloud.auto_sync);
+        s->nextcloud.auto_sync = get_json_bool(nc, "auto_sync_v2", true);
         if (s->nextcloud.url[0]) {
             s->nextcloud.status = G3K_NC_IDLE;
             strcpy(s->nextcloud.last_sync_msg, "Ready");
@@ -304,7 +304,7 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddStringToObject(nc, "username", snap->nextcloud.username);
     cJSON_AddStringToObject(nc, "password", snap->nextcloud.password);
     cJSON_AddStringToObject(nc, "remote_dir", snap->nextcloud.remote_dir);
-    cJSON_AddBoolToObject(nc,   "auto_sync", snap->nextcloud.auto_sync);
+    cJSON_AddBoolToObject(nc,   "auto_sync_v2", snap->nextcloud.auto_sync);
 
     cJSON *ssh = cJSON_AddArrayToObject(root, "ssh_hosts");
     for (size_t i = 0; i < snap->ssh_host_count && i < G3K_MAX_SSH_HOSTS; i++) {

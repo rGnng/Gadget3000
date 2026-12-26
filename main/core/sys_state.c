@@ -59,6 +59,7 @@ esp_err_t g3k_state_init(void)
     s_state.settings.ssh_timeout      = 10;
     s_state.settings.ssh_live         = true; /* Real-time PTY default */
     strcpy(s_state.nextcloud.remote_dir, "/Gadget3000");
+    s_state.nextcloud.auto_sync = true;
     s_state.nextcloud.status = G3K_NC_UNCONFIGURED;
     strcpy(s_state.nextcloud.last_sync_msg, "Not configured");
 
@@ -144,8 +145,8 @@ esp_err_t g3k_state_init(void)
         nvs_load_str(h, "user", s_state.nextcloud.username, sizeof(s_state.nextcloud.username), "");
         nvs_load_str(h, "pass", s_state.nextcloud.password, sizeof(s_state.nextcloud.password), "");
         nvs_load_str(h, "dir", s_state.nextcloud.remote_dir, sizeof(s_state.nextcloud.remote_dir), "/Gadget3000");
-        uint8_t auto_s = 0;
-        if (nvs_get_u8(h, "auto", &auto_s) == ESP_OK) s_state.nextcloud.auto_sync = (auto_s != 0);
+        uint8_t auto_s = 1;
+        if (nvs_get_u8(h, "auto_v2", &auto_s) == ESP_OK) s_state.nextcloud.auto_sync = (auto_s != 0);
         if (s_state.nextcloud.url[0] != '\0') {
             s_state.nextcloud.status = G3K_NC_IDLE;
             strcpy(s_state.nextcloud.last_sync_msg, "Ready");
@@ -288,7 +289,7 @@ static esp_err_t save_nc_nvs(void)
     nvs_set_str(h, "user", s_state.nextcloud.username);
     nvs_set_str(h, "pass", s_state.nextcloud.password);
     nvs_set_str(h, "dir", s_state.nextcloud.remote_dir);
-    nvs_set_u8(h, "auto", s_state.nextcloud.auto_sync ? 1 : 0);
+    nvs_set_u8(h, "auto_v2", s_state.nextcloud.auto_sync ? 1 : 0);
     g3k_state_unlock();
 
     err = nvs_commit(h);

@@ -278,7 +278,7 @@ static void build_sub_items(g3k_app_id_t app_id)
 
         add_sub("CONNECT",    '1', "USB Serial",  usb_r,                                   SUB_ACT_SER_USB,          0, NULL);
         add_sub("CONNECT",    '2', "BLE Serial",  ble_r,                                   SUB_ACT_SER_BLE,          0, NULL);
-        add_sub("CONNECT",    '3', "Open Logs",   "/Logs",                                 SUB_ACT_SER_LOGS,         0, G3K_DIR_LOGS);
+        add_sub("CONNECT",    '3', "Open Logs",   "/Gadget3000/logs",                      SUB_ACT_SER_LOGS,         0, G3K_DIR_LOGS);
         add_sub("SETTINGS",    0,  "Send Mode",   st.serial_live ? "Live" : "Line",        SUB_ACT_SER_SET_LIVE,     0, NULL);
         add_sub("SETTINGS",    0,  "Line Ending", s_ser_eols[st.serial_eol <= 3 ? st.serial_eol : 1], SUB_ACT_SER_SET_EOL, 0, NULL);
         add_sub("USB SERIAL",  0,  "Baud Rate",   baud_r,                                  SUB_ACT_SER_SET_BAUD,     0, NULL);
@@ -331,15 +331,15 @@ static void build_sub_items(g3k_app_id_t app_id)
         add_sub("CAPTURE", '1', "Start 640x480",  "MJPEG", SUB_ACT_UVC_RES,  0, NULL);
         add_sub("CAPTURE", '2', "Start 800x600",  "MJPEG", SUB_ACT_UVC_RES,  1, NULL);
         add_sub("CAPTURE", '3', "Start 1280x720", "MJPEG", SUB_ACT_UVC_RES,  2, NULL);
-        add_sub("FILE",    '4', "Open Photos",    "/DCIM", SUB_ACT_UVC_DCIM, 0, G3K_DIR_DCIM);
+        add_sub("FILE",    '4', "Open Photos",    "/Gadget3000/dcim", SUB_ACT_UVC_DCIM, 0, G3K_DIR_DCIM);
         break;
 
     case G3K_APP_FILES:
-        add_sub("LOCATIONS", '1', "/sdcard",            "Root",   SUB_ACT_FILES_DIR, 0, G3K_SD_MOUNT);
-        add_sub("LOCATIONS", '2', "/sdcard/Notes",      "Notes",  SUB_ACT_FILES_DIR, 0, G3K_DIR_NOTES);
-        add_sub("LOCATIONS", '3', "/sdcard/DCIM",       "Photos", SUB_ACT_FILES_DIR, 0, G3K_DIR_DCIM);
-        add_sub("LOCATIONS", '4', "/sdcard/Logs",       "Logs",   SUB_ACT_FILES_DIR, 0, G3K_DIR_LOGS);
-        add_sub("LOCATIONS", '5', "/sdcard/Gadget3000", "Config", SUB_ACT_FILES_DIR, 0, G3K_DIR_CONFIG);
+        add_sub("GADGET3000", '1', "Gadget3000", "/Gadget3000",       SUB_ACT_FILES_DIR, 0, G3K_DIR_ROOT);
+        add_sub("GADGET3000", '2', "Notes",      "/Gadget3000/notes", SUB_ACT_FILES_DIR, 0, G3K_DIR_NOTES);
+        add_sub("GADGET3000", '3', "Photos",     "/Gadget3000/dcim",  SUB_ACT_FILES_DIR, 0, G3K_DIR_DCIM);
+        add_sub("GADGET3000", '4', "Logs",       "/Gadget3000/logs",  SUB_ACT_FILES_DIR, 0, G3K_DIR_LOGS);
+        add_sub("GADGET3000", '5', "SSH",        "/Gadget3000/ssh",   SUB_ACT_FILES_DIR, 0, G3K_DIR_SSH);
         break;
 
     case G3K_APP_VIDEO: {

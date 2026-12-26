@@ -2,6 +2,7 @@
 #include "ui/ui_shell.h"
 #include "core/fonts.h"
 #include "core/theme.h"
+#include "core/nextcloud.h"
 #include "hal/hal_usb.h"
 #include "hal/hal_sdcard.h"
 #include "hal/hal_input.h"
@@ -367,6 +368,7 @@ static void capture_photo(void)
     if (f) {
         fwrite(copy, 1, len, f);
         fclose(f);
+        g3k_nextcloud_notify_dirty();
         hal_audio_play(HAL_SFX_SHUTTER);
         ui_shell_toast(fname);
         ESP_LOGI(TAG, "Captured %s (%u bytes)", full, (unsigned)len);
@@ -579,7 +581,7 @@ void app_uvc_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_nosig_bg, on_nosig_draw, LV_EVENT_DRAW_MAIN, NULL);
 
     s_hud_left  = make_hud_badge(vf, LV_ALIGN_TOP_LEFT,  16, 14, "");
-    s_hud_right = make_hud_badge(vf, LV_ALIGN_TOP_RIGHT, -16, 14, "SD /DCIM");
+    s_hud_right = make_hud_badge(vf, LV_ALIGN_TOP_RIGHT, -16, 14, "SD /Gadget3000/dcim");
     update_hud(true);
 
     s_worker_run = true;

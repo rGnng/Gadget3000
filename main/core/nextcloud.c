@@ -3,53 +3,146 @@
 #include "app_config.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 static const char *TAG = "g3k_nc";
-static volatile bool s_busy = false;
 
-static void build_dav_url(char *out, size_t out_sz, const g3k_nextcloud_state_t *nc, const char *subpath)
+#define NC_URL_MAX          1024
+#define NC_PATH_MAX         512
+#define NC_STREAM_CHUNK     4096
+#define NC_MAX_DEPTH        8
+#define NC_CACHE_MAX        256
+#define NC_DIR_CACHE_MAX    64
+#define NC_SYNC_STATE_FILE  G3K_DIR_ROOT "/.nc_sync.tsv"
+
+#define NC_AUTO_POLL_MS     1000
+#define NC_DEBOUNCE_US      (5ULL * 1000000ULL)
+#define NC_WIFI_SETTLE_US   (6ULL * 1000000ULL)
+#define NC_PERIODIC_US      (120ULL * 1000000ULL)
+#define NC_ERROR_RETRY_US   (45ULL * 1000000ULL)
+
+typedef struct {
+    char      rel[256];
+    uint32_t  size;
+    int64_t   mtime;
+} nc_cache_entry_t;
+
+typedef struct {
+    int  mode; /* 0 = test, 1 = manual full sync, 2 = upload single file, 3 = auto incremental sync */
+    char path[NC_PATH_MAX];
+} nc_job_t;
+
+static volatile bool    s_busy          = false;
+static volatile bool    s_dirty         = false;
+static volatile int64_t s_dirty_since   = 0;
+static bool             s_auto_started  = false;
+
+static void *nc_alloc(size_t sz)
 {
-    /* Nextcloud WebDAV root: <url>/remote.php/dav/files/<user><remote_dir>/<subpath> */
-    char base[128];
-    strncpy(base, nc->url, sizeof(base) - 1);
-    base[sizeof(base) - 1] = '\0';
-    size_t blen = strlen(base);
-    while (blen > 0 && base[blen - 1] == '/') {
-        base[--blen] = '\0';
-    }
-
-    const char *rdir = nc->remote_dir[0] ? nc->remote_dir : "/Gadget3000";
-    if (subpath && subpath[0]) {
-        snprintf(out, out_sz, "%s/remote.php/dav/files/%s%s/%s",
-                 base, nc->username, rdir, subpath);
-    } else {
-        snprintf(out, out_sz, "%s/remote.php/dav/files/%s%s/",
-                 base, nc->username, rdir);
-    }
+    void *p = heap_caps_calloc(1, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = calloc(1, sz);
+    return p;
 }
 
-static esp_err_t nc_http_request(const char *url, const char *user, const char *pass,
-                                 esp_http_client_method_t method,
-                                 const uint8_t *body, size_t body_len,
-                                 int *out_status)
+static bool is_unreserved_pchar(unsigned char c)
 {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+    return c == '-' || c == '.' || c == '_' || c == '~' || c == '@' || c == '/';
+}
+
+/* RFC 3986 percent-encoding for WebDAV URL path components (UTF-8, spaces, #, %, +, etc.) */
+static size_t url_encode_path(const char *src, char *dst, size_t dst_sz)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    if (!src || !dst || dst_sz == 0) return 0;
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        unsigned char c = *p;
+        if (is_unreserved_pchar(c)) {
+            if (w + 1 >= dst_sz) break;
+            dst[w++] = (char)c;
+        } else {
+            if (w + 3 >= dst_sz) break;
+            dst[w++] = '%';
+            dst[w++] = hex[(c >> 4) & 0x0F];
+            dst[w++] = hex[c & 0x0F];
+        }
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+static void build_dav_url(char *out, size_t out_sz, const g3k_nextcloud_state_t *nc,
+                          const char *rel_subpath, bool trailing_slash)
+{
+    /* Nextcloud WebDAV root: <url>/remote.php/dav/files/<user><remote_dir>/<rel_subpath> */
+    char base[160];
+    snprintf(base, sizeof(base), "%s", nc->url);
+    size_t blen = strlen(base);
+    while (blen > 0 && base[blen - 1] == '/') base[--blen] = '\0';
+
+    char rdir[96];
+    const char *raw_rdir = nc->remote_dir[0] ? nc->remote_dir : "/Gadget3000";
+    if (raw_rdir[0] == '/') snprintf(rdir, sizeof(rdir), "%s", raw_rdir);
+    else                    snprintf(rdir, sizeof(rdir), "/%s", raw_rdir);
+    size_t rlen = strlen(rdir);
+    while (rlen > 1 && rdir[rlen - 1] == '/') rdir[--rlen] = '\0';
+
+    char *enc_user = nc_alloc(192);
+    char *enc_rdir = nc_alloc(288);
+    char *enc_sub  = nc_alloc(768);
+    if (!enc_user || !enc_rdir || !enc_sub) {
+        free(enc_user); free(enc_rdir); free(enc_sub);
+        if (out_sz) out[0] = '\0';
+        return;
+    }
+
+    url_encode_path(nc->username, enc_user, 192);
+    url_encode_path(rdir, enc_rdir, 288);
+
+    const char *sub = (rel_subpath && rel_subpath[0]) ? rel_subpath : "";
+    while (*sub == '/') sub++;
+    if (sub[0]) url_encode_path(sub, enc_sub, 768);
+    else        enc_sub[0] = '\0';
+
+    if (enc_sub[0]) {
+        snprintf(out, out_sz, "%s/remote.php/dav/files/%s%s/%s%s",
+                 base, enc_user, enc_rdir, enc_sub, trailing_slash ? "/" : "");
+    } else {
+        snprintf(out, out_sz, "%s/remote.php/dav/files/%s%s%s",
+                 base, enc_user, enc_rdir, trailing_slash ? "/" : "");
+    }
+
+    free(enc_user);
+    free(enc_rdir);
+    free(enc_sub);
+}
+
+static esp_err_t nc_http_simple(const char *url, const char *user, const char *pass,
+                                esp_http_client_method_t method, int *out_status)
+{
+    if (out_status) *out_status = 0;
     esp_http_client_config_t cfg = {
-        .url = url,
-        .username = user,
-        .password = pass,
-        .auth_type = HTTP_AUTH_TYPE_BASIC,
-        .timeout_ms = 12000,
+        .url               = url,
+        .username          = user,
+        .password          = pass,
+        .auth_type         = HTTP_AUTH_TYPE_BASIC,
+        .timeout_ms        = 15000,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .buffer_size = 2048,
-        .buffer_size_tx = 2048,
+        .buffer_size       = 2048,
+        .buffer_size_tx    = 2048,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return ESP_ERR_NO_MEM;
@@ -59,64 +152,297 @@ static esp_err_t nc_http_request(const char *url, const char *user, const char *
         esp_http_client_set_header(client, "Depth", "0");
     }
 
-    esp_err_t err = esp_http_client_open(client, (int)body_len);
+    esp_err_t err = esp_http_client_open(client, 0);
     if (err == ESP_OK) {
-        if (body && body_len > 0) {
-            int written = esp_http_client_write(client, (const char *)body, (int)body_len);
-            if (written < 0) err = ESP_FAIL;
-        }
-        if (err == ESP_OK) {
-            esp_http_client_fetch_headers(client);
-            int status = esp_http_client_get_status_code(client);
-            if (out_status) *out_status = status;
-            /* Drain response cleanly */
-            char tmp[256];
-            while (esp_http_client_read(client, tmp, sizeof(tmp)) > 0) {}
-        }
+        esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        if (out_status) *out_status = status;
+        char tmp[256];
+        while (esp_http_client_read(client, tmp, sizeof(tmp)) > 0) {}
     }
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     return err;
 }
 
-static esp_err_t nc_upload_single_file(const g3k_nextcloud_state_t *nc, const char *local_path)
+/* Stream a local file directly via chunked-buffer PUT (uses only 4KB RAM regardless of file size) */
+static esp_err_t nc_upload_file_to_rel(const g3k_nextcloud_state_t *nc,
+                                       const char *local_path, const char *rel_path,
+                                       int *out_http)
 {
-    const char *fname = strrchr(local_path, '/');
-    fname = fname ? (fname + 1) : local_path;
+    if (out_http) *out_http = 0;
+    struct stat st;
+    if (stat(local_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return ESP_ERR_NOT_FOUND;
+    }
 
     FILE *f = fopen(local_path, "rb");
     if (!f) return ESP_ERR_NOT_FOUND;
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsize < 0 || fsize > 2 * 1024 * 1024) {
-        fclose(f);
-        return ESP_ERR_INVALID_SIZE;
-    }
-
-    uint8_t *buf = (uint8_t *)malloc((size_t)fsize + 1);
-    if (!buf) {
-        fclose(f);
+    char *url = nc_alloc(NC_URL_MAX);
+    uint8_t *chunk = nc_alloc(NC_STREAM_CHUNK);
+    if (!url || !chunk) {
+        free(url); free(chunk); fclose(f);
         return ESP_ERR_NO_MEM;
     }
-    size_t rd = fread(buf, 1, (size_t)fsize, f);
-    fclose(f);
 
-    char url[320];
-    build_dav_url(url, sizeof(url), nc, fname);
+    build_dav_url(url, NC_URL_MAX, nc, rel_path, false);
 
-    int status = 0;
-    esp_err_t err = nc_http_request(url, nc->username, nc->password,
-                                    HTTP_METHOD_PUT, buf, rd, &status);
-    free(buf);
-
-    if (err == ESP_OK && (status == 200 || status == 201 || status == 204)) {
-        ESP_LOGI(TAG, "Uploaded %s -> HTTP %d", fname, status);
-        return ESP_OK;
+    esp_http_client_config_t cfg = {
+        .url               = url,
+        .username          = nc->username,
+        .password          = nc->password,
+        .auth_type         = HTTP_AUTH_TYPE_BASIC,
+        .timeout_ms        = 25000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .buffer_size       = 2048,
+        .buffer_size_tx    = 4096,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        free(url); free(chunk); fclose(f);
+        return ESP_ERR_NO_MEM;
     }
-    ESP_LOGW(TAG, "Upload failed for %s: err=%d http=%d", fname, err, status);
-    return ESP_FAIL;
+
+    esp_http_client_set_method(client, HTTP_METHOD_PUT);
+    esp_err_t err = esp_http_client_open(client, (int)st.st_size);
+    if (err == ESP_OK) {
+        size_t sent_total = 0;
+        while (sent_total < (size_t)st.st_size) {
+            size_t want = (size_t)st.st_size - sent_total;
+            if (want > NC_STREAM_CHUNK) want = NC_STREAM_CHUNK;
+            size_t rd = fread(chunk, 1, want, f);
+            if (rd == 0) {
+                err = ESP_FAIL;
+                break;
+            }
+            size_t off = 0;
+            while (off < rd) {
+                int wr = esp_http_client_write(client, (const char *)(chunk + off), (int)(rd - off));
+                if (wr <= 0) {
+                    err = ESP_FAIL;
+                    break;
+                }
+                off += (size_t)wr;
+            }
+            if (err != ESP_OK) break;
+            sent_total += rd;
+        }
+        if (err == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            int status = esp_http_client_get_status_code(client);
+            if (out_http) *out_http = status;
+            char tmp[256];
+            while (esp_http_client_read(client, tmp, sizeof(tmp)) > 0) {}
+            if (status == 200 || status == 201 || status == 204) {
+                ESP_LOGI(TAG, "Uploaded %s (%u B) -> HTTP %d", rel_path, (unsigned)st.st_size, status);
+            } else {
+                ESP_LOGW(TAG, "Upload failed for %s: http=%d", rel_path, status);
+                err = ESP_FAIL;
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "Upload open failed for %s: err=%d", rel_path, err);
+    }
+
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    fclose(f);
+    free(chunk);
+    free(url);
+    return err;
+}
+
+/* ==================== INCREMENTAL SYNC CACHE ==================== */
+typedef struct {
+    nc_cache_entry_t *items;
+    size_t            count;
+    char            (*dirs)[256];
+    size_t            dir_count;
+} nc_sync_ctx_t;
+
+static void cache_load(nc_sync_ctx_t *ctx)
+{
+    ctx->count = 0;
+    FILE *f = fopen(NC_SYNC_STATE_FILE, "rb");
+    if (!f) return;
+
+    char line[320];
+    while (fgets(line, sizeof(line), f) && ctx->count < NC_CACHE_MAX) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+        char *t1 = strchr(line, '\t');
+        if (!t1) continue;
+        *t1++ = '\0';
+        char *t2 = strchr(t1, '\t');
+        if (!t2) continue;
+        *t2++ = '\0';
+        if (!t2[0]) continue;
+
+        nc_cache_entry_t *e = &ctx->items[ctx->count++];
+        e->size  = (uint32_t)strtoul(line, NULL, 10);
+        e->mtime = (int64_t)strtoll(t1, NULL, 10);
+        snprintf(e->rel, sizeof(e->rel), "%s", t2);
+    }
+    fclose(f);
+}
+
+static void cache_save(const nc_sync_ctx_t *ctx)
+{
+    FILE *f = fopen(NC_SYNC_STATE_FILE, "wb");
+    if (!f) return;
+    for (size_t i = 0; i < ctx->count; i++) {
+        fprintf(f, "%lu\t%lld\t%s\n",
+                (unsigned long)ctx->items[i].size,
+                (long long)ctx->items[i].mtime,
+                ctx->items[i].rel);
+    }
+    fclose(f);
+}
+
+static bool cache_is_unchanged(const nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64_t mt)
+{
+    for (size_t i = 0; i < ctx->count; i++) {
+        if (strcmp(ctx->items[i].rel, rel) == 0) {
+            return (ctx->items[i].size == sz && ctx->items[i].mtime == mt);
+        }
+    }
+    return false;
+}
+
+static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64_t mt)
+{
+    for (size_t i = 0; i < ctx->count; i++) {
+        if (strcmp(ctx->items[i].rel, rel) == 0) {
+            ctx->items[i].size  = sz;
+            ctx->items[i].mtime = mt;
+            return;
+        }
+    }
+    if (ctx->count < NC_CACHE_MAX) {
+        nc_cache_entry_t *e = &ctx->items[ctx->count++];
+        e->size  = sz;
+        e->mtime = mt;
+        snprintf(e->rel, sizeof(e->rel), "%s", rel);
+    }
+}
+
+static bool ensure_remote_dir(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ctx, const char *rel_dir)
+{
+    if (!rel_dir || !rel_dir[0]) return true;
+    for (size_t i = 0; i < ctx->dir_count; i++) {
+        if (strcmp(ctx->dirs[i], rel_dir) == 0) return true;
+    }
+
+    char *url = nc_alloc(NC_URL_MAX);
+    if (!url) return false;
+
+    /* Create ancestor segments one by one if needed */
+    char part[256] = {0};
+    const char *p = rel_dir;
+    bool ok = true;
+    while (*p) {
+        const char *sl = strchr(p, '/');
+        size_t len = sl ? (size_t)(sl - rel_dir) : strlen(rel_dir);
+        if (len >= sizeof(part)) len = sizeof(part) - 1;
+        memcpy(part, rel_dir, len);
+        part[len] = '\0';
+
+        bool known = false;
+        for (size_t i = 0; i < ctx->dir_count; i++) {
+            if (strcmp(ctx->dirs[i], part) == 0) { known = true; break; }
+        }
+        if (!known) {
+            build_dav_url(url, NC_URL_MAX, nc, part, true);
+            int st = 0;
+            esp_err_t err = nc_http_simple(url, nc->username, nc->password, HTTP_METHOD_MKCOL, &st);
+            /* 201 Created, 405 Method Not Allowed (already exists), 200/204 OK */
+            if (err == ESP_OK && (st == 201 || st == 405 || st == 200 || st == 204 || st == 301)) {
+                if (ctx->dir_count < NC_DIR_CACHE_MAX) {
+                    snprintf(ctx->dirs[ctx->dir_count++], 256, "%s", part);
+                }
+            } else {
+                ESP_LOGW(TAG, "MKCOL '%s' failed: err=%d http=%d", part, err, st);
+                ok = false;
+                break;
+            }
+        }
+        if (!sl) break;
+        p = sl + 1;
+    }
+
+    free(url);
+    return ok;
+}
+
+static bool should_skip_name(const char *name)
+{
+    if (!name || !name[0] || name[0] == '.') return true;
+    /* Never upload SSH private keys to cloud */
+    if (strcasecmp(name, "id_ecdsa") == 0 ||
+        strcasecmp(name, "id_rsa") == 0   ||
+        strcasecmp(name, "id_ed25519") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static void sync_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ctx,
+                               const char *local_dir, const char *rel_dir,
+                               bool force, int depth,
+                               int *uploaded, int *skipped, int *failed, int *last_http)
+{
+    if (depth > NC_MAX_DEPTH) return;
+    DIR *d = opendir(local_dir);
+    if (!d) return;
+
+    char *full = nc_alloc(NC_PATH_MAX);
+    char *rel  = nc_alloc(256);
+    if (!full || !rel) {
+        free(full); free(rel); closedir(d);
+        return;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (should_skip_name(ent->d_name)) continue;
+
+        snprintf(full, NC_PATH_MAX, "%.360s/%.127s", local_dir, ent->d_name);
+        if (rel_dir && rel_dir[0]) snprintf(rel, 256, "%.120s/%.127s", rel_dir, ent->d_name);
+        else                       snprintf(rel, 256, "%.250s", ent->d_name);
+
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            sync_dir_recursive(nc, ctx, full, rel, force, depth + 1, uploaded, skipped, failed, last_http);
+        } else if (S_ISREG(st.st_mode)) {
+            uint32_t fsz = (uint32_t)st.st_size;
+            int64_t  fmt = (int64_t)st.st_mtime;
+            if (!force && cache_is_unchanged(ctx, rel, fsz, fmt)) {
+                (*skipped)++;
+                continue;
+            }
+            if (rel_dir && rel_dir[0]) {
+                if (!ensure_remote_dir(nc, ctx, rel_dir)) {
+                    (*failed)++;
+                    continue;
+                }
+            }
+            int http = 0;
+            if (nc_upload_file_to_rel(nc, full, rel, &http) == ESP_OK) {
+                cache_update(ctx, rel, fsz, fmt);
+                (*uploaded)++;
+            } else {
+                if (http > 0) *last_http = http;
+                (*failed)++;
+            }
+        }
+    }
+
+    free(rel);
+    free(full);
+    closedir(d);
 }
 
 static void nc_set_status(g3k_nc_status_t st, const char *msg)
@@ -127,11 +453,6 @@ static void nc_set_status(g3k_nc_status_t st, const char *msg)
     snprintf(s->nextcloud.last_sync_msg, sizeof(s->nextcloud.last_sync_msg), "%s", msg);
     g3k_state_unlock();
 }
-
-typedef struct {
-    int mode; /* 0 = test, 1 = sync notes, 2 = upload single file */
-    char path[256];
-} nc_job_t;
 
 static void nc_worker_task(void *arg)
 {
@@ -144,74 +465,122 @@ static void nc_worker_task(void *arg)
     g3k_state_unlock();
 
     if (nc.url[0] == '\0' || nc.username[0] == '\0') {
-        nc_set_status(G3K_NC_UNCONFIGURED, "Configure URL & credentials");
+        nc_set_status(G3K_NC_UNCONFIGURED, "Not configured");
         goto done;
     }
     if (!wifi_ok) {
-        nc_set_status(G3K_NC_ERROR, "No Wi-Fi connection");
+        if (job->mode != 3) nc_set_status(G3K_NC_ERROR, "No Wi-Fi");
         goto done;
     }
 
-    nc_set_status(G3K_NC_SYNCING, "Connecting...");
+    nc_set_status(G3K_NC_SYNCING, job->mode == 0 ? "Testing..." : "Syncing...");
 
-    char url[320];
-    build_dav_url(url, sizeof(url), &nc, NULL);
-    int status = 0;
-    esp_err_t err = nc_http_request(url, nc.username, nc.password, HTTP_METHOD_PROPFIND, NULL, 0, &status);
-
-    if (err == ESP_OK && status == 404) {
-        /* Try MKCOL to create remote_dir */
-        nc_http_request(url, nc.username, nc.password, HTTP_METHOD_MKCOL, NULL, 0, &status);
-        err = nc_http_request(url, nc.username, nc.password, HTTP_METHOD_PROPFIND, NULL, 0, &status);
+    char *root_url = nc_alloc(NC_URL_MAX);
+    if (!root_url) {
+        nc_set_status(G3K_NC_ERROR, "Out of memory");
+        goto done;
     }
 
-    if (err != ESP_OK || (status < 200 || status >= 300)) {
+    build_dav_url(root_url, NC_URL_MAX, &nc, NULL, true);
+    int status = 0;
+    esp_err_t err = nc_http_simple(root_url, nc.username, nc.password, HTTP_METHOD_PROPFIND, &status);
+
+    if (err == ESP_OK && status == 404) {
+        nc_http_simple(root_url, nc.username, nc.password, HTTP_METHOD_MKCOL, &status);
+        err = nc_http_simple(root_url, nc.username, nc.password, HTTP_METHOD_PROPFIND, &status);
+    }
+    free(root_url);
+
+    if (err != ESP_OK || status < 200 || status >= 300) {
         char msg[64];
-        snprintf(msg, sizeof(msg), "Auth/Net error (HTTP %d)", status);
+        snprintf(msg, sizeof(msg), "Error (HTTP %d)", status);
         nc_set_status(G3K_NC_ERROR, msg);
         goto done;
     }
 
     if (job->mode == 0) {
-        nc_set_status(G3K_NC_SYNCED, "WebDAV connected");
+        nc_set_status(G3K_NC_SYNCED, "Connected");
     } else if (job->mode == 2) {
-        nc_set_status(G3K_NC_SYNCING, "Uploading file...");
-        if (nc_upload_single_file(&nc, job->path) == ESP_OK) {
-            nc_set_status(G3K_NC_SYNCED, "File uploaded");
+        /* Upload single file: preserve path relative to /sdcard/Gadget3000 if inside it */
+        const char *rel = NULL;
+        size_t g3k_len = strlen(G3K_DIR_ROOT);
+        if (strncmp(job->path, G3K_DIR_ROOT "/", g3k_len + 1) == 0) {
+            rel = job->path + g3k_len + 1;
         } else {
-            nc_set_status(G3K_NC_ERROR, "Upload failed");
+            const char *sl = strrchr(job->path, '/');
+            rel = sl ? (sl + 1) : job->path;
         }
-    } else if (job->mode == 1) {
-        if (!sd_ok) {
-            nc_set_status(G3K_NC_ERROR, "SD card not mounted");
-            goto done;
-        }
-        DIR *dir = opendir(G3K_DIR_NOTES);
-        if (!dir) {
-            nc_set_status(G3K_NC_SYNCED, "No local notes to sync");
-            goto done;
-        }
-        int uploaded = 0, failed = 0;
-        struct dirent *ent;
-        while ((ent = readdir(dir)) != NULL) {
-            if (ent->d_name[0] == '.') continue;
-            char full[300];
-            snprintf(full, sizeof(full), "%s/%s", G3K_DIR_NOTES, ent->d_name);
-            struct stat st;
-            if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
-                if (nc_upload_single_file(&nc, full) == ESP_OK) uploaded++;
-                else failed++;
+
+        nc_sync_ctx_t ctx = {
+            .items = nc_alloc(sizeof(nc_cache_entry_t) * NC_CACHE_MAX),
+            .dirs  = nc_alloc(256 * NC_DIR_CACHE_MAX),
+        };
+        if (ctx.items && ctx.dirs) {
+            cache_load(&ctx);
+            const char *sl = strrchr(rel, '/');
+            if (sl && sl > rel) {
+                char rdir[256];
+                size_t dlen = (size_t)(sl - rel);
+                if (dlen >= sizeof(rdir)) dlen = sizeof(rdir) - 1;
+                memcpy(rdir, rel, dlen);
+                rdir[dlen] = '\0';
+                ensure_remote_dir(&nc, &ctx, rdir);
+            }
+            int http = 0;
+            if (nc_upload_file_to_rel(&nc, job->path, rel, &http) == ESP_OK) {
+                struct stat st;
+                if (stat(job->path, &st) == 0) {
+                    cache_update(&ctx, rel, (uint32_t)st.st_size, (int64_t)st.st_mtime);
+                    cache_save(&ctx);
+                }
+                nc_set_status(G3K_NC_SYNCED, "Uploaded");
+            } else {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Upload failed (%d)", http);
+                nc_set_status(G3K_NC_ERROR, msg);
             }
         }
-        closedir(dir);
+        free(ctx.items);
+        free(ctx.dirs);
+    } else if (job->mode == 1 || job->mode == 3) {
+        if (!sd_ok) {
+            if (job->mode == 1) nc_set_status(G3K_NC_ERROR, "No SD card");
+            goto done;
+        }
+        bool force = (job->mode == 1);
+        nc_sync_ctx_t ctx = {
+            .items = nc_alloc(sizeof(nc_cache_entry_t) * NC_CACHE_MAX),
+            .dirs  = nc_alloc(256 * NC_DIR_CACHE_MAX),
+        };
+        if (!ctx.items || !ctx.dirs) {
+            free(ctx.items); free(ctx.dirs);
+            nc_set_status(G3K_NC_ERROR, "Out of memory");
+            goto done;
+        }
+        cache_load(&ctx);
+
+        int uploaded = 0, skipped = 0, failed = 0, last_http = 0;
+        sync_dir_recursive(&nc, &ctx, G3K_DIR_ROOT, "", force, 0,
+                           &uploaded, &skipped, &failed, &last_http);
+
+        if (uploaded > 0 || force) {
+            cache_save(&ctx);
+        }
+        free(ctx.items);
+        free(ctx.dirs);
+
         char msg[64];
         if (failed == 0) {
-            snprintf(msg, sizeof(msg), "Synced %d file(s)", uploaded);
+            if (uploaded > 0) snprintf(msg, sizeof(msg), "Synced %d file%s", uploaded, uploaded == 1 ? "" : "s");
+            else              snprintf(msg, sizeof(msg), "Up to date");
             nc_set_status(G3K_NC_SYNCED, msg);
         } else {
-            snprintf(msg, sizeof(msg), "Synced %d, %d failed", uploaded, failed);
+            if (last_http > 0) snprintf(msg, sizeof(msg), "Synced %d, %d failed (%d)", uploaded, failed, last_http);
+            else               snprintf(msg, sizeof(msg), "Synced %d, %d failed", uploaded, failed);
             nc_set_status(G3K_NC_ERROR, msg);
         }
+        ESP_LOGI(TAG, "Sync complete (%s): uploaded=%d skipped=%d failed=%d",
+                 force ? "manual" : "auto", uploaded, skipped, failed);
     }
 
 done:
@@ -223,21 +592,94 @@ done:
 static esp_err_t spawn_job(int mode, const char *path)
 {
     if (s_busy) return ESP_ERR_INVALID_STATE;
-    nc_job_t *job = (nc_job_t *)calloc(1, sizeof(nc_job_t));
+    nc_job_t *job = (nc_job_t *)nc_alloc(sizeof(nc_job_t));
     if (!job) return ESP_ERR_NO_MEM;
     job->mode = mode;
-    if (path) strncpy(job->path, path, sizeof(job->path) - 1);
+    if (path) snprintf(job->path, sizeof(job->path), "%s", path);
     s_busy = true;
-    if (xTaskCreate(nc_worker_task, "g3k_nc", 8192, job, 4, NULL) != pdTRUE) {
-        free(job);
-        s_busy = false;
-        return ESP_ERR_NO_MEM;
+    if (xTaskCreatePinnedToCoreWithCaps(nc_worker_task, "g3k_nc", 10240, job, 3, NULL, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
+        if (xTaskCreate(nc_worker_task, "g3k_nc", 10240, job, 3, NULL) != pdTRUE) {
+            free(job);
+            s_busy = false;
+            return ESP_ERR_NO_MEM;
+        }
     }
     return ESP_OK;
 }
 
+static void nc_auto_task(void *arg)
+{
+    (void)arg;
+    bool    was_ready     = false;
+    int64_t ready_since   = 0;
+    int64_t last_sync_us  = 0;
+    bool    did_boot_sync = false;
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(NC_AUTO_POLL_MS));
+
+        g3k_state_lock();
+        bool auto_en = g3k_state_get()->nextcloud.auto_sync;
+        bool cfg_ok  = g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0];
+        bool wifi_ok = g3k_state_get()->wifi.connected;
+        bool sd_ok   = g3k_state_get()->sdcard.mounted;
+        g3k_nc_status_t cur_st = g3k_state_get()->nextcloud.status;
+        g3k_state_unlock();
+
+        bool ready = auto_en && cfg_ok && wifi_ok && sd_ok;
+        int64_t now = esp_timer_get_time();
+
+        if (!ready) {
+            was_ready = false;
+            continue;
+        }
+
+        if (!was_ready) {
+            was_ready   = true;
+            ready_since = now;
+            if (!did_boot_sync) {
+                s_dirty       = true;
+                s_dirty_since = now;
+            }
+        }
+
+        if (s_busy) continue;
+
+        bool trigger = false;
+        if (s_dirty && (now - s_dirty_since) >= (int64_t)NC_DEBOUNCE_US &&
+            (now - ready_since) >= (int64_t)NC_WIFI_SETTLE_US) {
+            trigger = true;
+        } else if (did_boot_sync) {
+            int64_t interval = (cur_st == G3K_NC_ERROR) ? (int64_t)NC_ERROR_RETRY_US : (int64_t)NC_PERIODIC_US;
+            if ((now - last_sync_us) >= interval) {
+                trigger = true;
+            }
+        }
+
+        if (trigger) {
+            s_dirty = false;
+            if (spawn_job(3, NULL) == ESP_OK) {
+                did_boot_sync = true;
+                last_sync_us  = now;
+            }
+        }
+    }
+}
+
+void g3k_nextcloud_notify_dirty(void)
+{
+    s_dirty       = true;
+    s_dirty_since = esp_timer_get_time();
+}
+
 esp_err_t g3k_nextcloud_init(void)
 {
+    if (!s_auto_started) {
+        s_auto_started = true;
+        xTaskCreatePinnedToCoreWithCaps(nc_auto_task, "g3k_nc_auto", 4096, NULL, 2, NULL, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     return ESP_OK;
 }
 
@@ -248,6 +690,7 @@ esp_err_t g3k_nextcloud_test_async(void)
 
 esp_err_t g3k_nextcloud_sync_async(void)
 {
+    s_dirty = false;
     return spawn_job(1, NULL);
 }
 

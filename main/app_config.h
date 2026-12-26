@@ -14,16 +14,17 @@
 #define G3K_KEYBAR_H          34
 #define G3K_CONTENT_H         (G3K_SCREEN_H - G3K_STATUS_BAR_H - G3K_KEYBAR_H)
 
-/* Storage mount points & default folders */
+/* Storage mount points & unified Gadget3000 workspace */
 #define G3K_SD_MOUNT          "/sdcard"
+#define G3K_DIR_ROOT          "/sdcard/Gadget3000"
 #define G3K_DIR_CONFIG        "/sdcard/Gadget3000"
 #define G3K_DIR_SSH           "/sdcard/Gadget3000/ssh"
 #define G3K_SSH_PRIVKEY_PATH  "/sdcard/Gadget3000/ssh/id_ecdsa"
 #define G3K_SSH_PUBKEY_PATH   "/sdcard/Gadget3000/ssh/id_ecdsa.pub"
 #define G3K_CONFIG_PATH       "/sdcard/Gadget3000/config.json"
-#define G3K_DIR_NOTES         "/sdcard/Notes"
-#define G3K_DIR_DCIM          "/sdcard/DCIM"
-#define G3K_DIR_LOGS          "/sdcard/Logs"
+#define G3K_DIR_NOTES         "/sdcard/Gadget3000/notes"
+#define G3K_DIR_DCIM          "/sdcard/Gadget3000/dcim"
+#define G3K_DIR_LOGS          "/sdcard/Gadget3000/logs"
 
 #define G3K_MAX_SSH_HOSTS     12
 #define G3K_MAX_STREAMS       12

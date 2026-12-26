@@ -59,9 +59,9 @@ static lv_obj_t    *s_unsaved_list  = NULL;
 static int          s_unsaved_idx   = 0;
 
 static char *s_doc_buf = NULL;
-static char  s_cur_dir[192]   = G3K_DIR_NOTES;
+static char  s_cur_dir[384]   = G3K_DIR_NOTES;
 static char  s_cur_fname[128] = "";
-static char  s_cur_path[336]  = "";
+static char  s_cur_path[520]  = "";
 static bool  s_is_new_file    = true;
 static bool  s_doc_dirty      = true;
 static bool  s_cursor_at_end  = false;
@@ -481,7 +481,7 @@ static void make_default_stem(char *out, size_t sz)
     for (unsigned ser = 1; ser <= 999; ser++) {
         char cand[32];
         snprintf(cand, sizeof(cand), "%s_%03u", date_prefix, ser);
-        char path[256];
+        char path[440];
         snprintf(path, sizeof(path), "%s/%s.md", s_cur_dir, cand);
         struct stat st;
         if (stat(path, &st) != 0) {
@@ -586,6 +586,7 @@ static bool write_current_file(void)
         return false;
     }
     ESP_LOGI(TAG, "Saved '%s' (%u bytes)", s_cur_path, (unsigned)len);
+    g3k_nextcloud_notify_dirty();
     s_is_new_file = false;
     s_doc_dirty   = false;
     if (s_editor) ui_editor_clear_dirty(s_editor);
@@ -1085,7 +1086,7 @@ static void open_file_picker_ctx(void *ud)
         }
         closedir(d);
     }
-    if (n == 0) { ui_shell_toast("No files in /Notes"); return; }
+    if (n == 0) { ui_shell_toast("No files in notes"); return; }
     ui_shell_open_picker("OPEN FILE", items, n);
 }
 

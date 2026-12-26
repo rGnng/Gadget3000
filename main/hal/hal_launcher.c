@@ -161,6 +161,13 @@ static void handle_serial_cmd(const char *line)
                    st->ssh_hosts[i].mode == G3K_SSH_MODE_REX ? "rex" : "ssh");
         }
         g3k_state_unlock();
+    } else if (strcasecmp(line, "term") == 0) {
+        if (lvgl_port_lock(500)) {
+            app_ssh_debug_dump();
+            lvgl_port_unlock();
+        } else {
+            printf("@ERR lvgl_lock\n");
+        }
     } else if (strcasecmp(line, "sshkey") == 0) {
         char priv[96] = {0}, pub[96] = {0};
         bool found = g3k_ssh_key_find_pair(priv, sizeof(priv), pub, sizeof(pub));

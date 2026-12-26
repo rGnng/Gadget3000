@@ -812,6 +812,13 @@ static void term_feed_bytes(const uint8_t *buf, size_t n)
     for (size_t i = 0; i < n; i++) {
         uint8_t c = buf[i];
 
+        /* Standard VT100 CAN (0x18) / SUB (0x1A): immediately cancel any in-flight escape/UTF-8 */
+        if (c == 0x18 || c == 0x1A) {
+            s_esc_state = 0;
+            s_utf8_rem  = 0;
+            continue;
+        }
+
         if (s_esc_state == 1) {
             if (c == '[') {
                 s_esc_state    = 2;
@@ -2681,6 +2688,36 @@ void app_ssh_create(lv_obj_t *parent)
 
     ui_shell_set_app_key_cb(ssh_key_cb, NULL);
     s_tmr = lv_timer_create(ssh_poll_cb, 30, NULL);
+}
+
+void app_ssh_debug_dump(void)
+{
+    vt_row_t *scr = active_scr();
+    printf("@TERM vis=%dx%d cur=%d,%d sb_cnt=%u sb_off=%d alt=%d top=%d bot=%d esc=%d rex=%d own=%d\n",
+           (int)s_vis_cols, (int)s_vis_rows, (int)s_cur_r + 1, (int)s_cur_c + 1,
+           (unsigned)s_scroll_cnt, (int)s_scroll_off, (int)s_alt_active,
+           (int)s_scroll_top, (int)s_scroll_bot, s_esc_state,
+           (int)is_rex_mode(), (int)s_rex_snap.is_owner);
+    if (!scr) return;
+    static char line[TERM_MAX_COLS * 4 + 8];
+    for (int r = 0; r < s_vis_rows && r < TERM_MAX_VIS_ROWS; r++) {
+        size_t pos = 0;
+        int last = -1;
+        for (int c = 0; c < s_vis_cols && c < TERM_MAX_COLS; c++) {
+            uint32_t cp = scr[r].cells[c].cp;
+            if (cp != 0 && cp != ' ' && cp != VT_WIDE_CONT) last = c;
+        }
+        for (int c = 0; c <= last && pos + 5 < sizeof(line); c++) {
+            uint32_t cp = scr[r].cells[c].cp;
+            if (cp == VT_WIDE_CONT) continue;
+            char u8[4];
+            size_t ulen = encode_utf8(cp, u8);
+            memcpy(line + pos, u8, ulen);
+            pos += ulen;
+        }
+        line[pos] = '\0';
+        printf("@ROW %02d %s\n", r + 1, line);
+    }
 }
 
 void app_ssh_destroy(void)

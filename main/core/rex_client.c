@@ -27,7 +27,7 @@ static const char *TAG = "rex_client";
 #define REX_INPUT_Q_CAP    2048
 #define REX_CMD_Q_CAP      8
 #define REX_PENDING_MAX    16
-#define REX_FORMAT_DELAY_MS 220
+#define REX_FORMAT_DELAY_MS 280
 
 /* Shell wrapper to locate `rex` even on macOS non-interactive SSH minimal PATH */
 static const char *k_rex_dial_cmd =
@@ -112,6 +112,8 @@ struct rex_client {
 
     /* Staging buffer to hold live stream bytes until initial VT format completes */
     bool              awaiting_format;
+    bool              draining_for_format;
+    bool              live_hold_overflow;
     uint8_t          *live_hold;
     size_t            live_hold_len;
     size_t            live_hold_cap;
@@ -128,7 +130,11 @@ struct rex_client {
     bool              claiming_owner;
     TickType_t        claim_start_tick;
     bool              format_scheduled;
+    bool              format_after_snap; /* Wait until GHOSTSNP finishes before format(vt) */
     TickType_t        format_due_tick;
+    uint32_t          format_gen;        /* Incremented on every format(vt) to drop stale replies */
+    bool              data_connecting;
+    TickType_t        data_retry_tick;
     int               remote_cols;
     int               remote_rows;
 
@@ -652,8 +658,16 @@ static bool send_block_method(rex_client_t *c, rex_req_kind_t kind, const char *
 
 static void schedule_format_sync(rex_client_t *c, uint32_t delay_ms)
 {
-    c->format_scheduled = true;
-    c->format_due_tick  = xTaskGetTickCount() + pdMS_TO_TICKS(delay_ms);
+    if (c->dparse == DATA_PARSE_WAIT_SNAP || !c->data_welcomed) {
+        /* Never run format(vt) while GHOSTSNP is still draining on /api/data,
+         * otherwise stale pre-snapshot bytes will arrive AFTER format paints. */
+        c->format_after_snap = true;
+        c->format_scheduled  = false;
+        return;
+    }
+    c->format_after_snap = false;
+    c->format_scheduled  = true;
+    c->format_due_tick   = xTaskGetTickCount() + pdMS_TO_TICKS(delay_ms);
 }
 
 static void send_terminal_resize(rex_client_t *c, volatile bool *running)
@@ -691,24 +705,41 @@ static void send_claim_and_resize(rex_client_t *c, volatile bool *running)
     }
 }
 
+static void pump_data_ws(rex_client_t *c, volatile bool *running_flag);
+
 static void request_format_vt(rex_client_t *c, volatile bool *running)
 {
     if (!c->snap.session_id[0] || !c->snap.block_id[0]) return;
-    c->format_scheduled = false;
-    c->blob_accum_len   = 0;
-    c->blob_id          = 0;
-    c->blob_next_off    = 0;
-    c->blob_sought_mid  = false;
+    /* Drain ALL already-queued /api/data bytes to EAGAIN BEFORE sending format(vt),
+     * discarding them so pre-snapshot output never gets replayed out of live_hold. */
+    if (c->data.open) {
+        c->draining_for_format = true;
+        for (int pass = 0; pass < 8 && c->data.open; pass++) {
+            size_t before = c->data.raw_len;
+            pump_data_ws(c, running);
+            if (c->data.raw_len == before && before == 0) break;
+        }
+        c->draining_for_format = false;
+    }
+    c->format_scheduled   = false;
+    c->format_gen++;
+    c->blob_accum_len     = 0;
+    c->blob_id            = 0;
+    c->blob_next_off      = 0;
+    c->blob_sought_mid    = false;
+    c->live_hold_len      = 0;
+    c->live_hold_overflow = false;
     cJSON *args = cJSON_CreateObject();
     cJSON_AddStringToObject(args, "format", "vt");
     cJSON_AddBoolToObject(args, "extra_cursor", true);
     cJSON_AddBoolToObject(args, "extra_style", true);
     cJSON_AddBoolToObject(args, "extra_modes", true);
-    cJSON_AddNumberToObject(args, "max_bytes", 98304);
+    /* Keep initial format reply small (16 KiB): fast for small panes, and avoids
+     * downloading 98 KiB of ancient scrollback just to read id/total on huge panes. */
+    cJSON_AddNumberToObject(args, "max_bytes", 16384);
     c->awaiting_format = true;
-    c->live_hold_len   = 0;
     send_block_method(c, REX_REQ_TERM_FORMAT, "com.superlogical.terminal.format",
-                      c->snap.session_id, c->snap.block_id, args, (int)c->data_gen, running);
+                      c->snap.session_id, c->snap.block_id, args, (int)c->format_gen, running);
 }
 
 static void request_prog_status(rex_client_t *c, volatile bool *running)
@@ -724,6 +755,7 @@ static void request_data_connect(rex_client_t *c, volatile bool *running)
     if (!c->snap.session_id[0] || !c->snap.block_id[0]) return;
     ws_close_channel(&c->data, true);
     c->data_welcomed   = false;
+    c->data_connecting = true;
     c->dparse          = DATA_PARSE_WAIT_SNAP;
     c->apc_match       = 0;
     c->apc_len         = 0;
@@ -735,8 +767,11 @@ static void request_data_connect(rex_client_t *c, volatile bool *running)
     cJSON_AddStringToObject(p, "block_id", c->snap.block_id);
     cJSON_AddStringToObject(p, "data_ref_id", "terminal");
     cJSON_AddStringToObject(p, "subprotocol", "rex.data.terminal.v1");
-    send_ctrl_req(c, REX_REQ_DATA_CONNECT, "data.connect", p, c->snap.block_id,
-                  (int)c->data_gen, running);
+    if (!send_ctrl_req(c, REX_REQ_DATA_CONNECT, "data.connect", p, c->snap.block_id,
+                       (int)c->data_gen, running)) {
+        c->data_connecting = false;
+        c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+    }
 }
 
 static void activate_block(rex_client_t *c, const char *block_id, volatile bool *running)
@@ -764,12 +799,14 @@ static void activate_block(rex_client_t *c, const char *block_id, volatile bool 
     xSemaphoreGive(c->mtx);
     notify_state(c);
 
-    /* Open Data WS first (bumps data_gen), hold live bytes until post-resize format paints,
-     * then run own_block -> resize -> delayed format(vt) so the initial screen matches Tab5 size. */
-    c->format_scheduled = false;
-    c->awaiting_format  = true;
-    c->live_hold_len    = 0;
-    c->blob_accum_len   = 0;
+    /* Open Data WS first (bumps data_gen), invalidate any in-flight format, hold live
+     * bytes until post-resize format paints, then run own_block -> resize -> format(vt). */
+    c->format_scheduled  = false;
+    c->format_after_snap = true;
+    c->format_gen++;
+    c->awaiting_format   = true;
+    c->live_hold_len     = 0;
+    c->blob_accum_len    = 0;
     request_data_connect(c, running);
     send_claim_and_resize(c, running);
     request_prog_status(c, running);
@@ -907,13 +944,17 @@ static void parse_session_view(rex_client_t *c, const cJSON *view,
 static void flush_live_vt(rex_client_t *c, const uint8_t *buf, size_t len)
 {
     if (!buf || len == 0) return;
+    if (c->draining_for_format) return;
     if (c->awaiting_format) {
+        /* If format hasn't even been sent yet (waiting on debounce), drop pre-format bytes */
+        if (c->format_scheduled || c->format_after_snap) return;
         size_t avail = c->live_hold_cap - c->live_hold_len;
-        if (len > avail) len = avail;
-        if (len > 0) {
-            memcpy(c->live_hold + c->live_hold_len, buf, len);
-            c->live_hold_len += len;
+        if (len > avail) {
+            c->live_hold_overflow = true;
+            return;
         }
+        memcpy(c->live_hold + c->live_hold_len, buf, len);
+        c->live_hold_len += len;
     } else if (c->cbs.on_rx) {
         c->cbs.on_rx(buf, len, c->cbs.ctx);
     }
@@ -932,14 +973,20 @@ static void handle_rex_apc(rex_client_t *c, const char *json_str, bool live_stre
             copy_jstr(obj, "owner", owner, sizeof(owner));
             int nc = cJSON_IsNumber(cj) ? cj->valueint : 0;
             int nr = cJSON_IsNumber(rj) ? rj->valueint : 0;
-            bool dim_changed = (nc > 0 && nr > 0 && (nc != c->remote_cols || nr != c->remote_rows));
             if (nc > 0) c->remote_cols = nc;
             if (nr > 0) c->remote_rows = nr;
             bool mine = (owner[0] && c->snap.client_id[0] && strcmp(owner, c->snap.client_id) == 0);
             ESP_LOGI(TAG, "Rex APC resize %dx%d owner=%s mine=%d live=%d",
                      nc, nr, owner[0] ? owner : "none", (int)mine, (int)live_stream);
-            if (live_stream && mine && dim_changed) {
-                /* Server reflowed terminal to our dimensions -> re-sync screen after SIGWINCH settles */
+            if (!live_stream) {
+                /* GHOSTSNP just finished -> we are now at the live stream boundary */
+                c->dparse = DATA_PARSE_LIVE;
+                if (c->format_after_snap || mine) {
+                    schedule_format_sync(c, REX_FORMAT_DELAY_MS);
+                }
+            } else if (mine) {
+                /* Server resized/confirmed our ownership at this exact stream position;
+                 * re-sync after SIGWINCH settles (even if dim_changed==false, e.g. same-size steal). */
                 schedule_format_sync(c, REX_FORMAT_DELAY_MS);
             }
         } else if (strcmp(tp->valuestring, "child_exited") == 0) {
@@ -982,8 +1029,8 @@ static void feed_data_stream(rex_client_t *c, const uint8_t *buf, size_t len)
                     /* Complete APC: ESC_rex1;<nonce>;<json>ESC\ */
                     c->apc_buf[c->apc_len] = '\0';
                     bool was_live = (c->remote_cols > 0);
-                    handle_rex_apc(c, c->apc_buf, was_live);
                     c->dparse       = DATA_PARSE_LIVE;
+                    handle_rex_apc(c, c->apc_buf, was_live);
                     c->apc_len      = 0;
                     c->apc_prev_esc = false;
                     c->apc_match    = 0;
@@ -1015,7 +1062,7 @@ static void feed_data_stream(rex_client_t *c, const uint8_t *buf, size_t len)
 
         if (c->apc_match > 0) {
             /* Partial prefix didn't match -> flush those buffered prefix bytes as normal VT */
-            if (out_n + c->apc_match > sizeof(out_chunk)) {
+            if (out_n + c->apc_match >= sizeof(out_chunk)) {
                 flush_live_vt(c, out_chunk, out_n);
                 out_n = 0;
             }
@@ -1029,7 +1076,7 @@ static void feed_data_stream(rex_client_t *c, const uint8_t *buf, size_t len)
         }
 
         out_chunk[out_n++] = ch;
-        if (out_n == sizeof(out_chunk)) {
+        if (out_n >= sizeof(out_chunk)) {
             flush_live_vt(c, out_chunk, out_n);
             out_n = 0;
         }
@@ -1080,8 +1127,10 @@ static void send_vt_snapshot_trimmed(rex_client_t *c, const char *p, size_t len)
 
 static void finish_format_and_flush(rex_client_t *c, const char *vt_text, bool sought_mid)
 {
-    /* Clear local screen and paint authoritative VT state */
-    emit_rx_str(c, "\x1b[?1049l\x1b[0m\x1b[2J\x1b[H");
+    /* CAN (0x18) aborts any partial escape sequence, ESC c (RIS) resets scrollback,
+     * scroll_off, DECSTBM scroll region, alt-screen, and charset state cleanly. */
+    emit_rx_str(c, "\x18\x1b" "c");
+    size_t sent_len = 0;
     if (vt_text && vt_text[0]) {
         const char *p = vt_text;
         if (sought_mid) {
@@ -1090,14 +1139,25 @@ static void finish_format_and_flush(rex_client_t *c, const char *vt_text, bool s
             if (nl && nl[1]) p = nl + 1;
         }
         if (p[0]) {
-            send_vt_snapshot_trimmed(c, p, strlen(p));
+            sent_len = strlen(p);
+            send_vt_snapshot_trimmed(c, p, sent_len);
         }
     }
-    c->awaiting_format = false;
-    if (c->live_hold_len > 0 && c->cbs.on_rx) {
+    size_t held = c->live_hold_len;
+    bool overflowed = c->live_hold_overflow;
+    c->awaiting_format    = false;
+    c->live_hold_overflow = false;
+    if (overflowed) {
+        /* Never replay a truncated mid-escape buffer; schedule a fresh clean sync */
+        c->live_hold_len = 0;
+        schedule_format_sync(c, REX_FORMAT_DELAY_MS);
+    } else if (c->live_hold_len > 0 && c->cbs.on_rx) {
         c->cbs.on_rx(c->live_hold, c->live_hold_len, c->cbs.ctx);
         c->live_hold_len = 0;
     }
+    ESP_LOGI(TAG, "Rex format painted (gen=%lu, vt=%u, held=%u, ovf=%d, mid=%d)",
+             (unsigned long)c->format_gen, (unsigned)sent_len, (unsigned)held,
+             (int)overflowed, (int)sought_mid);
 }
 
 /* ==================== CONTROL MESSAGE DISPATCH ==================== */
@@ -1126,7 +1186,11 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
         if (req.kind == REX_REQ_OWN_BLOCK || req.kind == REX_REQ_RESIZE) {
             c->claiming_owner = false;
             if (c->awaiting_format) schedule_format_sync(c, 50);
-        } else if (req.kind == REX_REQ_TERM_FORMAT || req.kind == REX_REQ_TERM_BLOB) {
+        } else if (req.kind == REX_REQ_DATA_CONNECT) {
+            c->data_connecting = false;
+            c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+        } else if ((req.kind == REX_REQ_TERM_FORMAT || req.kind == REX_REQ_TERM_BLOB) &&
+                   (uint32_t)req.arg_int == c->format_gen) {
             finish_format_and_flush(c, NULL, false);
         }
         return;
@@ -1238,18 +1302,21 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
 
     case REX_REQ_DATA_CONNECT: {
         if ((uint32_t)req.arg_int != c->data_gen) break; /* Stale switch */
+        c->data_connecting = false;
         char tkt_str[64] = {0};
         copy_jstr(pay, "ticket", tkt_str, sizeof(tkt_str));
         uint8_t tkt[24] = {0};
         int tlen = b64url_decode(tkt_str, tkt, sizeof(tkt));
         if (tlen != 16) {
             ESP_LOGW(TAG, "Invalid data ticket len=%d", tlen);
+            c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
             break;
         }
         char derr[96] = {0};
         if (!ws_open(&c->data, c->ssh, "/api/data", "rex.data.terminal.v1",
                      running, derr, sizeof(derr))) {
             ESP_LOGW(TAG, "Data WS open failed: %s", derr);
+            c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
             emit_toast(c, "Rex stream failed");
             break;
         }
@@ -1258,12 +1325,13 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
         memcpy(hello + 1, tkt, 16);
         if (!ws_send_frame(&c->data, 0x02, hello, sizeof(hello), running)) {
             ws_close_channel(&c->data, false);
+            c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
         }
         break;
     }
 
     case REX_REQ_TERM_FORMAT: {
-        if ((uint32_t)req.arg_int != c->data_gen) break;
+        if ((uint32_t)req.arg_int != c->format_gen) break; /* Drop stale format! */
         const cJSON *id_num = cJSON_GetObjectItemCaseSensitive(pay, "id");
         const cJSON *tot    = cJSON_GetObjectItemCaseSensitive(pay, "total");
         const cJSON *cnt    = cJSON_GetObjectItemCaseSensitive(pay, "content");
@@ -1272,8 +1340,8 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
         int total_bytes     = cJSON_IsNumber(tot) ? tot->valueint : (int)clen;
 
         if (cJSON_IsNumber(id_num) && total_bytes > (int)clen) {
-            /* Large scrollback: jump directly to bottom ~36 KiB via blob_read */
-            int offset = total_bytes > 36864 ? (total_bytes - 36864) : 0;
+            /* Large scrollback: jump directly to bottom ~24 KiB via blob_read */
+            int offset = total_bytes > 24576 ? (total_bytes - 24576) : 0;
             c->blob_accum_len  = 0;
             c->blob_id         = id_num->valueint;
             c->blob_next_off   = offset;
@@ -1284,7 +1352,7 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
             cJSON_AddNumberToObject(bargs, "max_bytes", 98304);
             send_block_method(c, REX_REQ_TERM_BLOB, "com.superlogical.terminal.blob_read",
                               c->snap.session_id, c->snap.block_id, bargs,
-                              (int)c->data_gen, running);
+                              (int)c->format_gen, running);
         } else {
             finish_format_and_flush(c, ctext, false);
         }
@@ -1292,13 +1360,13 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
     }
 
     case REX_REQ_TERM_BLOB: {
-        if ((uint32_t)req.arg_int != c->data_gen) break;
+        if ((uint32_t)req.arg_int != c->format_gen) break; /* Drop stale blob_read! */
         const cJSON *dt  = cJSON_GetObjectItemCaseSensitive(pay, "data");
         const cJSON *eof = cJSON_GetObjectItemCaseSensitive(pay, "eof");
         const cJSON *tot = cJSON_GetObjectItemCaseSensitive(pay, "total");
         const char  *s   = cJSON_IsString(dt) ? dt->valuestring : "";
         size_t slen      = strlen(s);
-        if (c->blob_accum && slen > 0) {
+        if (c->blob_accum && slen > 0 && c->blob_accum_len + 1 < c->blob_accum_cap) {
             size_t avail = c->blob_accum_cap - 1 - c->blob_accum_len;
             size_t take  = slen > avail ? avail : slen;
             if (take > 0) {
@@ -1317,7 +1385,7 @@ static void handle_ctrl_response(rex_client_t *c, const cJSON *msg, volatile boo
             cJSON_AddNumberToObject(bargs, "max_bytes", 98304);
             send_block_method(c, REX_REQ_TERM_BLOB, "com.superlogical.terminal.blob_read",
                               c->snap.session_id, c->snap.block_id, bargs,
-                              (int)c->data_gen, running);
+                              (int)c->format_gen, running);
         } else {
             finish_format_and_flush(c, c->blob_accum ? c->blob_accum : s, c->blob_sought_mid);
         }
@@ -1646,6 +1714,56 @@ static void exec_queued_cmd(rex_client_t *c, const rex_cmd_item_t *cmd, volatile
     }
 }
 
+static void pump_data_ws(rex_client_t *c, volatile bool *running_flag)
+{
+    if (!c || !c->data.open) return;
+    if (!ws_pump_raw(&c->data)) {
+        ws_close_channel(&c->data, false);
+        c->data_welcomed   = false;
+        c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
+        return;
+    }
+    for (int i = 0; i < 16 && c->data.open; i++) {
+        uint8_t op = 0;
+        int r = ws_pop_msg(&c->data, &op, running_flag);
+        if (r < 0) {
+            ws_close_channel(&c->data, false);
+            c->data_welcomed   = false;
+            c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
+            break;
+        }
+        if (r == 0) break;
+        if (op == 0x02) {
+            if (!c->data_welcomed) {
+                if (c->data.msg_len == 32 && c->data.msg[0] == 0x81) {
+                    uint64_t nonce = 0;
+                    for (int b = 0; b < 8; b++) {
+                        nonce |= ((uint64_t)c->data.msg[24 + b]) << (b * 8);
+                    }
+                    c->data_nonce    = nonce;
+                    c->data_welcomed = true;
+                    c->dparse        = DATA_PARSE_WAIT_SNAP;
+                    c->remote_cols   = 0;
+                    c->remote_rows   = 0;
+                    c->apc_match     = 0;
+                    c->apc_prefix_len = (size_t)snprintf(
+                        c->apc_prefix, sizeof(c->apc_prefix),
+                        "\x1b_rex1;%" PRIu64 ";", nonce);
+                    ESP_LOGI(TAG, "Rex data stream ready (nonce=%" PRIu64 ")", nonce);
+                } else {
+                    ESP_LOGW(TAG, "Rex data handshake rejected (len=%u, b0=0x%02x)",
+                             (unsigned)c->data.msg_len,
+                             c->data.msg_len > 0 ? c->data.msg[0] : 0);
+                    ws_close_channel(&c->data, false);
+                    c->data_retry_tick = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+                }
+            } else if (c->data.msg_len > 0) {
+                feed_data_stream(c, c->data.msg, c->data.msg_len);
+            }
+        }
+    }
+}
+
 bool rex_client_poll(rex_client_t *c, volatile bool *running_flag)
 {
     if (!c || !c->ctrl.open) return false;
@@ -1662,50 +1780,14 @@ bool rex_client_poll(rex_client_t *c, volatile bool *running_flag)
         }
     }
 
-    /* 2. Pump and process Data WS frames */
+    /* 2. Pump Data WS frames; auto-reconnect if Data WS dropped while attached to a block */
     if (c->data.open) {
-        if (!ws_pump_raw(&c->data)) {
-            ws_close_channel(&c->data, false);
-            c->data_welcomed = false;
-        } else {
-            for (int i = 0; i < 8 && c->data.open; i++) {
-                uint8_t op = 0;
-                int r = ws_pop_msg(&c->data, &op, running_flag);
-                if (r < 0) {
-                    ws_close_channel(&c->data, false);
-                    c->data_welcomed = false;
-                    break;
-                }
-                if (r == 0) break;
-                if (op == 0x02) {
-                    if (!c->data_welcomed) {
-                        if (c->data.msg_len == 32 && c->data.msg[0] == 0x81) {
-                            uint64_t nonce = 0;
-                            for (int b = 0; b < 8; b++) {
-                                nonce |= ((uint64_t)c->data.msg[24 + b]) << (b * 8);
-                            }
-                            c->data_nonce    = nonce;
-                            c->data_welcomed = true;
-                            c->dparse        = DATA_PARSE_WAIT_SNAP;
-                            c->remote_cols   = 0;
-                            c->remote_rows   = 0;
-                            c->apc_match     = 0;
-                            c->apc_prefix_len = (size_t)snprintf(
-                                c->apc_prefix, sizeof(c->apc_prefix),
-                                "\x1b_rex1;%" PRIu64 ";", nonce);
-                            ESP_LOGI(TAG, "Rex data stream ready (nonce=%" PRIu64 ")", nonce);
-                        } else {
-                            ESP_LOGW(TAG, "Rex data handshake rejected (len=%u, b0=0x%02x)",
-                                     (unsigned)c->data.msg_len,
-                                     c->data.msg_len > 0 ? c->data.msg[0] : 0);
-                            ws_close_channel(&c->data, false);
-                        }
-                    } else if (c->data.msg_len > 0) {
-                        feed_data_stream(c, c->data.msg, c->data.msg_len);
-                    }
-                }
-            }
-        }
+        pump_data_ws(c, running_flag);
+    } else if (!c->data_connecting && c->snap.session_id[0] && c->snap.block_id[0] &&
+               (int32_t)(xTaskGetTickCount() - c->data_retry_tick) >= 0) {
+        ESP_LOGW(TAG, "Reconnecting dropped Rex data stream...");
+        request_data_connect(c, running_flag);
+        schedule_format_sync(c, REX_FORMAT_DELAY_MS);
     }
 
     /* 3. Execute queued UI commands & check scheduled post-resize format sync */
@@ -1783,10 +1865,13 @@ bool rex_client_poll(rex_client_t *c, volatile bool *running_flag)
         request_format_vt(c, running_flag);
     }
 
-    /* 6. Periodic WebSocket ping (every 60s) */
+    /* 6. Periodic WebSocket ping (every 60s) on BOTH Control and Data channels */
     if (pdTICKS_TO_MS(xTaskGetTickCount() - c->last_ping_tick) >= 60000) {
         c->last_ping_tick = xTaskGetTickCount();
         ws_send_frame(&c->ctrl, 0x09, NULL, 0, running_flag);
+        if (c->data.open && c->data_welcomed) {
+            ws_send_frame(&c->data, 0x09, NULL, 0, running_flag);
+        }
     }
 
     return c->ctrl.open;

@@ -29,7 +29,7 @@
 
 static const char *TAG = "app_ssh";
 
-#define SSH_RX_RING_SZ    65536
+#define SSH_RX_RING_SZ    131072
 #define SSH_TX_BUF_SZ     1024
 #define TERM_SCROLL_MAX   256   /* Power-of-2 main-screen scrollback ring in PSRAM */
 #define TERM_MAX_COLS     160
@@ -2140,6 +2140,19 @@ static bool ssh_line_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     bool alt  = (mod & (HAL_MOD_LALT  | HAL_MOD_RALT))  != 0;
     bool gui  = (mod & (HAL_MOD_LGUI  | HAL_MOD_RGUI))  != 0;
 
+    if (alt && is_rex_mode() && s_connected && s_prompt_mode == SSH_PROMPT_NONE) {
+        if (lv_key == '[' || hid == 0x2F) {
+            hal_audio_play(HAL_SFX_NAV);
+            rex_queue_cmd_safe(REX_CMD_PREV_BLOCK, NULL, NULL);
+            return true;
+        }
+        if (lv_key == ']' || hid == 0x30) {
+            hal_audio_play(HAL_SFX_NAV);
+            rex_queue_cmd_safe(REX_CMD_NEXT_BLOCK, NULL, NULL);
+            return true;
+        }
+    }
+
     if (lv_key == 0x03) { send_ctrlc(); return true; }
     if (lv_key == 0x04 && s_connected && s_prompt_mode == SSH_PROMPT_NONE) {
         const uint8_t c = 0x04;
@@ -2240,11 +2253,20 @@ static void sync_input_mode_ui(bool force)
         }
 
         if (s_live_mode && pm == SSH_PROMPT_NONE) {
-            const g3k_hint_t hints[] = {
-                { "Alt+Z", "Menu" },
-                { "Alt+Q", "Exit" },
-            };
-            ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+            if (is_rex_mode()) {
+                const g3k_hint_t hints[] = {
+                    { "Alt+[/]", "Pane" },
+                    { "Alt+Z",   "Menu" },
+                    { "Alt+Q",   "Exit" },
+                };
+                ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+            } else {
+                const g3k_hint_t hints[] = {
+                    { "Alt+Z", "Menu" },
+                    { "Alt+Q", "Exit" },
+                };
+                ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+            }
         } else if (pm != SSH_PROMPT_NONE) {
             const g3k_hint_t hints[] = {
                 { "Enter", "Submit" },
@@ -2253,13 +2275,24 @@ static void sync_input_mode_ui(bool force)
             };
             ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
         } else {
-            const g3k_hint_t hints[] = {
-                { "Up/Down", "History" },
-                { "Enter",   "Send" },
-                { "Alt+Z",   "Menu" },
-                { "Alt+Q",   "Exit" },
-            };
-            ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+            if (is_rex_mode()) {
+                const g3k_hint_t hints[] = {
+                    { "Up/Down", "History" },
+                    { "Enter",   "Send" },
+                    { "Alt+[/]", "Pane" },
+                    { "Alt+Z",   "Menu" },
+                    { "Alt+Q",   "Exit" },
+                };
+                ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+            } else {
+                const g3k_hint_t hints[] = {
+                    { "Up/Down", "History" },
+                    { "Enter",   "Send" },
+                    { "Alt+Z",   "Menu" },
+                    { "Alt+Q",   "Exit" },
+                };
+                ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+            }
         }
         update_chrome(true);
     }

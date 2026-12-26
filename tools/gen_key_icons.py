@@ -197,6 +197,23 @@ ICONS = [
         'stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>\n'
     ),
     (
+        "alt_brackets", 78, 22,
+        keycap_frame(0, 34) + keycap_frame(36, 20) + keycap_frame(58, 20) +
+        # Crisp geometric A L T inside left 34x22 keycap (y=6..14)
+        '  <path d="M6 14 L8.5 6 L11 14 M6.8 11.5 H10.2" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+        '  <path d="M15 6 V14 H19.5" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        '  <path d="M22.5 6 H28.5 M25.5 6 V14" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        # '[' in middle 20x22 keycap (x=36..56, center 46)
+        '  <path d="M48 5.5 H44 V14.5 H48" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>\n'
+        # ']' in right 20x22 keycap (x=58..78, center 68)
+        '  <path d="M66 5.5 H70 V14.5 H66" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>\n'
+    ),
+    (
         "del", 34, 22,
         keycap_frame(0, 34) +
         # Crisp geometric D E L (matching ESC 34x22, y=6..14)
@@ -367,6 +384,7 @@ def main():
         "    if (strcasecmp(key, \"1-6 / 9\") == 0 || strcasecmp(key, \"1-9\") == 0) return &g3k_key_icon_num;\n"
         "    if (strcasecmp(key, \"[/]\") == 0 || strcasecmp(key, \"[ ]\") == 0) return &g3k_key_icon_brackets;\n"
         "    if (strcasecmp(key, \"Ctrl+[/]\") == 0 || strcasecmp(key, \"Ctrl+[]\") == 0) return &g3k_key_icon_ctrl_brackets;\n"
+        "    if (strcasecmp(key, \"Alt+[/]\") == 0 || strcasecmp(key, \"Alt+[]\") == 0) return &g3k_key_icon_alt_brackets;\n"
         "    if (strcasecmp(key, \"Del\") == 0)           return &g3k_key_icon_del;\n"
         "    if (strcasecmp(key, \"F\") == 0)             return &g3k_key_icon_f;\n"
         "    return NULL;\n"

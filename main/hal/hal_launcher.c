@@ -289,9 +289,10 @@ static void handle_serial_cmd(const char *line)
             snprintf(smac, sizeof(smac), "%s", g3k_state_get()->settings.remote_ble_mac);
             snprintf(snm, sizeof(snm), "%s", g3k_state_get()->settings.remote_ble_name);
             g3k_state_unlock();
-            printf("@BTSTAT en=%d scan=%d conn=%d hid=%d bat=%d hid_name=\"%s\" hid_addr=\"%s\" saved=\"%s\"(%s)\n",
+            printf("@BTSTAT en=%d scan=%d conn=%d hid=%d bat=%d fw=%lu hid_name=\"%s\" hid_addr=\"%s\" saved=\"%s\"(%s)\n",
                    (int)bt.enabled, (int)bt.scanning, (int)bt.connected, (int)bt.hid_connected,
-                   bt.hid_battery, bt.hid_name, bt.hid_addr, snm, smac);
+                   bt.hid_battery, (unsigned long)hal_bt_hid_fw_version(),
+                   bt.hid_name, bt.hid_addr, snm, smac);
         } else {
             printf("@ERR bt\n");
         }

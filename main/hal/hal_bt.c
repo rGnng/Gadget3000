@@ -116,6 +116,14 @@ static uint16_t     s_hid_bat_val_h     = 0;
 static uint16_t     s_hid_bat_end_h     = 0;
 static uint16_t     s_hid_bat_cccd_h    = 0;
 static volatile int s_hid_bat_pct       = -1;
+static uint16_t     s_hid_ver_svc_start = 0;
+static uint16_t     s_hid_ver_svc_end   = 0;
+static uint16_t     s_hid_ver_ntf_h     = 0;
+static uint16_t     s_hid_ver_ntf_end   = 0;
+static uint16_t     s_hid_ver_cccd_h    = 0;
+static uint16_t     s_hid_ver_wr_h      = 0;
+static volatile uint32_t s_hid_fw_ver   = 0;
+static char         s_hid_ver_raw_hex[64] = "";
 static hid_report_t s_hid_reports[MAX_HID_REPORTS];
 static size_t       s_hid_rep_cnt       = 0;
 static size_t       s_hid_step_idx      = 0;
@@ -513,6 +521,77 @@ static void hid_subscribe_next_cccd(uint16_t conn_handle);
 static void hid_read_next_ref(uint16_t conn_handle);
 static void hid_disc_next_dsc(uint16_t conn_handle);
 
+static void hid_start_ver_query(uint16_t conn_handle);
+
+static int on_hid_ver_cccd_wr(uint16_t conn_handle, const struct ble_gatt_error *error,
+                              struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr; (void)arg;
+    if (error && error->status == 0 && s_hid_ver_wr_h != 0) {
+        uint8_t cmd[2] = { 0x0F, 0x02 };
+        int rc = ble_gattc_write_flat(conn_handle, s_hid_ver_wr_h, cmd, sizeof(cmd), NULL, NULL);
+        ESP_LOGI(TAG, "UR02 version query sent (0x%04X <- 0F 02) rc=%d", s_hid_ver_wr_h, rc);
+    }
+    return 0;
+}
+
+static int on_hid_ver_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)chr_val_handle; (void)arg;
+    if (error->status == 0 && dsc) {
+        if (s_hid_ver_cccd_h == 0 && ble_uuid_u16(&dsc->uuid.u) == BLE_GATT_DSC_CLT_CFG_UUID16) {
+            s_hid_ver_cccd_h = dsc->handle;
+        }
+        return 0;
+    }
+    if (s_hid_ver_cccd_h != 0) {
+        uint8_t en[2] = { 0x01, 0x00 };
+        ble_gattc_write_flat(conn_handle, s_hid_ver_cccd_h, en, sizeof(en), on_hid_ver_cccd_wr, NULL);
+    }
+    return 0;
+}
+
+static int on_hid_ver_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && chr) {
+        if (s_hid_ver_ntf_h != 0 && s_hid_ver_ntf_end == s_hid_ver_svc_end &&
+            chr->def_handle > s_hid_ver_ntf_h) {
+            s_hid_ver_ntf_end = chr->def_handle - 1;
+        }
+        uint16_t u16 = ble_uuid_u16(&chr->uuid.u);
+        if (u16 == 0x2B00) {
+            s_hid_ver_ntf_h   = chr->val_handle;
+            s_hid_ver_ntf_end = s_hid_ver_svc_end;
+        } else if (u16 == 0x2B01) {
+            s_hid_ver_wr_h = chr->val_handle;
+        }
+        return 0;
+    }
+    if (s_hid_ver_ntf_h != 0 && s_hid_ver_wr_h != 0 && s_hid_ver_ntf_end > s_hid_ver_ntf_h) {
+        ble_gattc_disc_all_dscs(conn_handle, s_hid_ver_ntf_h, s_hid_ver_ntf_end, on_hid_ver_dsc_disc, NULL);
+    }
+    return 0;
+}
+
+static void hid_start_ver_query(uint16_t conn_handle)
+{
+    if (s_hid_ver_svc_start != 0 && s_hid_ver_svc_end > s_hid_ver_svc_start) {
+        ble_gattc_disc_all_chrs(conn_handle, s_hid_ver_svc_start, s_hid_ver_svc_end,
+                                on_hid_ver_chr_disc, NULL);
+    }
+}
+
+static int on_hid_bat_cccd_wr(uint16_t conn_handle, const struct ble_gatt_error *error,
+                              struct ble_gatt_attr *attr, void *arg)
+{
+    (void)error; (void)attr; (void)arg;
+    hid_start_ver_query(conn_handle);
+    return 0;
+}
+
 static int on_hid_bat_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
                                uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg)
 {
@@ -525,7 +604,11 @@ static int on_hid_bat_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error
     }
     if (s_hid_bat_cccd_h != 0) {
         uint8_t en[2] = { 0x01, 0x00 };
-        ble_gattc_write_flat(conn_handle, s_hid_bat_cccd_h, en, sizeof(en), NULL, NULL);
+        if (ble_gattc_write_flat(conn_handle, s_hid_bat_cccd_h, en, sizeof(en), on_hid_bat_cccd_wr, NULL) != 0) {
+            hid_start_ver_query(conn_handle);
+        }
+    } else {
+        hid_start_ver_query(conn_handle);
     }
     return 0;
 }
@@ -546,7 +629,11 @@ static int on_hid_bat_read(uint16_t conn_handle, const struct ble_gatt_error *er
         }
     }
     if (s_hid_bat_val_h != 0 && s_hid_bat_end_h > s_hid_bat_val_h) {
-        ble_gattc_disc_all_dscs(conn_handle, s_hid_bat_val_h, s_hid_bat_end_h, on_hid_bat_dsc_disc, NULL);
+        if (ble_gattc_disc_all_dscs(conn_handle, s_hid_bat_val_h, s_hid_bat_end_h, on_hid_bat_dsc_disc, NULL) != 0) {
+            hid_start_ver_query(conn_handle);
+        }
+    } else {
+        hid_start_ver_query(conn_handle);
     }
     return 0;
 }
@@ -563,7 +650,11 @@ static int on_hid_bat_chr_disc(uint16_t conn_handle, const struct ble_gatt_error
         return 0;
     }
     if (s_hid_bat_val_h != 0) {
-        ble_gattc_read(conn_handle, s_hid_bat_val_h, on_hid_bat_read, NULL);
+        if (ble_gattc_read(conn_handle, s_hid_bat_val_h, on_hid_bat_read, NULL) != 0) {
+            hid_start_ver_query(conn_handle);
+        }
+    } else {
+        hid_start_ver_query(conn_handle);
     }
     return 0;
 }
@@ -573,8 +664,12 @@ static void hid_finish_setup(uint16_t conn_handle)
     s_hid_ready = true;
     ESP_LOGI(TAG, "BLE HID Remote ready (%u report(s) subscribed)", (unsigned)s_hid_rep_cnt);
     if (s_hid_bat_svc_start != 0 && s_hid_bat_svc_end > s_hid_bat_svc_start) {
-        ble_gattc_disc_all_chrs(conn_handle, s_hid_bat_svc_start, s_hid_bat_svc_end,
-                                on_hid_bat_chr_disc, NULL);
+        if (ble_gattc_disc_all_chrs(conn_handle, s_hid_bat_svc_start, s_hid_bat_svc_end,
+                                    on_hid_bat_chr_disc, NULL) != 0) {
+            hid_start_ver_query(conn_handle);
+        }
+    } else {
+        hid_start_ver_query(conn_handle);
     }
 }
 
@@ -725,6 +820,9 @@ static int on_hid_svc_disc(uint16_t conn_handle, const struct ble_gatt_error *er
         } else if (u16 == 0x180F) {
             s_hid_bat_svc_start = svc->start_handle;
             s_hid_bat_svc_end   = svc->end_handle;
+        } else if (u16 == 0x1920) {
+            s_hid_ver_svc_start = svc->start_handle;
+            s_hid_ver_svc_end   = svc->end_handle;
         }
         return 0;
     }
@@ -750,6 +848,14 @@ static void start_hid_gatt_discovery(uint16_t conn_handle)
     s_hid_bat_val_h     = 0;
     s_hid_bat_end_h     = 0;
     s_hid_bat_cccd_h    = 0;
+    s_hid_ver_svc_start = 0;
+    s_hid_ver_svc_end   = 0;
+    s_hid_ver_ntf_h     = 0;
+    s_hid_ver_ntf_end   = 0;
+    s_hid_ver_cccd_h    = 0;
+    s_hid_ver_wr_h      = 0;
+    s_hid_fw_ver        = 0;
+    s_hid_ver_raw_hex[0]= '\0';
     s_hid_rep_cnt       = 0;
     s_hid_step_idx      = 0;
     int rc = ble_gattc_disc_all_svcs(conn_handle, on_hid_svc_disc, NULL);
@@ -1027,6 +1133,28 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         if (!ev->notify_rx.om) break;
 
         if (ch == s_hid_conn_handle) {
+            if (ah == s_hid_ver_ntf_h && s_hid_ver_ntf_h != 0) {
+                uint8_t buf[32];
+                uint16_t len = OS_MBUF_PKTLEN(ev->notify_rx.om);
+                if (len > sizeof(buf)) len = sizeof(buf);
+                if (ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, len, &len) == 0 && len > 0) {
+                    size_t pos = 0;
+                    for (uint16_t i = 0; i < len && pos + 3 < sizeof(s_hid_ver_raw_hex); i++) {
+                        pos += (size_t)snprintf(s_hid_ver_raw_hex + pos, sizeof(s_hid_ver_raw_hex) - pos,
+                                                "%02X", buf[i]);
+                    }
+                    if (len >= 15 && buf[0] == 0x0F && buf[1] == 0x02) {
+                        uint32_t vc = ((uint32_t)buf[11] << 24) | ((uint32_t)buf[12] << 16) |
+                                      ((uint32_t)buf[13] << 8)  | (uint32_t)buf[14];
+                        s_hid_fw_ver = vc;
+                        ESP_LOGI(TAG, "UR02 FW versionCode=%lu (0x%08lX) raw=%s",
+                                 (unsigned long)vc, (unsigned long)vc, s_hid_ver_raw_hex);
+                    } else {
+                        ESP_LOGI(TAG, "UR02 ver notify len=%u raw=%s", (unsigned)len, s_hid_ver_raw_hex);
+                    }
+                }
+                break;
+            }
             if (ah == s_hid_bat_val_h && s_hid_bat_val_h != 0) {
                 uint8_t val = 0;
                 uint16_t len = 0;
@@ -1519,6 +1647,15 @@ int hal_bt_hid_battery(void)
     return (s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE) ? s_hid_bat_pct : -1;
 #else
     return -1;
+#endif
+}
+
+uint32_t hal_bt_hid_fw_version(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    return s_hid_fw_ver;
+#else
+    return 0;
 #endif
 }
 

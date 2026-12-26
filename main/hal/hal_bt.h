@@ -40,7 +40,8 @@ esp_err_t hal_bt_hid_connect_addr(const char *mac_str, uint8_t addr_type, const 
 esp_err_t hal_bt_hid_disconnect(void);
 esp_err_t hal_bt_hid_unpair(void);
 bool      hal_bt_hid_is_connected(void);
-int       hal_bt_hid_battery(void); /* 0..100, or -1 if unavailable */
+int       hal_bt_hid_battery(void);     /* 0..100, or -1 if unavailable */
+uint32_t  hal_bt_hid_fw_version(void);  /* Ugoos UR02 versionCode (e.g. 3761378373), or 0 if unknown */
 
 /* Configure BLE Serial RX (notify/read, -r) & TX (write, -w) characteristic UUIDs.
  * Supports 16-bit ("FFE1") and 128-bit ("0000ffe1-0000-1000-8000-00805f9b34fb"). */

@@ -93,14 +93,16 @@ static bool  s_chg_latched   = false;
 static int   s_chg_on_cnt    = 0;
 static int   s_chg_off_cnt   = 0;
 
-/* Background battery monitor matching Tab5 NP-F550 charger/pack probe behavior */
+/* Background battery monitor matching M5Unified Tab5 (INA226 + IP2326):
+ * Probe pack presence ONCE at boot (or while pack is absent); NEVER pause
+ * CHG_EN while a battery is present, because toggling IP2326 CHG_EN resets
+ * its charge-complete latch and forces repeated top-off cycles when full. */
 static void battery_monitor_task(void *arg)
 {
     (void)arg;
     bool pack_present = false;
     bool need_probe   = true;
     int  no_pack_wait = 0;
-    int  zero_cur_sec = 0;
 
     while (1) {
         if (!s_ina226_dev) {
@@ -109,9 +111,8 @@ static void battery_monitor_task(void *arg)
         }
 
         if (need_probe) {
-            /* Pause charger briefly ONLY at boot, when no pack is present, or after sustained ~0 mA float */
             charger_set_paused(true);
-            vTaskDelay(pdMS_TO_TICKS(1200));
+            vTaskDelay(pdMS_TO_TICKS(1000));
             uint8_t bus_raw[2] = {0};
             int probe_mv = -1;
             if (i2c_read_reg(s_ina226_dev, INA226_REG_BUS_V, bus_raw, 2) == ESP_OK) {
@@ -137,8 +138,6 @@ static void battery_monitor_task(void *arg)
 
             need_probe   = false;
             no_pack_wait = 15;
-            zero_cur_sec = 0;
-            /* Give IP2326 charger 1.5s to ramp current back up before reading shunt */
             vTaskDelay(pdMS_TO_TICKS(1500));
             continue;
         }
@@ -146,19 +145,12 @@ static void battery_monitor_task(void *arg)
         if (pack_present) {
             hal_power_update_battery();
             g3k_state_lock();
-            float v  = g3k_state_get()->battery.voltage_v;
-            float ma = g3k_state_get()->battery.current_ma;
+            float v = g3k_state_get()->battery.voltage_v;
             g3k_state_unlock();
 
-            /* Only re-probe if pack voltage goes out of range or floats near 0 mA for 20s straight */
+            /* Only re-probe if bus voltage leaves valid 2S NP-F550 range */
             if (v < (TAB5_MIN_PACK_MV / 1000.0f) || v > (TAB5_MAX_PACK_MV / 1000.0f)) {
                 need_probe = true;
-            } else if (v >= 8.20f && ma > -25.0f && ma < 25.0f) {
-                if (++zero_cur_sec >= 20) {
-                    need_probe = true;
-                }
-            } else {
-                zero_cur_sec = 0;
             }
         } else {
             if (--no_pack_wait <= 0) {

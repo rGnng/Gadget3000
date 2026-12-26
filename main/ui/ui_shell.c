@@ -735,7 +735,6 @@ static void destroy_current_app(void)
     case G3K_APP_UVC:      app_uvc_destroy(); break;
     case G3K_APP_FILES:    app_files_destroy(); break;
     case G3K_APP_VIDEO:    app_video_destroy(); break;
-    case G3K_APP_SETTINGS: app_settings_destroy(); break;
     default: break;
     }
 
@@ -771,6 +770,10 @@ static void apply_shell_styles(void);
 
 static void open_app_now(g3k_app_id_t app_id, const char *md_path)
 {
+    if (app_id == G3K_APP_SETTINGS) {
+        ui_launcher_focus_settings(-1);
+        app_id = G3K_APP_LAUNCHER;
+    }
     destroy_current_app();
     s_cur_app = app_id;
     update_breadcrumb(app_id);
@@ -785,7 +788,6 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     case G3K_APP_UVC:      app_uvc_create(s_content); break;
     case G3K_APP_FILES:    app_files_create(s_content); break;
     case G3K_APP_VIDEO:    app_video_create(s_content); break;
-    case G3K_APP_SETTINGS: app_settings_create(s_content); break;
     default:
         ui_launcher_create(s_content);
         s_cur_app = G3K_APP_LAUNCHER;

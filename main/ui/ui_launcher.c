@@ -179,22 +179,28 @@ static int cmp_recent_desc(const void *a, const void *b)
     return strcmp(ra->name, rb->name);
 }
 
-static int        s_sel           = 0;
-static bool       s_right_focused = false;
-static int        s_sub_idx       = 0;
-static size_t     s_sub_count     = 0;
+static int        s_sel              = 0;
+static bool       s_right_focused    = false;
+static bool       s_settings_focused = false;
+static int        s_sub_idx          = 0;
+static size_t     s_sub_count        = 0;
 static sub_item_t s_sub_items[MAX_SUB_ITEMS];
-static bool       s_md_has_recent = false;
-static bool       s_ssh_has_hosts = false;
-static bool       s_vid_has_streams = false;
-static int        s_last_hint_mode = -1;
+static bool       s_md_has_recent    = false;
+static bool       s_ssh_has_hosts    = false;
+static bool       s_vid_has_streams  = false;
+static int        s_last_hint_mode   = -1;
 
 static void update_launcher_hints(void);
+static void update_left_selection(void);
+static void update_right_selection(void);
+static void sync_layout_columns(void);
 
+static lv_obj_t *s_left_col      = NULL;
 static lv_obj_t *s_rows[LAUNCHER_COUNT];
 static lv_obj_t *s_keys[LAUNCHER_COUNT];
 static lv_obj_t *s_titles[LAUNCHER_COUNT];
 static lv_obj_t *s_right_list    = NULL;
+static lv_obj_t *s_set_col       = NULL;
 static lv_obj_t *s_sub_rows[MAX_SUB_ITEMS];
 static lv_obj_t *s_sub_keys[MAX_SUB_ITEMS];
 static lv_obj_t *s_sub_lbls[MAX_SUB_ITEMS];
@@ -362,12 +368,12 @@ static void build_sub_items(g3k_app_id_t app_id)
 
     case G3K_APP_SETTINGS: {
         static const char *cats[] = {
-            "Network", "Date & Time", "Display", "Sound", "USB & Peripherals",
+            "Network", "Date & Time", "Display", "Sound", "USB & Periph.",
             "Language", "SD Card", "Nextcloud", "Bluetooth", "About"
         };
         static const char s_set_keys[10] = { '1','2','3','4','5','6','7','8','9','0' };
         for (int i = 0; i < 10; i++) {
-            add_sub("SYSTEM", s_set_keys[i], cats[i], "", SUB_ACT_SET_TAB, i, NULL);
+            add_sub(NULL, s_set_keys[i], cats[i], "", SUB_ACT_SET_TAB, i, NULL);
         }
         break;
     }
@@ -1680,6 +1686,11 @@ static bool is_adjustable_act(sub_act_t act)
 static void update_launcher_hints(void)
 {
     if (!s_right_list) return;
+    if (s_settings_focused && s_items[s_sel].id == G3K_APP_SETTINGS) {
+        s_last_hint_mode = -1;
+        app_settings_embed_update_hints();
+        return;
+    }
     int mode = 0; /* 0=left, 1=right_default, 2=right_ssh_host, 3=right_adjust, 4=form_modal, 5=del_modal, 6=pub_modal, 7=right_vid_stream */
     if (s_del_scrim || s_vdel_scrim) {
         mode = 5;
@@ -1935,9 +1946,13 @@ static void execute_sub_item(int idx)
         ui_shell_open_app(G3K_APP_VIDEO);
         break;
     case SUB_ACT_SET_TAB:
-        app_settings_set_next_tab(it->param);
-        ui_shell_open_app(G3K_APP_SETTINGS);
-        break;
+        s_right_focused    = true;
+        s_settings_focused = true;
+        app_settings_embed_set_tab(it->param);
+        app_settings_embed_set_focused(true);
+        update_left_selection();
+        update_right_selection();
+        return;
     default:
         break;
     }
@@ -1995,9 +2010,53 @@ static void add_empty_hint(lv_obj_t *parent, const char *text)
     lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
 }
 
+static void on_settings_focus_cb(void)
+{
+    s_right_focused    = true;
+    s_settings_focused = true;
+    update_left_selection();
+    update_right_selection();
+}
+
+static void on_settings_leave_cb(void)
+{
+    s_settings_focused = false;
+    s_right_focused    = true;
+    update_left_selection();
+    update_right_selection();
+}
+
+static void sync_layout_columns(void)
+{
+    if (!s_left_col || !s_right_list || !s_set_col) return;
+    bool is_set = (s_items[s_sel].id == G3K_APP_SETTINGS);
+
+    if (is_set) {
+        lv_obj_set_width(s_left_col, 330);
+        lv_obj_set_flex_grow(s_right_list, 0);
+        lv_obj_set_width(s_right_list, 270);
+        lv_obj_set_style_border_side(s_right_list, LV_BORDER_SIDE_RIGHT, 0);
+        lv_obj_set_style_border_color(s_right_list, G3K_COL_BORDER, 0);
+        lv_obj_set_style_border_width(s_right_list, 1, 0);
+        lv_obj_remove_flag(s_set_col, LV_OBJ_FLAG_HIDDEN);
+        app_settings_embed_set_tab(s_sub_idx);
+        app_settings_embed_set_focused(s_settings_focused);
+    } else {
+        if (s_settings_focused) {
+            s_settings_focused = false;
+            app_settings_embed_set_focused(false);
+        }
+        lv_obj_set_width(s_left_col, 440);
+        lv_obj_set_style_border_width(s_right_list, 0, 0);
+        lv_obj_set_flex_grow(s_right_list, 1);
+        lv_obj_add_flag(s_set_col, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void render_right_pane(void)
 {
     if (!s_right_list) return;
+    sync_layout_columns();
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_group_t *grp = hal_input_get_group();
 
@@ -2026,11 +2085,13 @@ static void render_right_pane(void)
             add_section_hdr(s_right_list, sec);
             prev_sec = sec;
         }
-        bool foc = s_right_focused && ((int)i == s_sub_idx);
+        bool is_cur = ((int)i == s_sub_idx);
+        bool foc    = s_right_focused && !s_settings_focused && is_cur;
+        bool sel    = s_right_focused && s_settings_focused && is_cur;
 
         lv_obj_t *row = lv_button_create(s_right_list);
         lv_obj_set_size(row, LV_PCT(100), 56);
-        lv_obj_set_style_bg_color(row, foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+        lv_obj_set_style_bg_color(row, foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
         lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
@@ -2086,7 +2147,7 @@ static void render_right_pane(void)
         s_sub_lbls[i]   = tl;
         s_sub_rights[i] = mr;
 
-        if (foc) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+        if (foc || sel) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
     }
     update_launcher_hints();
 }
@@ -2096,8 +2157,10 @@ static void update_right_selection(void)
     const g3k_fonts_t *f = g3k_fonts_get();
     for (size_t i = 0; i < s_sub_count; i++) {
         if (!s_sub_rows[i]) continue;
-        bool foc = s_right_focused && ((int)i == s_sub_idx);
-        lv_obj_set_style_bg_color(s_sub_rows[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+        bool is_cur = ((int)i == s_sub_idx);
+        bool foc    = s_right_focused && !s_settings_focused && is_cur;
+        bool sel    = s_right_focused && s_settings_focused && is_cur;
+        lv_obj_set_style_bg_color(s_sub_rows[i], foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
         if (s_sub_keys[i]) {
             lv_obj_set_style_text_color(s_sub_keys[i], foc ? G3K_COL_FOCUS_MUTED :
                 (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
@@ -2109,7 +2172,10 @@ static void update_right_selection(void)
         if (s_sub_rights[i]) {
             lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
         }
-        if (foc) lv_obj_scroll_to_view(s_sub_rows[i], LV_ANIM_OFF);
+        if (foc || sel) lv_obj_scroll_to_view(s_sub_rows[i], LV_ANIM_OFF);
+    }
+    if (s_items[s_sel].id == G3K_APP_SETTINGS) {
+        app_settings_embed_set_tab(s_sub_idx);
     }
     update_launcher_hints();
 }
@@ -2137,6 +2203,7 @@ static void on_left_click(lv_event_t *e)
     hal_audio_play(HAL_SFX_NAV);
     s_sel = idx;
     s_right_focused = false;
+    s_settings_focused = false;
     s_sub_idx = 0;
     build_sub_items(s_items[s_sel].id);
     update_left_selection();
@@ -2282,13 +2349,18 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
 {
     (void)ctx;
 
-    if (s_edit_scrim || s_host_scrim || s_del_scrim || s_pub_scrim || s_vid_scrim || s_vdel_scrim) {
+    if (s_edit_scrim || s_host_scrim || s_del_scrim || s_pub_scrim || s_vid_scrim || s_vdel_scrim ||
+        app_settings_embed_has_modal()) {
         return true;
     }
 
     if (HAL_IS_MENU_KEY(lv_key, mod, hid)) {
         open_home_ctx();
         return true;
+    }
+
+    if (s_settings_focused && s_items[s_sel].id == G3K_APP_SETTINGS) {
+        return app_settings_embed_handle_key(lv_key, mod, hid);
     }
 
     if (!s_right_focused) {
@@ -2394,7 +2466,8 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         if (lv_key == ']') {
             if (adjust_sub_item(s_sub_idx, 1)) return true;
         }
-        if (lv_key == LV_KEY_ENTER) {
+        if (lv_key == LV_KEY_ENTER ||
+            (lv_key == LV_KEY_RIGHT && s_items[s_sel].id == G3K_APP_SETTINGS)) {
             execute_sub_item(s_sub_idx);
             return true;
         }
@@ -2414,6 +2487,24 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     return false;
 }
 
+void ui_launcher_focus_settings(int tab_idx)
+{
+    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
+        if (s_items[i].id == G3K_APP_SETTINGS) {
+            s_sel = (int)i;
+            break;
+        }
+    }
+    s_right_focused = true;
+    if (tab_idx >= 0 && tab_idx < 10) {
+        s_sub_idx = tab_idx;
+        s_settings_focused = true;
+    } else {
+        s_sub_idx = 0;
+        s_settings_focused = false;
+    }
+}
+
 void ui_launcher_create(lv_obj_t *parent)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
@@ -2426,17 +2517,17 @@ void ui_launcher_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(split, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(split, 0, 0);
 
-    /* ---------- Left Column: Main Menu (440px, no redundant header) ---------- */
-    lv_obj_t *left = g3k_ui_pane(split, G3K_COL_SURFACE);
-    lv_obj_set_size(left, 440, LV_PCT(100));
-    lv_obj_remove_flag(left, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_border_side(left, LV_BORDER_SIDE_RIGHT, 0);
-    lv_obj_set_style_border_color(left, G3K_COL_BORDER, 0);
-    lv_obj_set_style_border_width(left, 1, 0);
-    lv_obj_set_flex_flow(left, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(left, 0, 0);
+    /* ---------- Left Column: Main Menu (440px normally, 330px in 3-col Settings) ---------- */
+    s_left_col = g3k_ui_pane(split, G3K_COL_SURFACE);
+    lv_obj_set_size(s_left_col, 440, LV_PCT(100));
+    lv_obj_remove_flag(s_left_col, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_border_side(s_left_col, LV_BORDER_SIDE_RIGHT, 0);
+    lv_obj_set_style_border_color(s_left_col, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(s_left_col, 1, 0);
+    lv_obj_set_flex_flow(s_left_col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_left_col, 0, 0);
 
-    lv_obj_t *menu = g3k_ui_pane(left, G3K_COL_SURFACE);
+    lv_obj_t *menu = g3k_ui_pane(s_left_col, G3K_COL_SURFACE);
     lv_obj_set_size(menu, LV_PCT(100), LV_PCT(100));
     lv_obj_set_flex_grow(menu, 1);
     lv_obj_remove_flag(menu, LV_OBJ_FLAG_SCROLLABLE);
@@ -2499,21 +2590,35 @@ void ui_launcher_create(lv_obj_t *parent)
         s_titles[i] = title;
     }
 
-    /* ---------- Right Column: Direct Actions / Items (no redundant subtitle) ---------- */
+    /* ---------- Column 2: Direct Actions / Settings Categories ---------- */
     s_right_list = g3k_ui_pane(split, G3K_COL_BG);
     lv_obj_set_flex_grow(s_right_list, 1);
     lv_obj_set_height(s_right_list, LV_PCT(100));
     lv_obj_set_flex_flow(s_right_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_right_list, 0, 0);
 
+    /* ---------- Column 3: Embedded Settings Panel (visible only when 9 Settings selected) ---------- */
+    s_set_col = g3k_ui_pane(split, G3K_COL_BG);
+    lv_obj_set_flex_grow(s_set_col, 1);
+    lv_obj_set_height(s_set_col, LV_PCT(100));
+    lv_obj_remove_flag(s_set_col, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(s_set_col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_set_col, 0, 0);
+    lv_obj_add_flag(s_set_col, LV_OBJ_FLAG_HIDDEN);
+    app_settings_embed_create(s_set_col, on_settings_focus_cb, on_settings_leave_cb);
+
     build_sub_items(s_items[s_sel].id);
     if (s_sub_count == 0) {
         s_right_focused = false;
+        s_settings_focused = false;
         s_sub_idx = 0;
     } else if (s_sub_idx < 0) {
         s_sub_idx = 0;
     } else if (s_sub_idx >= (int)s_sub_count) {
         s_sub_idx = (int)s_sub_count - 1;
+    }
+    if (s_items[s_sel].id != G3K_APP_SETTINGS) {
+        s_settings_focused = false;
     }
     update_left_selection();
     render_right_pane();
@@ -2523,6 +2628,7 @@ void ui_launcher_create(lv_obj_t *parent)
 
 void ui_launcher_destroy(void)
 {
+    app_settings_embed_destroy();
     close_edit_modal();
     close_ssh_host_modal();
     close_ssh_del_modal();
@@ -2536,7 +2642,9 @@ void ui_launcher_destroy(void)
     memset(s_sub_keys,   0, sizeof(s_sub_keys));
     memset(s_sub_lbls,   0, sizeof(s_sub_lbls));
     memset(s_sub_rights, 0, sizeof(s_sub_rights));
+    s_left_col   = NULL;
     s_right_list = NULL;
-    s_sub_count = 0;
+    s_set_col    = NULL;
+    s_sub_count  = 0;
     s_last_hint_mode = -1;
 }

@@ -1207,7 +1207,7 @@ void app_settings_create(lv_obj_t *parent)
         { "Left/Right", "Pane" },
         { "[/]",        "Adjust" },
         { "Enter",      "Select" },
-        { "Alt+Q",      "Exit" },
+        { "Esc",        "Exit" },
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 

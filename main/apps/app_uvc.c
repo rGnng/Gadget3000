@@ -558,7 +558,7 @@ void app_uvc_create(lv_obj_t *parent)
         { "Enter", "Fullscreen" },
         { "Space", "Capture" },
         { "Alt+Z", "Menu" },
-        { "Alt+Q", "Exit" },
+        { "Esc",   "Exit" },
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 

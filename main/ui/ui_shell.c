@@ -686,6 +686,20 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         return true;
     }
 
+    /* 6. ESC exits back to Home for all apps except 1 (Markdown), 2 (Serial), 3 (SSH) */
+    if (lv_key == LV_KEY_ESC &&
+        s_cur_app != G3K_APP_LAUNCHER &&
+        s_cur_app != G3K_APP_MARKDOWN &&
+        s_cur_app != G3K_APP_SERIAL &&
+        s_cur_app != G3K_APP_SSH) {
+        if (s_exit_guard_cb && s_exit_guard_cb(s_exit_guard_ctx)) {
+            return true;
+        }
+        hal_audio_play(HAL_SFX_BACK);
+        ui_shell_open_app(G3K_APP_LAUNCHER);
+        return true;
+    }
+
     return false;
 }
 

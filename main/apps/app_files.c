@@ -381,7 +381,7 @@ void app_files_create(lv_obj_t *parent)
         { "Enter",   "Open" },
         { "Left",    "Up Dir" },
         { "Alt+Z",   "Menu" },
-        { "Alt+Q",   "Exit" },
+        { "Esc",     "Exit" },
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 

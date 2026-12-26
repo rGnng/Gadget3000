@@ -1505,6 +1505,7 @@ static void status_timer_cb(lv_timer_t *t)
     const g3k_state_t *st = g3k_state_get();
     bool use_24h             = st->settings.use_24h;
     g3k_nc_status_t nc_stat  = st->nextcloud.status;
+    bool nc_auto             = st->nextcloud.auto_sync;
     g3k_peripherals_t periph = st->periph;
     g3k_bt_state_t bt        = st->bt;
     g3k_wifi_state_t wifi    = st->wifi;
@@ -1521,11 +1522,12 @@ static void status_timer_cb(lv_timer_t *t)
     }
     lv_label_set_text(s_lbl_clock, clk);
 
-    /* Nextcloud sync status: idle/synced = cloud (clock color), syncing = iOS 5 spinner, error = cloud+X */
+    /* Nextcloud sync status: idle/synced = cloud (dim when auto_sync off), syncing = iOS 5 spinner, error = cloud+X */
     switch (nc_stat) {
     case G3K_NC_SYNCING:
         lv_image_set_src(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame]);
         lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
+        lv_obj_set_style_image_opa(s_img_nc, LV_OPA_COVER, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         nc_spin_set_active(true);
         break;
@@ -1534,12 +1536,14 @@ static void status_timer_cb(lv_timer_t *t)
         nc_spin_set_active(false);
         lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
         lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
+        lv_obj_set_style_image_opa(s_img_nc, nc_auto ? LV_OPA_COVER : LV_OPA_40, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         break;
     case G3K_NC_ERROR:
         nc_spin_set_active(false);
         lv_image_set_src(s_img_nc, &g3k_st_icon_cloud_x);
         lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_DANGER, 0);
+        lv_obj_set_style_image_opa(s_img_nc, LV_OPA_COVER, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         break;
     default:

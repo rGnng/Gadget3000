@@ -44,6 +44,10 @@ typedef struct {
     bool connected;
     char peer_name[48];
     char peer_addr[24];
+    bool hid_connected;
+    char hid_name[48];
+    char hid_addr[24];
+    int  hid_battery;    /* 0..100, or -1 if unavailable */
 } g3k_bt_state_t;
 
 typedef struct {
@@ -100,6 +104,11 @@ typedef struct {
     char     serial_ble_mac[24]; /* Saved BLE peer MAC (AA:BB:CC:DD:EE:FF) */
     uint8_t  serial_ble_atype;   /* BLE peer addr_type (0=public, 1=random) */
     char     serial_ble_name[40];/* Saved BLE peer display name */
+
+    /* BLE HID Remote (e.g. Ugoos UR02) persistent pairing */
+    char     remote_ble_mac[24];
+    uint8_t  remote_ble_atype;
+    char     remote_ble_name[40];
 
     /* Secure Shell persistent settings */
     uint16_t ssh_default_port;   /* Default 22 */

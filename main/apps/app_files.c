@@ -1460,8 +1460,10 @@ static bool files_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         open_delete_modal();
         return true;
     }
-    if (s_preview_sc && (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV)) {
-        lv_obj_scroll_by(s_preview_sc, 0, lv_key == LV_KEY_NEXT ? -240 : 240, LV_ANIM_OFF);
+    if (s_preview_sc && (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV ||
+                         lv_key == HAL_KEY_PGDN || lv_key == HAL_KEY_PGUP)) {
+        bool down = (lv_key == LV_KEY_NEXT || lv_key == HAL_KEY_PGDN);
+        lv_obj_scroll_by(s_preview_sc, 0, down ? -240 : 240, LV_ANIM_OFF);
         return true;
     }
 

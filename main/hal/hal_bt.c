@@ -1,4 +1,5 @@
 #include "hal/hal_bt.h"
+#include "hal/hal_remote.h"
 #include "core/sys_state.h"
 
 #include <string.h>
@@ -19,6 +20,7 @@
 #if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
 #include "esp_hosted.h"
 #endif
+void ble_store_config_init(void);
 #endif
 
 static const char *TAG = "hal_bt";
@@ -29,39 +31,61 @@ static hal_bt_rx_cb_t s_rx_cb = NULL;
 static void *s_rx_ctx = NULL;
 
 #if CONFIG_BT_NIMBLE_ENABLED
-#define MAX_DISC_SVCS 20
+#define MAX_DISC_SVCS   20
+#define MAX_HID_REPORTS 8
 
 typedef struct {
     uint16_t start_h;
     uint16_t end_h;
 } disc_svc_range_t;
 
+typedef struct {
+    uint16_t val_handle;
+    uint16_t end_handle;
+    uint16_t cccd_handle;
+    uint16_t ref_handle;
+    uint8_t  report_id;
+    uint8_t  report_type; /* 1=Input, 2=Output, 3=Feature */
+} hid_report_t;
+
+typedef enum {
+    CONN_INTENT_NONE = 0,
+    CONN_INTENT_SERIAL,
+    CONN_INTENT_HID,
+} conn_intent_t;
+
 static bool     s_nimble_started = false;
 static bool     s_synced         = false;
 static bool     s_pending_scan   = false;
 static bool     s_has_pend_conn  = false;
 static hal_bt_device_t s_pend_dev;
+static bool     s_has_pend_hid   = false;
+static hal_bt_device_t s_pend_hid_dev;
 static bool     s_connecting     = false;
+static bool     s_hid_connecting = false;
+static bool     s_hid_bg_conn    = false;
+static conn_intent_t s_conn_intent = CONN_INTENT_NONE;
 static bool     s_ctrl_inited    = false;
 static bool     s_ctrl_enabled   = false;
 static uint8_t  s_own_addr_type  = BLE_OWN_ADDR_PUBLIC;
-static uint16_t s_conn_handle    = BLE_HS_CONN_HANDLE_NONE;
+static bool     s_reconn_task_started = false;
 
-/* Discovered handles for active BLE serial link */
-static uint16_t s_tx_val_handle  = 0; /* Write to peripheral (-w) */
+/* Connection Slot 1: BLE Serial */
+static uint16_t s_conn_handle    = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t s_tx_val_handle  = 0;
 static uint8_t  s_tx_props       = 0;
-static uint16_t s_rx_val_handle  = 0; /* Notify from peripheral (-r) */
+static uint16_t s_rx_val_handle  = 0;
 static uint16_t s_rx_end_handle  = 0;
 static uint8_t  s_rx_props       = 0;
 static uint16_t s_rx_cccd_handle = 0;
 
-/* Standard BLE Battery Service (0x180F -> 0x2A19) */
+/* BLE Serial Battery Service (0x180F -> 0x2A19) */
 static uint16_t s_bat_val_handle  = 0;
 static uint16_t s_bat_end_handle  = 0;
 static uint16_t s_bat_cccd_handle = 0;
 static volatile int s_peer_bat_pct = -1;
 
-/* Fallback handles (if configured UUID isn't present on peer) */
+/* BLE Serial fallback handles */
 static uint16_t s_fb_tx_handle   = 0;
 static uint8_t  s_fb_tx_props    = 0;
 static uint16_t s_fb_rx_handle   = 0;
@@ -77,20 +101,39 @@ static char     s_active_uuid[16] = "";
 static char     s_fb_uuid[16]     = "";
 static char     s_gen_uuid[16]    = "";
 
-/* Sequential GATT discovery queue (never overlap NimBLE GATTC procedures) */
+/* Sequential GATT discovery queue for BLE Serial */
 static disc_svc_range_t s_svcs[MAX_DISC_SVCS];
 static size_t s_svc_cnt = 0;
 static size_t s_svc_idx = 0;
+
+/* Connection Slot 2: BLE HID Remote (Ugoos UR02 / HOGP) */
+static uint16_t     s_hid_conn_handle   = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t     s_hid_svc_start     = 0;
+static uint16_t     s_hid_svc_end       = 0;
+static uint16_t     s_hid_bat_svc_start = 0;
+static uint16_t     s_hid_bat_svc_end   = 0;
+static uint16_t     s_hid_bat_val_h     = 0;
+static uint16_t     s_hid_bat_end_h     = 0;
+static uint16_t     s_hid_bat_cccd_h    = 0;
+static volatile int s_hid_bat_pct       = -1;
+static hid_report_t s_hid_reports[MAX_HID_REPORTS];
+static size_t       s_hid_rep_cnt       = 0;
+static size_t       s_hid_step_idx      = 0;
+static bool         s_hid_disc_started  = false;
+static bool         s_hid_ready         = false;
+static bool         s_hid_repaired_once = false;
+static hal_bt_device_t s_hid_cur_dev;
 
 /* Configured target UUIDs (default: HM-10 / transparent BLE UART 0xFFE1) */
 static ble_uuid_any_t s_cfg_rx_uuid = { .u16 = BLE_UUID16_INIT(0xFFE1) };
 static ble_uuid_any_t s_cfg_tx_uuid = { .u16 = BLE_UUID16_INIT(0xFFE1) };
 
-/* Standard BLE UART UUIDs */
+/* Standard BLE UUIDs */
 static const ble_uuid16_t  s_hm10_svc_uuid  = BLE_UUID16_INIT(0xFFE0);
 static const ble_uuid16_t  s_hm10_chr_uuid  = BLE_UUID16_INIT(0xFFE1);
 static const ble_uuid16_t  s_bt580_svc_uuid = BLE_UUID16_INIT(0xFFF0);
 static const ble_uuid16_t  s_bt580_chr_uuid = BLE_UUID16_INIT(0xFFF6);
+static const ble_uuid16_t  s_hid_svc_uuid   = BLE_UUID16_INIT(0x1812);
 static const ble_uuid128_t s_nus_svc_uuid = BLE_UUID128_INIT(
     0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
     0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e);
@@ -115,7 +158,6 @@ static bool parse_ble_uuid(const char *str, ble_uuid_any_t *out)
     while (*str && isspace((unsigned char)*str)) str++;
     if (str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) str += 2;
 
-    /* Extract raw hex digits (ignoring dashes) */
     uint8_t bytes[16];
     size_t nibs = 0;
     uint8_t cur = 0;
@@ -138,7 +180,6 @@ static bool parse_ble_uuid(const char *str, ble_uuid_any_t *out)
         return true;
     }
     if (nibs == 32) {
-        /* Normalize Bluetooth SIG Base UUID 0000XXXX-0000-1000-8000-00805f9b34fb -> 16-bit */
         static const uint8_t k_bt_base[12] = {
             0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb
         };
@@ -147,7 +188,6 @@ static bool parse_ble_uuid(const char *str, ble_uuid_any_t *out)
             out->u16.value  = (uint16_t)((bytes[2] << 8) | bytes[3]);
             return true;
         }
-        /* Full custom 128-bit UUID: NimBLE stores bytes in little-endian order */
         out->u128.u.type = BLE_UUID_TYPE_128;
         for (int i = 0; i < 16; i++) {
             out->u128.value[i] = bytes[15 - i];
@@ -175,6 +215,39 @@ static void fmt_addr(const uint8_t a[6], char out[24])
              a[5], a[4], a[3], a[2], a[1], a[0]);
 }
 
+static bool name_looks_like_hid_remote(const char *name)
+{
+    if (!name || !name[0]) return false;
+    if (strncasecmp(name, "UR02", 4) == 0) return true;
+    if (strcasestr(name, "Ugoos") != NULL) return true;
+    if (strcasestr(name, "Remote") != NULL) return true;
+    return false;
+}
+
+static void sync_bt_connected_state(void)
+{
+    bool ser_up = (s_conn_handle != BLE_HS_CONN_HANDLE_NONE);
+    bool hid_up = (s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE);
+    g3k_state_lock();
+    g3k_state_get()->bt.connected     = ser_up || hid_up;
+    g3k_state_get()->bt.hid_connected = hid_up;
+    if (!hid_up) {
+        g3k_state_get()->bt.hid_battery = -1;
+    }
+    g3k_state_unlock();
+}
+
+static void cancel_bg_hid_connect(void)
+{
+    if (s_conn_intent == CONN_INTENT_HID && s_hid_bg_conn) {
+        ble_gap_conn_cancel();
+        s_hid_connecting = false;
+        s_hid_bg_conn    = false;
+        s_conn_intent    = CONN_INTENT_NONE;
+    }
+}
+
+/* ==================== BLE SERIAL GATT PIPELINE ==================== */
 static int on_bat_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
                            uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg)
 {
@@ -188,7 +261,7 @@ static int on_bat_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *er
     if (s_bat_cccd_handle != 0) {
         uint8_t en[2] = { 0x01, 0x00 };
         ble_gattc_write_flat(conn_handle, s_bat_cccd_handle, en, sizeof(en), NULL, NULL);
-        ESP_LOGI(TAG, "Subscribed to BLE battery notifications (CCCD=0x%04X)", s_bat_cccd_handle);
+        ESP_LOGI(TAG, "Subscribed to BLE serial peer battery notifications (CCCD=0x%04X)", s_bat_cccd_handle);
     }
     return 0;
 }
@@ -241,12 +314,11 @@ static int on_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
         return 0;
     }
 
-    /* Descriptor discovery complete (EDONE or ATT error) -> now safe to write CCCD sequentially */
     if (s_rx_cccd_handle != 0) {
-        uint8_t sub_val[2] = { 0x01, 0x00 }; /* Notify */
+        uint8_t sub_val[2] = { 0x01, 0x00 };
         if (!(s_rx_props & BLE_GATT_CHR_PROP_NOTIFY) &&
             (s_rx_props & BLE_GATT_CHR_PROP_INDICATE)) {
-            sub_val[0] = 0x02; /* Indicate */
+            sub_val[0] = 0x02;
         }
         int rc = ble_gattc_write_flat(conn_handle, s_rx_cccd_handle, sub_val, sizeof(sub_val),
                                       on_cccd_write, NULL);
@@ -279,7 +351,6 @@ static void fmt_short_ble_uuid(const ble_uuid_t *u, char out[16])
 
 static void finish_chr_discovery(uint16_t conn_handle)
 {
-    /* Fallback 1: auto-detected FFE1 / FFF6 / Nordic NUS */
     if (s_tx_val_handle == 0 && s_fb_tx_handle != 0) {
         s_tx_val_handle = s_fb_tx_handle;
         s_tx_props      = s_fb_tx_props;
@@ -293,7 +364,6 @@ static void finish_chr_discovery(uint16_t conn_handle)
         if (!s_active_uuid[0] && s_fb_uuid[0]) snprintf(s_active_uuid, sizeof(s_active_uuid), "%s", s_fb_uuid);
         ESP_LOGI(TAG, "Using fallback UART RX handle=0x%04X", s_rx_val_handle);
     }
-    /* Fallback 2: first non-SIG custom writable/notifiable characteristic */
     if (s_tx_val_handle == 0 && s_gen_tx_handle != 0) {
         s_tx_val_handle = s_gen_tx_handle;
         s_tx_props      = s_gen_tx_props;
@@ -334,22 +404,18 @@ static int on_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
         ble_uuid_to_str(&chr->uuid.u, ustr);
         ESP_LOGI(TAG, "  CHR uuid=%s val_h=0x%04X props=0x%02X", ustr, chr->val_handle, chr->properties);
 
-        /* Exact match against configured TX/RX UUIDs (note: FFE1/FFF6 matches BOTH!) */
         if (ble_uuid_cmp(&chr->uuid.u, &s_cfg_tx_uuid.u) == 0) {
             s_tx_val_handle = chr->val_handle;
             s_tx_props      = chr->properties;
             fmt_short_ble_uuid(&chr->uuid.u, s_active_uuid);
-            ESP_LOGI(TAG, "  -> Matched configured BLE TX handle=0x%04X (%s)", s_tx_val_handle, s_active_uuid);
         }
         if (ble_uuid_cmp(&chr->uuid.u, &s_cfg_rx_uuid.u) == 0) {
             s_rx_val_handle = chr->val_handle;
             s_rx_end_handle = end_h;
             s_rx_props      = chr->properties;
             if (!s_active_uuid[0]) fmt_short_ble_uuid(&chr->uuid.u, s_active_uuid);
-            ESP_LOGI(TAG, "  -> Matched configured BLE RX handle=0x%04X", s_rx_val_handle);
         }
 
-        /* Fallback 1: HM-10 (0xFFE1), IRXON BT580 (0xFFF6) & Nordic NUS */
         if (ble_uuid_cmp(&chr->uuid.u, &s_hm10_chr_uuid.u) == 0 ||
             ble_uuid_cmp(&chr->uuid.u, &s_bt580_chr_uuid.u) == 0) {
             if (s_fb_tx_handle == 0) {
@@ -364,15 +430,12 @@ static int on_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
             if (s_fb_rx_handle == 0) { s_fb_rx_handle = chr->val_handle; s_fb_rx_end = end_h; s_fb_rx_props = chr->properties; }
         }
 
-        /* Standard Battery Level characteristic (0x2A19) */
         uint16_t u16 = ble_uuid_u16(&chr->uuid.u);
         if (u16 == 0x2A19) {
             s_bat_val_handle = chr->val_handle;
             s_bat_end_handle = end_h;
-            ESP_LOGI(TAG, "  -> Found Battery Level handle=0x%04X", s_bat_val_handle);
         }
 
-        /* Fallback 2: generic vendor characteristic (exclude standard 0x2A00..0x2AFF SIG chars) */
         bool is_std_sig = (u16 >= 0x2A00 && u16 <= 0x2AFF);
         if (!is_std_sig) {
             if (s_gen_tx_handle == 0 &&
@@ -389,7 +452,6 @@ static int on_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
             }
         }
     } else {
-        /* Advance on EDONE or any ATT error so discovery never stalls on an empty service */
         s_svc_idx++;
         disc_next_svc_chrs(conn_handle);
     }
@@ -446,6 +508,282 @@ static int on_mtu_exchange(uint16_t conn_handle, const struct ble_gatt_error *er
     return 0;
 }
 
+/* ==================== BLE HID REMOTE (HOGP 0x1812) PIPELINE ==================== */
+static void hid_subscribe_next_cccd(uint16_t conn_handle);
+static void hid_read_next_ref(uint16_t conn_handle);
+static void hid_disc_next_dsc(uint16_t conn_handle);
+
+static int on_hid_bat_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)chr_val_handle; (void)arg;
+    if (error->status == 0 && dsc) {
+        if (s_hid_bat_cccd_h == 0 && ble_uuid_u16(&dsc->uuid.u) == BLE_GATT_DSC_CLT_CFG_UUID16) {
+            s_hid_bat_cccd_h = dsc->handle;
+        }
+        return 0;
+    }
+    if (s_hid_bat_cccd_h != 0) {
+        uint8_t en[2] = { 0x01, 0x00 };
+        ble_gattc_write_flat(conn_handle, s_hid_bat_cccd_h, en, sizeof(en), NULL, NULL);
+    }
+    return 0;
+}
+
+static int on_hid_bat_read(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           struct ble_gatt_attr *attr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && attr && attr->om) {
+        uint8_t val = 0;
+        uint16_t len = 0;
+        if (ble_hs_mbuf_to_flat(attr->om, &val, 1, &len) == 0 && len == 1 && val <= 100) {
+            s_hid_bat_pct = (int)val;
+            g3k_state_lock();
+            g3k_state_get()->bt.hid_battery = s_hid_bat_pct;
+            g3k_state_unlock();
+            ESP_LOGI(TAG, "HID remote battery: %d%%", s_hid_bat_pct);
+        }
+    }
+    if (s_hid_bat_val_h != 0 && s_hid_bat_end_h > s_hid_bat_val_h) {
+        ble_gattc_disc_all_dscs(conn_handle, s_hid_bat_val_h, s_hid_bat_end_h, on_hid_bat_dsc_disc, NULL);
+    }
+    return 0;
+}
+
+static int on_hid_bat_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && chr) {
+        if (ble_uuid_u16(&chr->uuid.u) == 0x2A19) {
+            s_hid_bat_val_h = chr->val_handle;
+            s_hid_bat_end_h = s_hid_bat_svc_end;
+        }
+        return 0;
+    }
+    if (s_hid_bat_val_h != 0) {
+        ble_gattc_read(conn_handle, s_hid_bat_val_h, on_hid_bat_read, NULL);
+    }
+    return 0;
+}
+
+static void hid_finish_setup(uint16_t conn_handle)
+{
+    s_hid_ready = true;
+    ESP_LOGI(TAG, "BLE HID Remote ready (%u report(s) subscribed)", (unsigned)s_hid_rep_cnt);
+    if (s_hid_bat_svc_start != 0 && s_hid_bat_svc_end > s_hid_bat_svc_start) {
+        ble_gattc_disc_all_chrs(conn_handle, s_hid_bat_svc_start, s_hid_bat_svc_end,
+                                on_hid_bat_chr_disc, NULL);
+    }
+}
+
+static int on_hid_cccd_write(uint16_t conn_handle, const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg)
+{
+    size_t idx = (size_t)(uintptr_t)arg;
+    ESP_LOGI(TAG, "HID CCCD[%u] handle=0x%04X (report_id=%u) status=%d",
+             (unsigned)idx, attr ? attr->handle : 0,
+             idx < s_hid_rep_cnt ? (unsigned)s_hid_reports[idx].report_id : 0U,
+             error ? error->status : -1);
+    s_hid_step_idx = idx + 1;
+    hid_subscribe_next_cccd(conn_handle);
+    return 0;
+}
+
+static void hid_subscribe_next_cccd(uint16_t conn_handle)
+{
+    while (s_hid_step_idx < s_hid_rep_cnt) {
+        size_t i = s_hid_step_idx;
+        hid_report_t *r = &s_hid_reports[i];
+        bool is_input = (r->ref_handle == 0 || r->report_type == 1);
+        if (r->cccd_handle != 0 && is_input) {
+            uint8_t en[2] = { 0x01, 0x00 };
+            int rc = ble_gattc_write_flat(conn_handle, r->cccd_handle, en, sizeof(en),
+                                          on_hid_cccd_write, (void *)(uintptr_t)i);
+            if (rc == 0) return;
+            ESP_LOGW(TAG, "HID write CCCD 0x%04X rc=%d", r->cccd_handle, rc);
+        }
+        s_hid_step_idx++;
+    }
+    hid_finish_setup(conn_handle);
+}
+
+static int on_hid_ref_read(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           struct ble_gatt_attr *attr, void *arg)
+{
+    size_t idx = (size_t)(uintptr_t)arg;
+    if (error->status == 0 && attr && attr->om && idx < s_hid_rep_cnt) {
+        uint8_t buf[2] = {0};
+        uint16_t len = 0;
+        if (ble_hs_mbuf_to_flat(attr->om, buf, sizeof(buf), &len) == 0 && len == 2) {
+            s_hid_reports[idx].report_id   = buf[0];
+            s_hid_reports[idx].report_type = buf[1];
+            ESP_LOGI(TAG, "HID Report[%u] val=0x%04X cccd=0x%04X -> id=%u type=%u",
+                     (unsigned)idx, s_hid_reports[idx].val_handle, s_hid_reports[idx].cccd_handle,
+                     (unsigned)buf[0], (unsigned)buf[1]);
+        }
+    }
+    s_hid_step_idx = idx + 1;
+    hid_read_next_ref(conn_handle);
+    return 0;
+}
+
+static void hid_read_next_ref(uint16_t conn_handle)
+{
+    while (s_hid_step_idx < s_hid_rep_cnt) {
+        size_t i = s_hid_step_idx;
+        if (s_hid_reports[i].ref_handle != 0) {
+            int rc = ble_gattc_read(conn_handle, s_hid_reports[i].ref_handle,
+                                    on_hid_ref_read, (void *)(uintptr_t)i);
+            if (rc == 0) return;
+            ESP_LOGW(TAG, "HID read ref 0x%04X rc=%d", s_hid_reports[i].ref_handle, rc);
+        }
+        s_hid_step_idx++;
+    }
+    s_hid_step_idx = 0;
+    hid_subscribe_next_cccd(conn_handle);
+}
+
+static int on_hid_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)chr_val_handle;
+    size_t idx = (size_t)(uintptr_t)arg;
+    if (error->status == 0 && dsc && idx < s_hid_rep_cnt) {
+        uint16_t u16 = ble_uuid_u16(&dsc->uuid.u);
+        if (u16 == BLE_GATT_DSC_CLT_CFG_UUID16 && s_hid_reports[idx].cccd_handle == 0) {
+            s_hid_reports[idx].cccd_handle = dsc->handle;
+        } else if (u16 == 0x2908 && s_hid_reports[idx].ref_handle == 0) {
+            s_hid_reports[idx].ref_handle = dsc->handle;
+        }
+        return 0;
+    }
+    s_hid_step_idx = idx + 1;
+    hid_disc_next_dsc(conn_handle);
+    return 0;
+}
+
+static void hid_disc_next_dsc(uint16_t conn_handle)
+{
+    while (s_hid_step_idx < s_hid_rep_cnt) {
+        size_t i = s_hid_step_idx;
+        hid_report_t *r = &s_hid_reports[i];
+        if (r->end_handle > r->val_handle) {
+            int rc = ble_gattc_disc_all_dscs(conn_handle, r->val_handle, r->end_handle,
+                                             on_hid_dsc_disc, (void *)(uintptr_t)i);
+            if (rc == 0) return;
+            ESP_LOGW(TAG, "HID disc_all_dscs [0x%04X..0x%04X] rc=%d", r->val_handle, r->end_handle, rc);
+        }
+        s_hid_step_idx++;
+    }
+    s_hid_step_idx = 0;
+    hid_read_next_ref(conn_handle);
+}
+
+static int on_hid_chr_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && chr) {
+        /* Close previous report's descriptor range at this characteristic's def_handle - 1 */
+        if (s_hid_rep_cnt > 0 &&
+            s_hid_reports[s_hid_rep_cnt - 1].end_handle == s_hid_svc_end &&
+            chr->def_handle > s_hid_reports[s_hid_rep_cnt - 1].val_handle) {
+            s_hid_reports[s_hid_rep_cnt - 1].end_handle = chr->def_handle - 1;
+        }
+
+        uint16_t u16 = ble_uuid_u16(&chr->uuid.u);
+        if (u16 == 0x2A4D && (chr->properties & BLE_GATT_CHR_PROP_NOTIFY) &&
+            s_hid_rep_cnt < MAX_HID_REPORTS) {
+            hid_report_t *r = &s_hid_reports[s_hid_rep_cnt++];
+            memset(r, 0, sizeof(*r));
+            r->val_handle = chr->val_handle;
+            r->end_handle = s_hid_svc_end;
+            ESP_LOGI(TAG, "HID Notify Report chr val_h=0x%04X props=0x%02X",
+                     chr->val_handle, chr->properties);
+        }
+        return 0;
+    }
+
+    ESP_LOGI(TAG, "HID service scan done: %u notify report(s)", (unsigned)s_hid_rep_cnt);
+    s_hid_step_idx = 0;
+    hid_disc_next_dsc(conn_handle);
+    return 0;
+}
+
+static int on_hid_svc_disc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           const struct ble_gatt_svc *svc, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && svc) {
+        uint16_t u16 = ble_uuid_u16(&svc->uuid.u);
+        if (u16 == 0x1812) {
+            s_hid_svc_start = svc->start_handle;
+            s_hid_svc_end   = svc->end_handle;
+            ESP_LOGI(TAG, "HID SVC 0x1812 [0x%04X..0x%04X]", s_hid_svc_start, s_hid_svc_end);
+        } else if (u16 == 0x180F) {
+            s_hid_bat_svc_start = svc->start_handle;
+            s_hid_bat_svc_end   = svc->end_handle;
+        }
+        return 0;
+    }
+
+    if (s_hid_svc_start != 0 && s_hid_svc_end > s_hid_svc_start) {
+        int rc = ble_gattc_disc_all_chrs(conn_handle, s_hid_svc_start, s_hid_svc_end,
+                                         on_hid_chr_disc, NULL);
+        if (rc != 0) ESP_LOGW(TAG, "HID disc_all_chrs rc=%d", rc);
+    } else {
+        ESP_LOGW(TAG, "Peer does not expose HID Service (0x1812)");
+    }
+    return 0;
+}
+
+static void start_hid_gatt_discovery(uint16_t conn_handle)
+{
+    if (s_hid_disc_started) return;
+    s_hid_disc_started  = true;
+    s_hid_svc_start     = 0;
+    s_hid_svc_end       = 0;
+    s_hid_bat_svc_start = 0;
+    s_hid_bat_svc_end   = 0;
+    s_hid_bat_val_h     = 0;
+    s_hid_bat_end_h     = 0;
+    s_hid_bat_cccd_h    = 0;
+    s_hid_rep_cnt       = 0;
+    s_hid_step_idx      = 0;
+    int rc = ble_gattc_disc_all_svcs(conn_handle, on_hid_svc_disc, NULL);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "HID disc_all_svcs rc=%d", rc);
+    }
+}
+
+static void persist_hid_remote(const hal_bt_device_t *dev)
+{
+    if (!dev) return;
+    char mac[24];
+    fmt_addr(dev->addr, mac);
+    const char *nm = dev->name[0] ? dev->name : "UR02";
+    bool changed = false;
+    g3k_state_lock();
+    g3k_sys_settings_t *ss = &g3k_state_get()->settings;
+    if (strcasecmp(ss->remote_ble_mac, mac) != 0 ||
+        ss->remote_ble_atype != dev->addr_type ||
+        strcmp(ss->remote_ble_name, nm) != 0) {
+        snprintf(ss->remote_ble_mac, sizeof(ss->remote_ble_mac), "%s", mac);
+        ss->remote_ble_atype = dev->addr_type;
+        snprintf(ss->remote_ble_name, sizeof(ss->remote_ble_name), "%.39s", nm);
+        changed = true;
+    }
+    snprintf(g3k_state_get()->bt.hid_name, sizeof(g3k_state_get()->bt.hid_name), "%.47s", nm);
+    snprintf(g3k_state_get()->bt.hid_addr, sizeof(g3k_state_get()->bt.hid_addr), "%s", mac);
+    g3k_state_unlock();
+    if (changed) {
+        g3k_state_save_settings();
+    }
+}
+
+/* ==================== GAP EVENT CALLBACK ==================== */
 static int gap_event_cb(struct ble_gap_event *ev, void *arg)
 {
     (void)arg;
@@ -456,15 +794,33 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
 
         bool adv_has_name = (fields.name && fields.name_len > 0);
         bool adv_has_uart = false;
+        bool adv_has_hid  = false;
         for (int u = 0; u < fields.num_uuids16; u++) {
             if (ble_uuid_cmp(&fields.uuids16[u].u, &s_hm10_svc_uuid.u) == 0 ||
                 ble_uuid_cmp(&fields.uuids16[u].u, &s_bt580_svc_uuid.u) == 0) {
                 adv_has_uart = true;
             }
+            if (ble_uuid_cmp(&fields.uuids16[u].u, &s_hid_svc_uuid.u) == 0) {
+                adv_has_hid = true;
+            }
         }
         for (int u = 0; u < fields.num_uuids128; u++) {
             if (ble_uuid_cmp(&fields.uuids128[u].u, &s_nus_svc_uuid.u) == 0) {
                 adv_has_uart = true;
+            }
+        }
+        if (fields.appearance_is_present &&
+            (fields.appearance == 0x0180 || fields.appearance == 0x03C1 || fields.appearance == 0x03C2)) {
+            adv_has_hid = true;
+        }
+
+        char nm_tmp[40] = "";
+        if (adv_has_name) {
+            size_t n = fields.name_len < 39 ? fields.name_len : 39;
+            memcpy(nm_tmp, fields.name, n);
+            nm_tmp[n] = '\0';
+            if (name_looks_like_hid_remote(nm_tmp)) {
+                adv_has_hid = true;
             }
         }
 
@@ -479,11 +835,10 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         if (idx < 0) {
             if (s_dev_count < HAL_BT_MAX_DEVICES) {
                 idx = (int)s_dev_count++;
-            } else if (adv_has_name || adv_has_uart) {
-                /* Evict weakest unnamed non-UART device so named/UART devices like BT580 are never dropped */
+            } else if (adv_has_name || adv_has_uart || adv_has_hid) {
                 int worst = -1;
                 for (size_t i = 0; i < s_dev_count; i++) {
-                    if (!s_devices[i].has_nus && !s_devices[i].name[0]) {
+                    if (!s_devices[i].has_nus && !s_devices[i].has_hid && !s_devices[i].name[0]) {
                         if (worst < 0 || s_devices[i].rssi < s_devices[worst].rssi) {
                             worst = (int)i;
                         }
@@ -500,102 +855,219 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         if (idx >= 0) {
             s_devices[idx].rssi = ev->disc.rssi;
             if (adv_has_name) {
-                size_t n = fields.name_len < 39 ? fields.name_len : 39;
-                memcpy(s_devices[idx].name, fields.name, n);
-                s_devices[idx].name[n] = '\0';
+                snprintf(s_devices[idx].name, sizeof(s_devices[idx].name), "%s", nm_tmp);
             }
-            if (adv_has_uart) {
-                s_devices[idx].has_nus = true;
-            }
+            if (adv_has_uart) s_devices[idx].has_nus = true;
+            if (adv_has_hid)  s_devices[idx].has_hid = true;
         }
         g3k_state_unlock();
         break;
     }
+
     case BLE_GAP_EVENT_DISC_COMPLETE:
         g3k_state_lock();
         g3k_state_get()->bt.scanning = false;
         g3k_state_unlock();
         break;
 
-    case BLE_GAP_EVENT_CONNECT:
-        ESP_LOGI(TAG, "BLE_GAP_EVENT_CONNECT status=%d handle=%u",
+    case BLE_GAP_EVENT_CONNECT: {
+        conn_intent_t intent = s_conn_intent;
+        bool was_bg = s_hid_bg_conn;
+        s_conn_intent = CONN_INTENT_NONE;
+        s_hid_bg_conn = false;
+
+        if (intent == CONN_INTENT_HID) {
+            s_hid_connecting = false;
+            if (ev->connect.status == 0) {
+                ESP_LOGI(TAG, "BLE HID Remote connected handle=%u", (unsigned)ev->connect.conn_handle);
+                s_hid_conn_handle   = ev->connect.conn_handle;
+                s_hid_disc_started  = false;
+                s_hid_ready         = false;
+                s_hid_repaired_once = false;
+                s_hid_bat_pct       = -1;
+                persist_hid_remote(&s_hid_cur_dev);
+                sync_bt_connected_state();
+
+                /* HOGP (0x1812) requires BLE SMP encryption/bonding */
+                int rc = ble_gap_security_initiate(s_hid_conn_handle);
+                ESP_LOGI(TAG, "ble_gap_security_initiate(HID) -> rc=%d", rc);
+                if (rc == BLE_HS_EALREADY) {
+                    start_hid_gatt_discovery(s_hid_conn_handle);
+                } else if (rc != 0) {
+                    ESP_LOGW(TAG, "HID security initiate failed (rc=%d), trying discovery", rc);
+                    start_hid_gatt_discovery(s_hid_conn_handle);
+                }
+            } else {
+                if (!was_bg) {
+                    ESP_LOGW(TAG, "BLE HID connect failed status=%d", ev->connect.status);
+                } else {
+                    ESP_LOGD(TAG, "BLE HID bg reconnect status=%d", ev->connect.status);
+                }
+                s_hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+                sync_bt_connected_state();
+            }
+            break;
+        }
+
+        /* Serial slot connect */
+        ESP_LOGI(TAG, "BLE_GAP_EVENT_CONNECT (serial) status=%d handle=%u",
                  ev->connect.status, (unsigned)ev->connect.conn_handle);
         s_connecting = false;
         if (ev->connect.status == 0) {
-            s_conn_handle    = ev->connect.conn_handle;
-            s_tx_val_handle  = 0;
-            s_tx_props       = 0;
-            s_rx_val_handle  = 0;
-            s_rx_end_handle  = 0;
-            s_rx_props       = 0;
-            s_rx_cccd_handle = 0;
+            s_conn_handle     = ev->connect.conn_handle;
+            s_tx_val_handle   = 0;
+            s_tx_props        = 0;
+            s_rx_val_handle   = 0;
+            s_rx_end_handle   = 0;
+            s_rx_props        = 0;
+            s_rx_cccd_handle  = 0;
             s_bat_val_handle  = 0;
             s_bat_end_handle  = 0;
             s_bat_cccd_handle = 0;
             s_peer_bat_pct    = -1;
-            s_fb_tx_handle   = 0;
-            s_fb_rx_handle   = 0;
-            s_gen_tx_handle  = 0;
-            s_gen_rx_handle  = 0;
-            s_disc_done      = false;
-            s_active_uuid[0] = '\0';
-            s_fb_uuid[0]     = '\0';
-            s_gen_uuid[0]    = '\0';
-            s_svc_cnt        = 0;
-            s_svc_idx        = 0;
-            g3k_state_lock();
-            g3k_state_get()->bt.connected = true;
-            g3k_state_unlock();
-            /* Strictly sequential ATT pipeline: MTU exchange -> Service Discovery -> Chrs -> CCCD */
+            s_fb_tx_handle    = 0;
+            s_fb_rx_handle    = 0;
+            s_gen_tx_handle   = 0;
+            s_gen_rx_handle   = 0;
+            s_disc_done       = false;
+            s_active_uuid[0]  = '\0';
+            s_fb_uuid[0]      = '\0';
+            s_gen_uuid[0]     = '\0';
+            s_svc_cnt         = 0;
+            s_svc_idx         = 0;
+            sync_bt_connected_state();
             int rc = ble_gattc_exchange_mtu(s_conn_handle, on_mtu_exchange, NULL);
             if (rc != 0) {
-                ESP_LOGW(TAG, "ble_gattc_exchange_mtu rc=%d -> falling back to direct service discovery", rc);
+                ESP_LOGW(TAG, "ble_gattc_exchange_mtu rc=%d -> direct service discovery", rc);
                 ble_gattc_disc_all_svcs(s_conn_handle, on_all_svc_disc, NULL);
             }
         } else {
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            sync_bt_connected_state();
+        }
+        break;
+    }
+
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+        ESP_LOGI(TAG, "BLE_GAP_EVENT_ENC_CHANGE handle=%u status=%d",
+                 (unsigned)ev->enc_change.conn_handle, ev->enc_change.status);
+        if (ev->enc_change.conn_handle == s_hid_conn_handle) {
+            if (ev->enc_change.status == 0) {
+                start_hid_gatt_discovery(s_hid_conn_handle);
+            } else if (!s_hid_repaired_once) {
+                /* Stale bond (e.g. remote was reset with Back+Menu) -> delete bond & retry once */
+                s_hid_repaired_once = true;
+                struct ble_gap_conn_desc desc;
+                if (ble_gap_conn_find(s_hid_conn_handle, &desc) == 0) {
+                    ESP_LOGW(TAG, "HID enc failed (status=%d), deleting stale bond & retrying",
+                             ev->enc_change.status);
+                    ble_store_util_delete_peer(&desc.peer_id_addr);
+                }
+                int rc = ble_gap_security_initiate(s_hid_conn_handle);
+                if (rc != 0) {
+                    start_hid_gatt_discovery(s_hid_conn_handle);
+                }
+            } else {
+                ESP_LOGW(TAG, "HID encryption failed twice (status=%d)", ev->enc_change.status);
+            }
+        }
+        break;
+    }
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(ev->repeat_pairing.conn_handle, &desc) == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+
+    case BLE_GAP_EVENT_CONN_UPDATE_REQ:
+        /* Accept UR02 PPCP (10ms interval, slave_latency=99, 4000ms supervision timeout) */
+        return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT: {
+        uint16_t h = ev->disconnect.conn.conn_handle;
+        ESP_LOGI(TAG, "BLE_GAP_EVENT_DISCONNECT handle=%u reason=%d",
+                 (unsigned)h, ev->disconnect.reason);
+        if (h == s_hid_conn_handle) {
+            s_hid_conn_handle   = BLE_HS_CONN_HANDLE_NONE;
+            s_hid_connecting    = false;
+            s_hid_disc_started  = false;
+            s_hid_ready         = false;
+            s_hid_rep_cnt       = 0;
+            s_hid_bat_val_h     = 0;
+            s_hid_bat_cccd_h    = 0;
+            s_hid_bat_pct       = -1;
+            hal_remote_on_disconnect();
+            sync_bt_connected_state();
+        } else if (h == s_conn_handle) {
+            s_connecting      = false;
+            s_conn_handle     = BLE_HS_CONN_HANDLE_NONE;
+            s_tx_val_handle   = 0;
+            s_rx_val_handle   = 0;
+            s_rx_cccd_handle  = 0;
+            s_bat_val_handle  = 0;
+            s_bat_cccd_handle = 0;
+            s_peer_bat_pct    = -1;
+            s_disc_done       = false;
+            s_active_uuid[0]  = '\0';
             g3k_state_lock();
-            g3k_state_get()->bt.connected = false;
+            g3k_state_get()->bt.peer_name[0] = '\0';
+            g3k_state_get()->bt.peer_addr[0] = '\0';
             g3k_state_unlock();
+            sync_bt_connected_state();
         }
         break;
+    }
 
-    case BLE_GAP_EVENT_DISCONNECT:
-        ESP_LOGI(TAG, "BLE_GAP_EVENT_DISCONNECT reason=%d", ev->disconnect.reason);
-        s_connecting     = false;
-        s_conn_handle    = BLE_HS_CONN_HANDLE_NONE;
-        s_tx_val_handle  = 0;
-        s_rx_val_handle  = 0;
-        s_rx_cccd_handle = 0;
-        s_bat_val_handle  = 0;
-        s_bat_cccd_handle = 0;
-        s_peer_bat_pct    = -1;
-        s_disc_done      = false;
-        s_active_uuid[0] = '\0';
-        g3k_state_lock();
-        g3k_state_get()->bt.connected = false;
-        g3k_state_get()->bt.peer_name[0] = '\0';
-        g3k_state_get()->bt.peer_addr[0] = '\0';
-        g3k_state_unlock();
-        break;
+    case BLE_GAP_EVENT_NOTIFY_RX: {
+        uint16_t ch = ev->notify_rx.conn_handle;
+        uint16_t ah = ev->notify_rx.attr_handle;
+        if (!ev->notify_rx.om) break;
 
-    case BLE_GAP_EVENT_NOTIFY_RX:
-        if (ev->notify_rx.attr_handle == s_rx_val_handle && s_rx_cb && ev->notify_rx.om) {
-            uint8_t buf[512];
-            uint16_t len = OS_MBUF_PKTLEN(ev->notify_rx.om);
-            if (len > sizeof(buf)) len = sizeof(buf);
-            if (ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, len, &len) == 0 && len > 0) {
-                s_rx_cb(buf, len, s_rx_ctx);
+        if (ch == s_hid_conn_handle) {
+            if (ah == s_hid_bat_val_h && s_hid_bat_val_h != 0) {
+                uint8_t val = 0;
+                uint16_t len = 0;
+                if (ble_hs_mbuf_to_flat(ev->notify_rx.om, &val, 1, &len) == 0 && len == 1 && val <= 100) {
+                    s_hid_bat_pct = (int)val;
+                    g3k_state_lock();
+                    g3k_state_get()->bt.hid_battery = s_hid_bat_pct;
+                    g3k_state_unlock();
+                }
+                break;
             }
-        } else if (ev->notify_rx.attr_handle == s_bat_val_handle && s_bat_val_handle != 0 && ev->notify_rx.om) {
-            uint8_t val = 0;
-            uint16_t len = 0;
-            if (ble_hs_mbuf_to_flat(ev->notify_rx.om, &val, 1, &len) == 0 && len == 1 && val <= 100) {
-                s_peer_bat_pct = (int)val;
-                ESP_LOGI(TAG, "BLE peer battery notify: %d%%", s_peer_bat_pct);
+            for (size_t i = 0; i < s_hid_rep_cnt; i++) {
+                if (s_hid_reports[i].val_handle == ah) {
+                    uint8_t buf[32];
+                    uint16_t len = OS_MBUF_PKTLEN(ev->notify_rx.om);
+                    if (len > sizeof(buf)) len = sizeof(buf);
+                    if (ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, len, &len) == 0 && len > 0) {
+                        hal_remote_on_hid_report(s_hid_reports[i].report_id, buf, len);
+                    }
+                    break;
+                }
+            }
+        } else if (ch == s_conn_handle) {
+            if (ah == s_rx_val_handle && s_rx_cb) {
+                uint8_t buf[512];
+                uint16_t len = OS_MBUF_PKTLEN(ev->notify_rx.om);
+                if (len > sizeof(buf)) len = sizeof(buf);
+                if (ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, len, &len) == 0 && len > 0) {
+                    s_rx_cb(buf, len, s_rx_ctx);
+                }
+            } else if (ah == s_bat_val_handle && s_bat_val_handle != 0) {
+                uint8_t val = 0;
+                uint16_t len = 0;
+                if (ble_hs_mbuf_to_flat(ev->notify_rx.om, &val, 1, &len) == 0 && len == 1 && val <= 100) {
+                    s_peer_bat_pct = (int)val;
+                    ESP_LOGI(TAG, "BLE peer battery notify: %d%%", s_peer_bat_pct);
+                }
             }
         }
         break;
+    }
 
     default:
         break;
@@ -605,6 +1077,7 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
 
 static esp_err_t start_disc_now(void)
 {
+    cancel_bg_hid_connect();
     g3k_state_lock();
     s_dev_count = 0;
     g3k_state_get()->bt.scanning = true;
@@ -613,8 +1086,8 @@ static esp_err_t start_disc_now(void)
     struct ble_gap_disc_params params = {
         .itvl = 0x50,
         .window = 0x30,
-        .filter_duplicates = 0, /* Keep both ADV_IND (UUIDs) and SCAN_RSP (device name e.g. BT580) */
-        .passive = 0,           /* Active scan to request SCAN_RSP */
+        .filter_duplicates = 0,
+        .passive = 0,
     };
     int rc = ble_gap_disc(s_own_addr_type, 10000, &params, gap_event_cb, NULL);
     ESP_LOGI(TAG, "ble_gap_disc(addr_type=%u) -> rc=%d", s_own_addr_type, rc);
@@ -628,6 +1101,7 @@ static esp_err_t start_disc_now(void)
 }
 
 static esp_err_t connect_dev_now(const hal_bt_device_t *dev);
+static esp_err_t connect_hid_now(const hal_bt_device_t *dev, bool is_bg);
 
 static void ble_on_sync(void)
 {
@@ -638,6 +1112,10 @@ static void ble_on_sync(void)
         s_has_pend_conn = false;
         s_pending_scan  = false;
         connect_dev_now(&s_pend_dev);
+    } else if (s_has_pend_hid) {
+        s_has_pend_hid = false;
+        s_pending_scan = false;
+        connect_hid_now(&s_pend_hid_dev, false);
     } else if (s_pending_scan) {
         s_pending_scan = false;
         start_disc_now();
@@ -656,18 +1134,73 @@ static void ble_host_task(void *param)
     nimble_port_run();
     nimble_port_freertos_deinit();
 }
+
+/* Background auto-reconnect task for bonded BLE HID remote (e.g. Ugoos UR02) */
+static void hid_reconnect_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (!s_nimble_started || !s_synced) continue;
+        if (s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE) continue;
+        if (s_conn_intent != CONN_INTENT_NONE || s_hid_connecting || s_connecting) continue;
+
+        char mac[24] = "", name[40] = "";
+        uint8_t atype = 0;
+        bool scanning = false;
+        g3k_state_lock();
+        scanning = g3k_state_get()->bt.scanning;
+        snprintf(mac, sizeof(mac), "%s", g3k_state_get()->settings.remote_ble_mac);
+        atype = g3k_state_get()->settings.remote_ble_atype;
+        snprintf(name, sizeof(name), "%s", g3k_state_get()->settings.remote_ble_name);
+        g3k_state_unlock();
+
+        if (scanning || !mac[0]) continue;
+
+        hal_bt_device_t dev = {0};
+        if (!parse_mac_str(mac, dev.addr)) continue;
+        dev.addr_type = atype;
+        dev.has_hid   = true;
+        snprintf(dev.name, sizeof(dev.name), "%s", name[0] ? name : "UR02");
+        connect_hid_now(&dev, true);
+    }
+}
 #endif /* CONFIG_BT_NIMBLE_ENABLED */
 
 esp_err_t hal_bt_init(void)
 {
+    hal_remote_init();
+
     g3k_state_lock();
-    char rx_u[40], tx_u[40];
+    char rx_u[40], tx_u[40], rem_mac[24], rem_nm[40];
     snprintf(rx_u, sizeof(rx_u), "%s", g3k_state_get()->settings.serial_ble_rx);
     snprintf(tx_u, sizeof(tx_u), "%s", g3k_state_get()->settings.serial_ble_tx);
+    snprintf(rem_mac, sizeof(rem_mac), "%s", g3k_state_get()->settings.remote_ble_mac);
+    snprintf(rem_nm, sizeof(rem_nm), "%s", g3k_state_get()->settings.remote_ble_name);
+    g3k_state_get()->bt.hid_battery = -1;
+    if (rem_mac[0]) {
+        snprintf(g3k_state_get()->bt.hid_addr, sizeof(g3k_state_get()->bt.hid_addr), "%s", rem_mac);
+        snprintf(g3k_state_get()->bt.hid_name, sizeof(g3k_state_get()->bt.hid_name), "%s", rem_nm[0] ? rem_nm : "UR02");
+    }
     g3k_state_unlock();
+
     if (rx_u[0] && tx_u[0]) {
         hal_bt_serial_set_uuids(rx_u, tx_u);
     }
+
+#if CONFIG_BT_NIMBLE_ENABLED
+    if (!s_reconn_task_started) {
+        s_reconn_task_started = true;
+        xTaskCreate(hid_reconnect_task, "g3k_bt_hid", 4096, NULL, 3, NULL);
+    }
+    /* Auto-enable Bluetooth on boot if a BLE HID remote (e.g. UR02) is paired */
+    if (rem_mac[0]) {
+        ESP_LOGI(TAG, "Paired BLE remote %s (%s) found -> enabling BT for auto-reconnect",
+                 rem_nm[0] ? rem_nm : "UR02", rem_mac);
+        hal_bt_set_enabled(true);
+    }
+#endif
+
     ESP_LOGI(TAG, "Bluetooth HAL initialized");
     return ESP_OK;
 }
@@ -711,19 +1244,34 @@ esp_err_t hal_bt_set_enabled(bool enable)
             ESP_LOGW(TAG, "nimble_port_init failed (%s)", esp_err_to_name(err));
             return err;
         }
-        ble_hs_cfg.reset_cb = ble_on_reset;
-        ble_hs_cfg.sync_cb  = ble_on_sync;
+        ble_hs_cfg.reset_cb          = ble_on_reset;
+        ble_hs_cfg.sync_cb           = ble_on_sync;
+        ble_hs_cfg.store_status_cb   = ble_store_util_status_rr;
+        ble_hs_cfg.sm_io_cap         = BLE_SM_IO_CAP_NO_IO;
+        ble_hs_cfg.sm_bonding        = 1;
+        ble_hs_cfg.sm_mitm           = 0;
+        ble_hs_cfg.sm_sc             = 1;
+        ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+        ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+        ble_store_config_init();
         ble_svc_gap_device_name_set("Gadget3000");
         nimble_port_freertos_init(ble_host_task);
         s_nimble_started = true;
     } else if (!enable && s_nimble_started) {
         s_pending_scan = false;
         hal_bt_scan_stop();
+        hal_bt_hid_disconnect();
         hal_bt_disconnect();
         nimble_port_stop();
         nimble_port_deinit();
-        s_nimble_started = false;
-        s_synced = false;
+        s_nimble_started  = false;
+        s_synced          = false;
+        s_conn_handle     = BLE_HS_CONN_HANDLE_NONE;
+        s_hid_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        s_conn_intent     = CONN_INTENT_NONE;
+        s_connecting      = false;
+        s_hid_connecting  = false;
+        s_hid_bg_conn     = false;
 #if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
         if (s_ctrl_enabled) {
             esp_hosted_bt_controller_disable();
@@ -738,8 +1286,10 @@ esp_err_t hal_bt_set_enabled(bool enable)
     g3k_state_lock();
     g3k_state_get()->bt.enabled = enable && s_nimble_started;
     if (!enable) {
-        g3k_state_get()->bt.scanning = false;
-        g3k_state_get()->bt.connected = false;
+        g3k_state_get()->bt.scanning      = false;
+        g3k_state_get()->bt.connected     = false;
+        g3k_state_get()->bt.hid_connected = false;
+        g3k_state_get()->bt.hid_battery   = -1;
     }
     g3k_state_unlock();
     return ESP_OK;
@@ -784,8 +1334,8 @@ static int cmp_bt_dev(const void *a, const void *b)
 {
     const hal_bt_device_t *da = (const hal_bt_device_t *)a;
     const hal_bt_device_t *db = (const hal_bt_device_t *)b;
-    int ta = da->has_nus ? 2 : (da->name[0] ? 1 : 0);
-    int tb = db->has_nus ? 2 : (db->name[0] ? 1 : 0);
+    int ta = (da->has_hid || da->has_nus) ? 2 : (da->name[0] ? 1 : 0);
+    int tb = (db->has_hid || db->has_nus) ? 2 : (db->name[0] ? 1 : 0);
     if (tb != ta) return tb - ta;
     if (db->rssi != da->rssi) return (int)db->rssi - (int)da->rssi;
     return strcmp(da->name, db->name);
@@ -801,10 +1351,12 @@ size_t hal_bt_get_devices(hal_bt_device_t *out, size_t max_count)
     return n;
 }
 
+#if CONFIG_BT_NIMBLE_ENABLED
 static esp_err_t connect_dev_now(const hal_bt_device_t *dev)
 {
     if (!dev || !s_nimble_started || !s_synced) return ESP_ERR_INVALID_STATE;
     ble_gap_disc_cancel();
+    cancel_bg_hid_connect();
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     }
@@ -818,21 +1370,165 @@ static esp_err_t connect_dev_now(const hal_bt_device_t *dev)
     fmt_addr(dev->addr, g3k_state_get()->bt.peer_addr);
     g3k_state_unlock();
 
-    s_connecting = true;
+    s_conn_intent = CONN_INTENT_SERIAL;
+    s_connecting  = true;
     int rc = ble_gap_connect(s_own_addr_type, &peer, 8000, NULL, gap_event_cb, NULL);
-    ESP_LOGI(TAG, "ble_gap_connect(own=%u peer_type=%u) -> rc=%d",
+    ESP_LOGI(TAG, "ble_gap_connect(serial own=%u peer_type=%u) -> rc=%d",
              s_own_addr_type, peer.type, rc);
     if (rc != 0) {
-        s_connecting = false;
+        s_connecting  = false;
+        s_conn_intent = CONN_INTENT_NONE;
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+static esp_err_t connect_hid_now(const hal_bt_device_t *dev, bool is_bg)
+{
+    if (!dev || !s_nimble_started || !s_synced) return ESP_ERR_INVALID_STATE;
+    if (!is_bg) {
+        ble_gap_disc_cancel();
+        cancel_bg_hid_connect();
+        if (s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            ble_gap_terminate(s_hid_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+    }
+    if (s_conn_intent != CONN_INTENT_NONE) return ESP_ERR_INVALID_STATE;
+
+    ble_addr_t peer = { .type = dev->addr_type };
+    memcpy(peer.val, dev->addr, 6);
+
+    s_hid_cur_dev    = *dev;
+    s_conn_intent    = CONN_INTENT_HID;
+    s_hid_connecting = true;
+    s_hid_bg_conn    = is_bg;
+
+    int32_t dur_ms = is_bg ? 2500 : 10000;
+    int rc = ble_gap_connect(s_own_addr_type, &peer, dur_ms, NULL, gap_event_cb, NULL);
+    if (!is_bg) {
+        ESP_LOGI(TAG, "ble_gap_connect(HID own=%u peer_type=%u name='%s') -> rc=%d",
+                 s_own_addr_type, peer.type, dev->name, rc);
+    }
+    if (rc != 0) {
+        s_hid_connecting = false;
+        s_hid_bg_conn    = false;
+        s_conn_intent    = CONN_INTENT_NONE;
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+#endif
+
+esp_err_t hal_bt_hid_connect(const hal_bt_device_t *dev)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    if (!dev) return ESP_ERR_INVALID_ARG;
+    if (!s_nimble_started) {
+        esp_err_t err = hal_bt_set_enabled(true);
+        if (err != ESP_OK) return err;
+    }
+    if (!s_synced) {
+        s_pend_hid_dev   = *dev;
+        s_has_pend_hid   = true;
+        s_hid_connecting = true;
+        ESP_LOGI(TAG, "BLE HID connect queued until NimBLE sync completes");
+        return ESP_OK;
+    }
+    return connect_hid_now(dev, false);
+#else
+    (void)dev;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t hal_bt_hid_connect_addr(const char *mac_str, uint8_t addr_type, const char *name)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    hal_bt_device_t dev = {0};
+    if (!parse_mac_str(mac_str, dev.addr)) return ESP_ERR_INVALID_ARG;
+    dev.addr_type = addr_type;
+    dev.has_hid   = true;
+    if (name && name[0]) {
+        snprintf(dev.name, sizeof(dev.name), "%.*s", (int)sizeof(dev.name) - 1, name);
+    }
+    return hal_bt_hid_connect(&dev);
+#else
+    (void)mac_str; (void)addr_type; (void)name;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t hal_bt_hid_disconnect(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    s_has_pend_hid   = false;
+    s_hid_connecting = false;
+    s_hid_bg_conn    = false;
+    if (s_conn_intent == CONN_INTENT_HID) {
+        ble_gap_conn_cancel();
+        s_conn_intent = CONN_INTENT_NONE;
+    }
+    if (s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(s_hid_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+#endif
+    return ESP_OK;
+}
+
+esp_err_t hal_bt_hid_unpair(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    char mac[24] = "";
+    uint8_t atype = 0;
+    g3k_state_lock();
+    snprintf(mac, sizeof(mac), "%s", g3k_state_get()->settings.remote_ble_mac);
+    atype = g3k_state_get()->settings.remote_ble_atype;
+    g3k_state_get()->settings.remote_ble_mac[0]  = '\0';
+    g3k_state_get()->settings.remote_ble_name[0] = '\0';
+    g3k_state_get()->settings.remote_ble_atype   = 0;
+    g3k_state_get()->bt.hid_name[0]              = '\0';
+    g3k_state_get()->bt.hid_addr[0]              = '\0';
+    g3k_state_get()->bt.hid_battery              = -1;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+
+    hal_bt_hid_disconnect();
+
+    if (s_nimble_started && mac[0]) {
+        ble_addr_t peer = { .type = atype };
+        if (parse_mac_str(mac, peer.val)) {
+            ble_store_util_delete_peer(&peer);
+        }
+    }
+#endif
+    return ESP_OK;
+}
+
+bool hal_bt_hid_is_connected(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    return s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+#else
+    return false;
+#endif
+}
+
+int hal_bt_hid_battery(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    return (s_hid_conn_handle != BLE_HS_CONN_HANDLE_NONE) ? s_hid_bat_pct : -1;
+#else
+    return -1;
+#endif
 }
 
 esp_err_t hal_bt_connect(const hal_bt_device_t *dev)
 {
 #if CONFIG_BT_NIMBLE_ENABLED
     if (!dev) return ESP_ERR_INVALID_ARG;
+    if (dev->has_hid || name_looks_like_hid_remote(dev->name)) {
+        return hal_bt_hid_connect(dev);
+    }
     if (!s_nimble_started) {
         esp_err_t err = hal_bt_set_enabled(true);
         if (err != ESP_OK) return err;
@@ -872,10 +1568,12 @@ esp_err_t hal_bt_disconnect(void)
 #if CONFIG_BT_NIMBLE_ENABLED
     s_has_pend_conn = false;
     s_connecting    = false;
+    if (s_conn_intent == CONN_INTENT_SERIAL) {
+        ble_gap_conn_cancel();
+        s_conn_intent = CONN_INTENT_NONE;
+    }
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-    } else {
-        ble_gap_conn_cancel();
     }
 #endif
     return ESP_OK;
@@ -948,7 +1646,6 @@ bool hal_bt_is_connecting(void)
 {
 #if CONFIG_BT_NIMBLE_ENABLED
     if (s_connecting || s_has_pend_conn) return true;
-    /* Also true while connected at GAP level and GATT discovery is still running */
     return s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !s_disc_done;
 #else
     return false;

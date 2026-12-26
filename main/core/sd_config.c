@@ -170,6 +170,13 @@ esp_err_t g3k_sd_config_load(void)
         copy_json_str(ser, "ble_name",    s->settings.serial_ble_name, sizeof(s->settings.serial_ble_name));
     }
 
+    const cJSON *rem = cJSON_GetObjectItemCaseSensitive(root, "ble_remote");
+    if (cJSON_IsObject(rem)) {
+        copy_json_str(rem, "mac",  s->settings.remote_ble_mac, sizeof(s->settings.remote_ble_mac));
+        s->settings.remote_ble_atype = (uint8_t)get_json_int(rem, "addr_type", s->settings.remote_ble_atype);
+        copy_json_str(rem, "name", s->settings.remote_ble_name, sizeof(s->settings.remote_ble_name));
+    }
+
     const cJSON *ssh_cfg = cJSON_GetObjectItemCaseSensitive(root, "ssh_settings");
     if (cJSON_IsObject(ssh_cfg)) {
         int port = get_json_int(ssh_cfg, "default_port", (int)s->settings.ssh_default_port);
@@ -295,6 +302,11 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddStringToObject(ser, "ble_mac", snap->settings.serial_ble_mac);
     cJSON_AddNumberToObject(ser, "ble_addr_type", snap->settings.serial_ble_atype);
     cJSON_AddStringToObject(ser, "ble_name", snap->settings.serial_ble_name);
+
+    cJSON *rem = cJSON_AddObjectToObject(root, "ble_remote");
+    cJSON_AddStringToObject(rem, "mac", snap->settings.remote_ble_mac);
+    cJSON_AddNumberToObject(rem, "addr_type", snap->settings.remote_ble_atype);
+    cJSON_AddStringToObject(rem, "name", snap->settings.remote_ble_name);
 
     cJSON *ssh_cfg = cJSON_AddObjectToObject(root, "ssh_settings");
     cJSON_AddNumberToObject(ssh_cfg, "default_port", snap->settings.ssh_default_port);

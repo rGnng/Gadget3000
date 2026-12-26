@@ -28,6 +28,7 @@ static void *s_intercept_ctx = NULL;
 static int32_t s_mouse_x = G3K_SCREEN_W / 2;
 static int32_t s_mouse_y = G3K_SCREEN_H / 2;
 static bool    s_mouse_left = false;
+static volatile int64_t s_mouse_active_until_us = 0;
 static lv_obj_t *s_cursor_obj = NULL;
 
 /* Keypress state machine for LVGL keypad indev */
@@ -105,6 +106,7 @@ void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode)
 {
     if (hid_keycode == 0) return;
     if (hal_power_wake_if_asleep()) return;
+    s_mouse_active_until_us = 0;
     if (!s_key_q) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
     if (lv_key == 0) return;
@@ -129,6 +131,7 @@ void hal_input_push_key(uint32_t lv_key)
 {
     if (lv_key == 0) return;
     if (hal_power_wake_if_asleep()) return;
+    s_mouse_active_until_us = 0;
     if (!s_key_q) return;
     key_ev_t ev = { .lv_key = lv_key, .mod = 0, .hid = 0 };
     xQueueSend(s_key_q, &ev, 0);
@@ -142,6 +145,9 @@ void hal_input_push_mouse(int dx, int dy, bool left_btn, int8_t wheel)
             left_btn = false;
         }
     }
+    if (dx != 0 || dy != 0) {
+        s_mouse_active_until_us = esp_timer_get_time() + 3000000LL;
+    }
     s_mouse_x += dx;
     s_mouse_y += dy;
     if (s_mouse_x < 0) s_mouse_x = 0;
@@ -149,6 +155,11 @@ void hal_input_push_mouse(int dx, int dy, bool left_btn, int8_t wheel)
     if (s_mouse_y < 0) s_mouse_y = 0;
     if (s_mouse_y >= G3K_SCREEN_H) s_mouse_y = G3K_SCREEN_H - 1;
     s_mouse_left = left_btn;
+}
+
+bool hal_input_is_mouse_active(void)
+{
+    return s_mouse_active_until_us > 0 && esp_timer_get_time() < s_mouse_active_until_us;
 }
 
 void hal_input_set_intercept(hal_key_intercept_cb_t cb, void *ctx)
@@ -202,6 +213,10 @@ static void kbd_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 static void mouse_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
+    if (s_cursor_obj) {
+        if (hal_input_is_mouse_active()) lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+        else                             lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+    }
     data->point.x = s_mouse_x;
     data->point.y = s_mouse_y;
     data->state = s_mouse_left ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;

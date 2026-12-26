@@ -45,8 +45,9 @@ void hal_input_push_hid_repeat(uint8_t modifier, uint8_t hid_keycode);
 /* Push a direct ASCII/LVGL key */
 void hal_input_push_key(uint32_t lv_key);
 
-/* Push mouse movement & buttons (called by hal_usb HID mouse) */
+/* Push mouse movement & buttons (called by hal_usb HID mouse & BLE Air Mouse) */
 void hal_input_push_mouse(int dx, int dy, bool left_btn, int8_t wheel);
+bool hal_input_is_mouse_active(void);
 
 /* Allow active app (e.g. Launcher, Serial Console, SSH) to intercept keys before LVGL */
 void hal_input_set_intercept(hal_key_intercept_cb_t cb, void *ctx);

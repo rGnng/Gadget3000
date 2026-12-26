@@ -124,6 +124,9 @@ esp_err_t g3k_state_init(void)
         nvs_load_str(h, "ble_mac", s_state.settings.serial_ble_mac, sizeof(s_state.settings.serial_ble_mac), "");
         if (nvs_get_u8(h, "ble_at", &u8) == ESP_OK) s_state.settings.serial_ble_atype = u8;
         nvs_load_str(h, "ble_nm", s_state.settings.serial_ble_name, sizeof(s_state.settings.serial_ble_name), "");
+        nvs_load_str(h, "rem_mac", s_state.settings.remote_ble_mac, sizeof(s_state.settings.remote_ble_mac), "");
+        if (nvs_get_u8(h, "rem_at", &u8) == ESP_OK) s_state.settings.remote_ble_atype = u8;
+        nvs_load_str(h, "rem_nm", s_state.settings.remote_ble_name, sizeof(s_state.settings.remote_ble_name), "");
         uint16_t u16 = 0;
         if (nvs_get_u16(h, "ssh_port", &u16) == ESP_OK && u16 > 0) s_state.settings.ssh_default_port = u16;
         if (nvs_get_u8(h, "ssh_term", &u8) == ESP_OK && u8 <= 2) s_state.settings.ssh_term_type = u8;
@@ -259,6 +262,9 @@ static esp_err_t save_settings_nvs(void)
     nvs_set_str(h, "ble_mac", s_state.settings.serial_ble_mac);
     nvs_set_u8(h, "ble_at", s_state.settings.serial_ble_atype);
     nvs_set_str(h, "ble_nm", s_state.settings.serial_ble_name);
+    nvs_set_str(h, "rem_mac", s_state.settings.remote_ble_mac);
+    nvs_set_u8(h, "rem_at", s_state.settings.remote_ble_atype);
+    nvs_set_str(h, "rem_nm", s_state.settings.remote_ble_name);
     nvs_set_u16(h, "ssh_port", s_state.settings.ssh_default_port);
     nvs_set_u8(h, "ssh_term", s_state.settings.ssh_term_type);
     nvs_set_u16(h, "ssh_ka", s_state.settings.ssh_keepalive);

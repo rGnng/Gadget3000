@@ -13,6 +13,7 @@ idf_component_register(
         "hal/hal_sdcard.c"
         "hal/hal_wifi.c"
         "hal/hal_bt.c"
+        "hal/hal_remote.c"
         "hal/hal_input.c"
         "hal/hal_tab5_kbd.c"
         "hal/hal_usb.c"

@@ -990,6 +990,15 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
             ui_shell_close_ctx();
             return true;
         }
+        if (HAL_IS_QUIT_KEY(lv_key, mod, hid)) {
+            hal_audio_play(HAL_SFX_BACK);
+            ui_shell_close_ctx();
+            if (s_cur_app != G3K_APP_LAUNCHER &&
+                !(s_exit_guard_cb && s_exit_guard_cb(s_exit_guard_ctx))) {
+                ui_shell_open_app(G3K_APP_LAUNCHER);
+            }
+            return true;
+        }
         if (s_ctx_mode == CTX_MODE_DUAL &&
             (hid == 0x2B || lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV || lv_key == '\t')) {
             hal_audio_play(HAL_SFX_NAV);

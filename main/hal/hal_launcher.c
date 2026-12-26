@@ -1,6 +1,7 @@
 #include "hal/hal_launcher.h"
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
+#include "hal/hal_bt.h"
 #include "ui/ui_shell.h"
 #include "apps/app_video.h"
 #include "apps/app_ssh.h"
@@ -236,6 +237,64 @@ static void handle_serial_cmd(const char *line)
             }
         }
         printf("@OK typed=%d\n", n);
+    } else if (strncasecmp(line, "bt ", 3) == 0) {
+        const char *sub = line + 3;
+        while (*sub == ' ') sub++;
+        if (strcasecmp(sub, "on") == 0) {
+            esp_err_t e = hal_bt_set_enabled(true);
+            printf("@OK bt=on err=%d\n", (int)e);
+        } else if (strcasecmp(sub, "off") == 0) {
+            esp_err_t e = hal_bt_set_enabled(false);
+            printf("@OK bt=off err=%d\n", (int)e);
+        } else if (strcasecmp(sub, "scan") == 0) {
+            if (!hal_bt_is_enabled()) hal_bt_set_enabled(true);
+            esp_err_t e = hal_bt_scan_start();
+            printf("@OK bt=scan err=%d\n", (int)e);
+        } else if (strcasecmp(sub, "list") == 0) {
+            hal_bt_device_t devs[24];
+            size_t n = hal_bt_get_devices(devs, 24);
+            printf("@BTLIST count=%u\n", (unsigned)n);
+            for (size_t i = 0; i < n; i++) {
+                printf("@BTDEV %u mac=%02X:%02X:%02X:%02X:%02X:%02X at=%u rssi=%d hid=%d uart=%d name=\"%s\"\n",
+                       (unsigned)i,
+                       devs[i].addr[5], devs[i].addr[4], devs[i].addr[3],
+                       devs[i].addr[2], devs[i].addr[1], devs[i].addr[0],
+                       (unsigned)devs[i].addr_type, (int)devs[i].rssi,
+                       (int)devs[i].has_hid, (int)devs[i].has_nus, devs[i].name);
+            }
+        } else if (strncasecmp(sub, "hid ", 4) == 0) {
+            const char *arg = sub + 4;
+            while (*arg == ' ') arg++;
+            if (strchr(arg, ':')) {
+                esp_err_t e = hal_bt_hid_connect_addr(arg, 0, "UR02");
+                printf("@OK bt_hid mac=%s err=%d\n", arg, (int)e);
+            } else {
+                int idx = atoi(arg);
+                hal_bt_device_t devs[24];
+                size_t n = hal_bt_get_devices(devs, 24);
+                if (idx >= 0 && (size_t)idx < n) {
+                    esp_err_t e = hal_bt_hid_connect(&devs[idx]);
+                    printf("@OK bt_hid idx=%d name=\"%s\" err=%d\n", idx, devs[idx].name, (int)e);
+                } else {
+                    printf("@ERR bt_hid idx\n");
+                }
+            }
+        } else if (strcasecmp(sub, "unpair") == 0) {
+            hal_bt_hid_unpair();
+            printf("@OK bt=unpair\n");
+        } else if (strcasecmp(sub, "stat") == 0) {
+            g3k_state_lock();
+            g3k_bt_state_t bt = g3k_state_get()->bt;
+            char smac[24], snm[40];
+            snprintf(smac, sizeof(smac), "%s", g3k_state_get()->settings.remote_ble_mac);
+            snprintf(snm, sizeof(snm), "%s", g3k_state_get()->settings.remote_ble_name);
+            g3k_state_unlock();
+            printf("@BTSTAT en=%d scan=%d conn=%d hid=%d bat=%d hid_name=\"%s\" hid_addr=\"%s\" saved=\"%s\"(%s)\n",
+                   (int)bt.enabled, (int)bt.scanning, (int)bt.connected, (int)bt.hid_connected,
+                   bt.hid_battery, bt.hid_name, bt.hid_addr, snm, smac);
+        } else {
+            printf("@ERR bt\n");
+        }
     } else if (strncasecmp(line, "pwr ", 4) == 0) {
         const char *m = line + 4;
         if (strcasecmp(m, "dim") == 0)        { hal_power_set_state(HAL_PWR_DIMMED); printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }

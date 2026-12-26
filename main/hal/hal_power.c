@@ -157,6 +157,11 @@ void hal_power_set_state(hal_pwr_state_t state)
     set_pwr_state(state);
 }
 
+void hal_power_sleep_manual(void)
+{
+    set_pwr_state(HAL_PWR_SLEEP);
+}
+
 void hal_power_note_activity(void)
 {
     s_last_act_us = esp_timer_get_time();
@@ -207,9 +212,6 @@ static void check_idle_power(void)
 {
     if (s_idle_inhibited) {
         s_last_act_us = esp_timer_get_time();
-        if (s_pwr_state != HAL_PWR_AWAKE) {
-            set_pwr_state(HAL_PWR_AWAKE);
-        }
         return;
     }
     if (s_last_act_us == 0) {

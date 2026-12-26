@@ -109,7 +109,7 @@ static int item_count(settings_tab_t tab)
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
     case SET_TAB_NEXTCLOUD: return 7;
-    case SET_TAB_BLUETOOTH: return 3 + (int)s_bt_dev_n;
+    case SET_TAB_BLUETOOTH: return 4 + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
     default:                return 0;
     }
@@ -846,10 +846,11 @@ static void activate_item(int idx)
     case SET_TAB_BLUETOOTH:
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_bluetooth(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); start_bt_scan(); }
-        else if (idx == 2) { hal_audio_play(HAL_SFX_BACK); hal_bt_disconnect(); ui_shell_toast("Disconnected"); render_panel(); }
-        else if (idx >= 3 && (size_t)(idx - 3) < s_bt_dev_n) {
+        else if (idx == 2) { hal_audio_play(HAL_SFX_BACK); hal_bt_disconnect(); hal_bt_hid_disconnect(); ui_shell_toast("Disconnected"); render_panel(); }
+        else if (idx == 3) { hal_audio_play(HAL_SFX_BACK); hal_bt_hid_unpair(); ui_shell_toast("Remote Forgotten"); render_panel(); }
+        else if (idx >= 4 && (size_t)(idx - 4) < s_bt_dev_n) {
             hal_audio_play(HAL_SFX_CONFIRM);
-            hal_bt_connect(&s_bt_devs[idx - 3]);
+            hal_bt_connect(&s_bt_devs[idx - 4]);
             ui_shell_toast("Connecting...");
             render_panel();
         }
@@ -933,8 +934,19 @@ static void fmt_wifi_val(const g3k_wifi_state_t *w, char *out, size_t sz)
 
 static void fmt_bt_val(const g3k_bt_state_t *bt, char *out, size_t sz)
 {
-    if (bt->connected && bt->peer_name[0]) snprintf(out, sz, "%.28s", bt->peer_name);
-    else                                   snprintf(out, sz, "%s", bt->enabled ? "On" : "Off");
+    if (bt->hid_connected && bt->peer_name[0]) {
+        snprintf(out, sz, "%.12s + %.12s", bt->hid_name[0] ? bt->hid_name : "HID", bt->peer_name);
+    } else if (bt->hid_connected) {
+        if (bt->hid_battery >= 0) {
+            snprintf(out, sz, "%.20s (%d%%)", bt->hid_name[0] ? bt->hid_name : "Remote", bt->hid_battery);
+        } else {
+            snprintf(out, sz, "%.28s", bt->hid_name[0] ? bt->hid_name : "Remote");
+        }
+    } else if (bt->connected && bt->peer_name[0]) {
+        snprintf(out, sz, "%.28s", bt->peer_name);
+    } else {
+        snprintf(out, sz, "%s", bt->enabled ? "On" : "Off");
+    }
 }
 
 static void fmt_time_val(bool use_24h, char *out, size_t sz)
@@ -1147,29 +1159,45 @@ static void render_panel(void)
     case SET_TAB_BLUETOOTH: {
         g3k_state_lock();
         g3k_bt_state_t bt = g3k_state_get()->bt;
+        char saved_rem[40];
+        snprintf(saved_rem, sizeof(saved_rem), "%s", g3k_state_get()->settings.remote_ble_name);
+        bool has_saved_rem = g3k_state_get()->settings.remote_ble_mac[0] != '\0';
         g3k_state_unlock();
 
-        char bt_val[32];
+        char bt_val[36], rem_val[40];
         fmt_bt_val(&bt, bt_val, sizeof(bt_val));
-        make_opt_row(s_body, "Bluetooth",  bt_val,                   foc && s_idx == 0, on_row_click, (void *)0, &s_live_bt_lbl);
-        make_opt_row(s_body, "Scan",       bt.scanning ? "..." : "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
-        make_opt_row(s_body, "Disconnect", "",                       foc && s_idx == 2, on_row_click, (void *)2, NULL);
+        if (bt.hid_connected) {
+            if (bt.hid_battery >= 0)
+                snprintf(rem_val, sizeof(rem_val), "%.22s %d%%", bt.hid_name[0] ? bt.hid_name : "UR02", bt.hid_battery);
+            else
+                snprintf(rem_val, sizeof(rem_val), "%.28s", bt.hid_name[0] ? bt.hid_name : "UR02");
+        } else if (has_saved_rem) {
+            snprintf(rem_val, sizeof(rem_val), "%.20s (Saved)", saved_rem[0] ? saved_rem : "UR02");
+        } else {
+            snprintf(rem_val, sizeof(rem_val), "-");
+        }
+
+        make_opt_row(s_body, "Bluetooth",     bt_val,                   foc && s_idx == 0, on_row_click, (void *)0, &s_live_bt_lbl);
+        make_opt_row(s_body, "Scan",          bt.scanning ? "..." : "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_opt_row(s_body, "Disconnect",    "",                       foc && s_idx == 2, on_row_click, (void *)2, NULL);
+        make_opt_row(s_body, "Forget Remote", rem_val,                  foc && s_idx == 3, on_row_click, (void *)3, NULL);
 
         if (s_bt_dev_n > 0) {
             char dhdr[32];
             snprintf(dhdr, sizeof(dhdr), "DEVICES (%u)", (unsigned)s_bt_dev_n);
             make_sec_hdr(s_body, dhdr);
             for (size_t i = 0; i < s_bt_dev_n; i++) {
-                char name[56], rssi[16];
+                char name[60], rssi[16];
+                const char *tag = s_bt_devs[i].has_hid ? " [HID]" : (s_bt_devs[i].has_nus ? " [UART]" : "");
                 if (s_bt_devs[i].name[0]) {
-                    snprintf(name, sizeof(name), "%.36s%s", s_bt_devs[i].name, s_bt_devs[i].has_nus ? " [UART]" : "");
+                    snprintf(name, sizeof(name), "%.36s%s", s_bt_devs[i].name, tag);
                 } else {
-                    snprintf(name, sizeof(name), "%02X:%02X:%02X:%02X:%02X:%02X",
+                    snprintf(name, sizeof(name), "%02X:%02X:%02X:%02X:%02X:%02X%s",
                              s_bt_devs[i].addr[5], s_bt_devs[i].addr[4], s_bt_devs[i].addr[3],
-                             s_bt_devs[i].addr[2], s_bt_devs[i].addr[1], s_bt_devs[i].addr[0]);
+                             s_bt_devs[i].addr[2], s_bt_devs[i].addr[1], s_bt_devs[i].addr[0], tag);
                 }
                 snprintf(rssi, sizeof(rssi), "%d dBm", (int)s_bt_devs[i].rssi);
-                make_opt_row(s_body, name, rssi, foc && s_idx == (int)(3 + i), on_row_click, (void *)(intptr_t)(3 + i), NULL);
+                make_opt_row(s_body, name, rssi, foc && s_idx == (int)(4 + i), on_row_click, (void *)(intptr_t)(4 + i), NULL);
             }
         }
         break;

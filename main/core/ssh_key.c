@@ -200,10 +200,11 @@ bool g3k_ssh_key_find_pair(char *priv_out, size_t priv_sz, char *pub_out, size_t
 
     g3k_ssh_key_ensure_test_key();
 
-    /* libssh2 mbedTLS backend supports ECDSA and RSA PEM private keys */
+    /* libssh2 mbedTLS backend supports Ed25519, ECDSA, and RSA private keys */
     static const struct { const char *priv; const char *pub; } pairs[] = {
-        { G3K_SSH_PRIVKEY_PATH,    G3K_SSH_PUBKEY_PATH },
-        { G3K_DIR_SSH "/id_rsa",   G3K_DIR_SSH "/id_rsa.pub" },
+        { G3K_SSH_PRIVKEY_PATH,        G3K_SSH_PUBKEY_PATH },
+        { G3K_DIR_SSH "/id_ed25519",   G3K_DIR_SSH "/id_ed25519.pub" },
+        { G3K_DIR_SSH "/id_rsa",       G3K_DIR_SSH "/id_rsa.pub" },
     };
     for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
         if (file_nonempty(pairs[i].priv)) {

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -27,14 +28,23 @@
 
 static const char *TAG = "app_ssh";
 
-#define SSH_RX_RING_SZ    4096
-#define SSH_TX_BUF_SZ     512
-#define TERM_MAX_LINES    512   /* Power-of-2 scrollback ring in PSRAM */
-#define TERM_LINE_COLS    192
+#define SSH_RX_RING_SZ    16384
+#define SSH_TX_BUF_SZ     1024
+#define TERM_SCROLL_MAX   256   /* Power-of-2 main-screen scrollback ring in PSRAM */
+#define TERM_MAX_COLS     160
 #define TERM_MAX_VIS_ROWS 36
 #define SSH_HIST_MAX      100
 #define SSH_HIST_LEN      160
 #define SSH_HIST_PATH     G3K_DIR_CONFIG "/ssh_history.txt"
+
+/* Cell bitfields */
+#define VT_WIDE_CONT      0xFFFFFFFFU
+#define VT_ATTR_BOLD      0x01U
+#define VT_ATTR_DIM       0x02U
+#define VT_ATTR_UNDERLINE 0x04U
+#define VT_ATTR_REVERSE   0x08U
+#define VT_COL_SET        0x01000000U
+#define VT_RGB_MASK       0x00FFFFFFU
 
 typedef g3k_ssh_host_t ssh_profile_t;
 
@@ -45,31 +55,80 @@ typedef enum {
 } ssh_prompt_t;
 
 typedef struct {
-    char     text[TERM_LINE_COLS];
-    uint16_t len;
-    uint32_t gen;
-} term_line_t;
+    uint32_t cp;     /* Unicode codepoint (0 = blank, VT_WIDE_CONT = right half of wide char) */
+    uint32_t fg;     /* bit24=has_fg, bits0..23=RGB24 */
+    uint32_t bg;     /* bit24=has_bg, bits0..23=RGB24, bit25..28=attr */
+} vt_cell_t;
 
-/* Fast fixed-row-pool terminal viewport (zero lv_textarea!) */
-static lv_obj_t    *s_term_pane   = NULL;
-static lv_obj_t    *s_row_lbl[TERM_MAX_VIS_ROWS];
-static size_t       s_row_logical[TERM_MAX_VIS_ROWS];
-static uint32_t     s_row_gen[TERM_MAX_VIS_ROWS];
-static term_line_t *s_lines       = NULL;
-static size_t       s_total_lines = 1;
-static uint16_t     s_cur_col     = 0;
-static size_t       s_view_top    = 0;
-static bool         s_follow_tail = true;
-static uint32_t     s_gen_seq     = 1;
-static int32_t      s_row_h       = 22;
-static int32_t      s_vis_rows    = 24;
-static uint16_t     s_vis_cols    = 100;
-static int32_t      s_drag_y      = 0;
-static bool         s_dragging    = false;
+#define CELL_GET_ATTR(c)   ((uint8_t)(((c)->bg >> 25) & 0x0FU))
+#define CELL_PACK_BG(rgb, has_bg, attr) \
+    (((rgb) & VT_RGB_MASK) | ((has_bg) ? VT_COL_SET : 0U) | (((uint32_t)(attr) & 0x0FU) << 25))
 
-/* ANSI stream parser state */
-static int s_rx_esc_state = 0; /* 0=normal, 1=got ESC, 2=CSI, 3=OSC, 4=OSC-ESC, 5=charset */
-static int s_csi_param    = 0;
+typedef struct {
+    vt_cell_t cells[TERM_MAX_COLS];
+    uint32_t  gen;
+} vt_row_t;
+
+/* Fast fixed-row-pool VT100/ANSI terminal viewport (zero lv_textarea!) */
+static lv_obj_t  *s_term_pane   = NULL;
+static lv_obj_t  *s_row_bg[TERM_MAX_VIS_ROWS];
+static lv_obj_t  *s_row_span[TERM_MAX_VIS_ROWS];
+static lv_obj_t  *s_cursor_obj  = NULL;
+static uint32_t   s_rendered_gen[TERM_MAX_VIS_ROWS];
+static bool       s_rendered_alt[TERM_MAX_VIS_ROWS];
+static size_t     s_rendered_sb[TERM_MAX_VIS_ROWS];
+
+/* Dual-screen buffers + main scrollback ring (all allocated in PSRAM) */
+static vt_row_t  *s_scroll_buf  = NULL; /* TERM_SCROLL_MAX rows */
+static vt_row_t  *s_main_scr    = NULL; /* TERM_MAX_VIS_ROWS rows */
+static vt_row_t  *s_alt_scr     = NULL; /* TERM_MAX_VIS_ROWS rows */
+static size_t     s_scroll_cnt  = 0;    /* Total rows ever pushed into scrollback */
+static int32_t    s_scroll_off  = 0;    /* 0=live bottom, >0=lines scrolled up into scrollback */
+static bool       s_alt_active  = false;
+static uint32_t   s_gen_seq     = 1;
+
+/* Terminal geometry & cursor/VT100 state */
+static int32_t    s_cell_w      = 10;
+static int32_t    s_row_h       = 22;
+static int32_t    s_vis_rows    = 24;
+static int32_t    s_vis_cols    = 100;
+static int32_t    s_cur_r       = 0;
+static int32_t    s_cur_c       = 0;
+static bool       s_pending_wrap = false;
+static int32_t    s_scroll_top  = 0;
+static int32_t    s_scroll_bot  = 23;
+static bool       s_cursor_vis  = true;
+static bool       s_autowrap    = true;
+static bool       s_app_cursor  = false; /* DECCKM (?1h) */
+static bool       s_dec_gfx     = false; /* ESC(0 line-drawing charset */
+
+/* Saved cursor state (DECSC / DECRC & ?1049h) */
+static int32_t    s_saved_r     = 0;
+static int32_t    s_saved_c     = 0;
+static uint32_t   s_saved_fg    = 0;
+static uint32_t   s_saved_bg    = 0;
+static uint8_t    s_saved_attr  = 0;
+static int32_t    s_alt_saved_r = 0;
+static int32_t    s_alt_saved_c = 0;
+
+/* Current SGR pen */
+static uint32_t   s_pen_fg      = 0;
+static uint32_t   s_pen_bg      = 0;
+static uint8_t    s_pen_attr    = 0;
+
+/* ANSI/VT100 + UTF-8 parser state */
+static int        s_esc_state   = 0; /* 0=normal, 1=ESC, 2=CSI, 3=OSC, 4=OSC-ESC, 5=charset, 6=DCS/APC, 7=DCS-ESC */
+static char       s_csi_priv    = 0;
+static int        s_csi_params[16];
+static int        s_csi_nparams = 0;
+static bool       s_csi_has_num = false;
+static bool       s_csi_subparam = false;
+static uint32_t   s_utf8_cp     = 0;
+static int        s_utf8_rem    = 0;
+
+/* Touch drag scrolling */
+static int32_t    s_drag_y      = 0;
+static bool       s_dragging    = false;
 
 /* Optional Line-compose / Auth-prompt strip + Oh-My-Zsh prefix-matched history */
 static lv_obj_t   *s_tx_bar  = NULL;
@@ -85,19 +144,22 @@ static int     s_hist_pos            = 0;
 static char    s_hist_prefix[SSH_HIST_LEN];
 
 /* SSH session state */
-static bool                  s_live_mode    = true;
-static uint8_t               s_term_idx     = 1;
-static volatile bool         s_running      = false;
-static volatile bool         s_connected    = false;
-static volatile bool         s_worker_alive = false;
-static volatile int          s_active_sock  = -1;
-static volatile ssh_prompt_t s_prompt_mode  = SSH_PROMPT_NONE;
-static ssh_prompt_t          s_last_prompt  = (ssh_prompt_t)-1;
-static bool                  s_last_live    = true;
-static bool                  s_ssh2_inited  = false;
-static int                   s_next_host    = -1;
-static bool                  s_has_prof     = false;
-static int                   s_last_hdr_st  = -1;
+static bool                  s_live_mode      = true;
+static uint8_t               s_term_idx       = 1;
+static volatile bool         s_running        = false;
+static volatile bool         s_connected      = false;
+static volatile bool         s_worker_alive   = false;
+static volatile bool         s_winch_pending  = false;
+static volatile int          s_active_sock    = -1;
+static volatile ssh_prompt_t s_prompt_mode    = SSH_PROMPT_NONE;
+static ssh_prompt_t          s_last_prompt    = (ssh_prompt_t)-1;
+static bool                  s_last_live      = true;
+static bool                  s_ssh2_inited    = false;
+static int                   s_next_host      = -1;
+static bool                  s_has_prof       = false;
+static int                   s_last_hdr_st    = -1;
+static char                  s_pending_toast[96];
+static volatile bool         s_has_toast      = false;
 
 static SemaphoreHandle_t s_io_mtx     = NULL;
 static SemaphoreHandle_t s_prompt_sem = NULL;
@@ -114,6 +176,8 @@ static ssh_profile_t s_active_prof;
 /* Keyboard-interactive auth password carrier (used strictly on ssh_worker_task) */
 static const char *s_kbdint_pass = NULL;
 
+static bool ssh_tx_queue(const void *s, size_t n);
+
 void app_ssh_set_next_launch(int host_idx)
 {
     s_next_host = host_idx;
@@ -127,142 +191,931 @@ static void save_ssh_prefs(void)
     g3k_state_save_settings();
 }
 
-/* ==================== FAST FIXED-ROW-POOL TERMINAL ==================== */
-static inline term_line_t *line_at(size_t logical)
+/* ==================== ANSI 256-COLOR & UNICODE HELPERS ==================== */
+static uint32_t ansi16_rgb(int idx)
 {
-    return &s_lines[logical & (TERM_MAX_LINES - 1)];
+    static const uint32_t k_pal[16] = {
+        0x1C1C1C, 0xCC5555, 0x6AA84F, 0xD4A84B,
+        0x5A8FD8, 0xA876C8, 0x52B2B2, 0xB8B8B8,
+        0x666666, 0xE87A7A, 0x8CD16E, 0xF0C86E,
+        0x7EB4F0, 0xC89AE8, 0x76D4D4, 0xE6E6E6,
+    };
+    return k_pal[idx & 15];
 }
 
-static size_t oldest_line(void)
+static uint32_t xterm256_rgb(int n)
 {
-    return (s_total_lines > TERM_MAX_LINES) ? (s_total_lines - TERM_MAX_LINES) : 0;
+    if (n < 0) n = 0;
+    if (n < 16) return ansi16_rgb(n);
+    if (n < 232) {
+        int c = n - 16;
+        static const uint8_t lvl[6] = { 0, 95, 135, 175, 215, 255 };
+        uint32_t r = lvl[(c / 36) % 6];
+        uint32_t g = lvl[(c / 6) % 6];
+        uint32_t b = lvl[c % 6];
+        return (r << 16) | (g << 8) | b;
+    }
+    uint32_t v = (uint32_t)(8 + (n - 232) * 10);
+    if (v > 255) v = 255;
+    return (v << 16) | (v << 8) | v;
+}
+
+static int unicode_width(uint32_t cp)
+{
+    if (cp < 0x20 || cp == 0x7F) return 0;
+    if (cp < 0x1100) return 1;
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+        (cp >= 0x20000 && cp <= 0x2FFFD)) {
+        return 2;
+    }
+    return 1;
+}
+
+static size_t encode_utf8(uint32_t cp, char out[4])
+{
+    if (cp == 0 || cp == VT_WIDE_CONT) { out[0] = ' '; return 1; }
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | ((cp >> 18) & 0x07));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static uint32_t dec_gfx_map(uint8_t c)
+{
+    switch (c) {
+    case 'j': return 0x2518; /* ┘ */
+    case 'k': return 0x2510; /* ┐ */
+    case 'l': return 0x250C; /* ┌ */
+    case 'm': return 0x2514; /* └ */
+    case 'n': return 0x253C; /* ┼ */
+    case 'q': return 0x2500; /* ─ */
+    case 't': return 0x251C; /* ├ */
+    case 'u': return 0x2524; /* ┤ */
+    case 'v': return 0x2534; /* ┴ */
+    case 'w': return 0x252C; /* ┬ */
+    case 'x': return 0x2502; /* │ */
+    case 'a': return 0x2592; /* ▒ */
+    case '`': return 0x25C6; /* ◆ */
+    default:  return (uint32_t)c;
+    }
+}
+
+/* ==================== VT100 2D SCREEN ENGINE ==================== */
+static inline vt_row_t *active_scr(void)
+{
+    return s_alt_active ? s_alt_scr : s_main_scr;
+}
+
+static inline vt_cell_t blank_cell(void)
+{
+    vt_cell_t c;
+    c.cp = ' ';
+    c.fg = 0;
+    c.bg = CELL_PACK_BG(s_pen_bg & VT_RGB_MASK, (s_pen_bg & VT_COL_SET) != 0, 0);
+    return c;
+}
+
+static void vt_clear_row_range(vt_row_t *row, int32_t c0, int32_t c1)
+{
+    if (!row) return;
+    if (c0 < 0) c0 = 0;
+    if (c1 > TERM_MAX_COLS) c1 = TERM_MAX_COLS;
+    vt_cell_t b = blank_cell();
+    for (int32_t c = c0; c < c1; c++) row->cells[c] = b;
+    row->gen = ++s_gen_seq;
+}
+
+static void vt_clear_screen_buf(vt_row_t *scr)
+{
+    if (!scr) return;
+    for (int32_t r = 0; r < TERM_MAX_VIS_ROWS; r++) {
+        vt_clear_row_range(&scr[r], 0, TERM_MAX_COLS);
+    }
 }
 
 static void term_invalidate_rows(void)
 {
     for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
-        s_row_logical[i] = (size_t)-1;
-        s_row_gen[i] = 0;
+        s_rendered_gen[i] = 0;
+        s_rendered_sb[i]  = (size_t)-1;
     }
 }
 
 static void term_clear_all(void)
 {
-    if (!s_lines) return;
-    memset(s_lines, 0, TERM_MAX_LINES * sizeof(term_line_t));
-    s_total_lines = 1;
-    s_cur_col     = 0;
-    s_view_top    = 0;
-    s_follow_tail = true;
-    s_lines[0].gen = ++s_gen_seq;
+    if (s_main_scr) vt_clear_screen_buf(s_main_scr);
+    if (s_alt_scr)  vt_clear_screen_buf(s_alt_scr);
+    if (s_scroll_buf) memset(s_scroll_buf, 0, TERM_SCROLL_MAX * sizeof(vt_row_t));
+    s_scroll_cnt   = 0;
+    s_scroll_off   = 0;
+    s_alt_active   = false;
+    s_cur_r        = 0;
+    s_cur_c        = 0;
+    s_pending_wrap = false;
+    s_scroll_top   = 0;
+    s_scroll_bot   = s_vis_rows > 0 ? (s_vis_rows - 1) : 23;
+    s_cursor_vis   = true;
+    s_autowrap     = true;
+    s_app_cursor   = false;
+    s_dec_gfx      = false;
+    s_pen_fg       = 0;
+    s_pen_bg       = 0;
+    s_pen_attr     = 0;
+    s_esc_state    = 0;
+    s_utf8_rem     = 0;
     term_invalidate_rows();
 }
 
-static void term_advance_line(void)
+static void vt_push_scrollback(const vt_row_t *row)
 {
-    size_t nl = s_total_lines++;
-    term_line_t *ln = line_at(nl);
-    ln->text[0] = '\0';
-    ln->len     = 0;
-    ln->gen     = ++s_gen_seq;
-    s_cur_col   = 0;
+    if (!s_scroll_buf || !row) return;
+    vt_row_t *dst = &s_scroll_buf[s_scroll_cnt & (TERM_SCROLL_MAX - 1)];
+    *dst = *row;
+    dst->gen = ++s_gen_seq;
+    s_scroll_cnt++;
 }
 
-static void term_put_byte(uint8_t b)
+static void vt_scroll_up_region(int32_t top, int32_t bot, int32_t n)
 {
-    if (!s_lines) return;
-    if (b == '\r') {
-        s_cur_col = 0;
-        return;
-    }
-    if (b == '\n') {
-        term_advance_line();
-        return;
-    }
-    if (b == '\t') {
-        uint16_t spaces = (uint16_t)(8 - (s_cur_col & 7));
-        for (uint16_t i = 0; i < spaces; i++) term_put_byte(' ');
-        return;
-    }
-    if (b == 0x08 || b == 0x7F) {
-        term_line_t *ln = line_at(s_total_lines - 1);
-        if (s_cur_col > 0) {
-            s_cur_col--;
-            /* Step back over UTF-8 continuation bytes */
-            while (s_cur_col > 0 && ((uint8_t)ln->text[s_cur_col] & 0xC0) == 0x80) {
-                s_cur_col--;
-            }
-            if (s_cur_col < ln->len) {
-                ln->text[s_cur_col] = '\0';
-                ln->len = s_cur_col;
-                ln->gen = ++s_gen_seq;
-            }
-        }
-        return;
-    }
-    /* Allow printable ASCII (0x20..0x7E) and UTF-8 multibyte bytes (>= 0x80) */
-    if (b < 0x20) return;
+    vt_row_t *scr = active_scr();
+    if (!scr || n <= 0) return;
+    if (top < 0) top = 0;
+    if (bot >= s_vis_rows) bot = s_vis_rows - 1;
+    if (top > bot) return;
+    int32_t span = bot - top + 1;
+    if (n > span) n = span;
 
-    uint16_t max_c = s_vis_cols;
-    if (max_c >= TERM_LINE_COLS) max_c = TERM_LINE_COLS - 1;
-    if (s_cur_col >= max_c && (b < 0x80 || (b & 0xC0) == 0xC0)) {
-        term_advance_line();
+    /* Push evicted top lines to scrollback when scrolling the full main screen */
+    if (!s_alt_active && top == 0 && bot == s_vis_rows - 1) {
+        for (int32_t i = 0; i < n; i++) {
+            vt_push_scrollback(&scr[i]);
+        }
     }
 
-    term_line_t *ln = line_at(s_total_lines - 1);
-    while (ln->len < s_cur_col && ln->len + 1 < TERM_LINE_COLS) {
-        ln->text[ln->len++] = ' ';
+    for (int32_t r = top; r <= bot - n; r++) {
+        scr[r] = scr[r + n];
+        scr[r].gen = ++s_gen_seq;
     }
-    if (s_cur_col + 1 < TERM_LINE_COLS) {
-        ln->text[s_cur_col++] = (char)b;
-        if (s_cur_col > ln->len) {
-            ln->len = s_cur_col;
-            ln->text[ln->len] = '\0';
-        }
-        ln->gen = ++s_gen_seq;
+    for (int32_t r = bot - n + 1; r <= bot; r++) {
+        vt_clear_row_range(&scr[r], 0, TERM_MAX_COLS);
     }
 }
 
-static void term_clamp_view(void)
+static void vt_scroll_down_region(int32_t top, int32_t bot, int32_t n)
 {
-    size_t old = oldest_line();
-    size_t vis = (size_t)(s_vis_rows > 0 ? s_vis_rows : 1);
-    size_t max_top = (s_total_lines > vis) ? (s_total_lines - vis) : old;
-    if (max_top < old) max_top = old;
+    vt_row_t *scr = active_scr();
+    if (!scr || n <= 0) return;
+    if (top < 0) top = 0;
+    if (bot >= s_vis_rows) bot = s_vis_rows - 1;
+    if (top > bot) return;
+    int32_t span = bot - top + 1;
+    if (n > span) n = span;
 
-    if (s_follow_tail) {
-        s_view_top = max_top;
+    for (int32_t r = bot; r >= top + n; r--) {
+        scr[r] = scr[r - n];
+        scr[r].gen = ++s_gen_seq;
+    }
+    for (int32_t r = top; r < top + n; r++) {
+        vt_clear_row_range(&scr[r], 0, TERM_MAX_COLS);
+    }
+}
+
+static void vt_index(void)
+{
+    s_pending_wrap = false;
+    if (s_cur_r == s_scroll_bot) {
+        vt_scroll_up_region(s_scroll_top, s_scroll_bot, 1);
+    } else if (s_cur_r + 1 < s_vis_rows) {
+        s_cur_r++;
+    }
+}
+
+static void vt_rev_index(void)
+{
+    s_pending_wrap = false;
+    if (s_cur_r == s_scroll_top) {
+        vt_scroll_down_region(s_scroll_top, s_scroll_bot, 1);
+    } else if (s_cur_r > 0) {
+        s_cur_r--;
+    }
+}
+
+static void vt_put_codepoint(uint32_t cp)
+{
+    vt_row_t *scr = active_scr();
+    if (!scr) return;
+
+    int w = unicode_width(cp);
+    if (w <= 0) return;
+
+    if (s_pending_wrap) {
+        s_pending_wrap = false;
+        if (s_autowrap) {
+            s_cur_c = 0;
+            vt_index();
+        }
+    }
+
+    if (w == 2 && s_cur_c + 1 >= s_vis_cols) {
+        if (s_autowrap) {
+            vt_clear_row_range(&scr[s_cur_r], s_cur_c, s_vis_cols);
+            s_cur_c = 0;
+            vt_index();
+        } else {
+            s_cur_c = s_vis_cols - 2;
+            if (s_cur_c < 0) s_cur_c = 0;
+        }
+    }
+
+    if (s_cur_r < 0) s_cur_r = 0;
+    if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
+    if (s_cur_c < 0) s_cur_c = 0;
+    if (s_cur_c >= s_vis_cols) s_cur_c = s_vis_cols - 1;
+
+    vt_row_t *row = &scr[s_cur_r];
+    /* If overwriting the right half of a previous wide char, blank its left half */
+    if (row->cells[s_cur_c].cp == VT_WIDE_CONT && s_cur_c > 0) {
+        row->cells[s_cur_c - 1].cp = ' ';
+    }
+    /* If overwriting the left half of a previous wide char, blank its right half */
+    if (s_cur_c + 1 < s_vis_cols && row->cells[s_cur_c + 1].cp == VT_WIDE_CONT) {
+        row->cells[s_cur_c + 1].cp = ' ';
+    }
+
+    vt_cell_t cell;
+    cell.cp = cp;
+    cell.fg = s_pen_fg;
+    cell.bg = CELL_PACK_BG(s_pen_bg & VT_RGB_MASK, (s_pen_bg & VT_COL_SET) != 0, s_pen_attr);
+    row->cells[s_cur_c] = cell;
+
+    if (w == 2 && s_cur_c + 1 < s_vis_cols) {
+        if (s_cur_c + 2 < s_vis_cols && row->cells[s_cur_c + 2].cp == VT_WIDE_CONT) {
+            row->cells[s_cur_c + 2].cp = ' ';
+        }
+        vt_cell_t cont = cell;
+        cont.cp = VT_WIDE_CONT;
+        row->cells[s_cur_c + 1] = cont;
+    }
+    row->gen = ++s_gen_seq;
+
+    if (s_cur_c + w >= s_vis_cols) {
+        s_cur_c = s_vis_cols - 1;
+        if (s_autowrap) s_pending_wrap = true;
     } else {
-        if (s_view_top < old) s_view_top = old;
-        if (s_view_top >= max_top) {
-            s_view_top = max_top;
-            s_follow_tail = true;
+        s_cur_c += w;
+    }
+}
+
+static void vt_apply_sgr(void)
+{
+    int n = s_csi_nparams;
+    if (n == 0) {
+        s_pen_fg = 0;
+        s_pen_bg = 0;
+        s_pen_attr = 0;
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        int p = s_csi_params[i];
+        if (p == 0) {
+            s_pen_fg = 0;
+            s_pen_bg = 0;
+            s_pen_attr = 0;
+        } else if (p == 1)  { s_pen_attr |= VT_ATTR_BOLD; }
+        else if (p == 2)    { s_pen_attr |= VT_ATTR_DIM; }
+        else if (p == 4)    { s_pen_attr |= VT_ATTR_UNDERLINE; }
+        else if (p == 7)    { s_pen_attr |= VT_ATTR_REVERSE; }
+        else if (p == 22)   { s_pen_attr &= (uint8_t)~(VT_ATTR_BOLD | VT_ATTR_DIM); }
+        else if (p == 24)   { s_pen_attr &= (uint8_t)~VT_ATTR_UNDERLINE; }
+        else if (p == 27)   { s_pen_attr &= (uint8_t)~VT_ATTR_REVERSE; }
+        else if (p >= 30 && p <= 37)   { s_pen_fg = VT_COL_SET | ansi16_rgb(p - 30); }
+        else if (p >= 90 && p <= 97)   { s_pen_fg = VT_COL_SET | ansi16_rgb(8 + (p - 90)); }
+        else if (p == 39)              { s_pen_fg = 0; }
+        else if (p >= 40 && p <= 47)   { s_pen_bg = VT_COL_SET | ansi16_rgb(p - 40); }
+        else if (p >= 100 && p <= 107) { s_pen_bg = VT_COL_SET | ansi16_rgb(8 + (p - 100)); }
+        else if (p == 49)              { s_pen_bg = 0; }
+        else if ((p == 38 || p == 48) && i + 1 < n) {
+            bool is_bg = (p == 48);
+            int mode = s_csi_params[i + 1];
+            if (mode == 5 && i + 2 < n) {
+                uint32_t col = VT_COL_SET | xterm256_rgb(s_csi_params[i + 2]);
+                if (is_bg) s_pen_bg = col; else s_pen_fg = col;
+                i += 2;
+            } else if (mode == 2 && i + 4 < n) {
+                uint32_t r = (uint32_t)(s_csi_params[i + 2] & 0xFF);
+                uint32_t g = (uint32_t)(s_csi_params[i + 3] & 0xFF);
+                uint32_t b = (uint32_t)(s_csi_params[i + 4] & 0xFF);
+                uint32_t col = VT_COL_SET | (r << 16) | (g << 8) | b;
+                if (is_bg) s_pen_bg = col; else s_pen_fg = col;
+                i += 4;
+            }
         }
     }
+}
+
+static void vt_enter_alt_screen(bool save_cur)
+{
+    if (s_alt_active) return;
+    if (save_cur) {
+        s_alt_saved_r = s_cur_r;
+        s_alt_saved_c = s_cur_c;
+    }
+    s_alt_active   = true;
+    s_scroll_off   = 0;
+    s_scroll_top   = 0;
+    s_scroll_bot   = s_vis_rows - 1;
+    s_cur_r        = 0;
+    s_cur_c        = 0;
+    s_pending_wrap = false;
+    vt_clear_screen_buf(s_alt_scr);
+    term_invalidate_rows();
+}
+
+static void vt_leave_alt_screen(bool restore_cur)
+{
+    if (!s_alt_active) return;
+    s_alt_active   = false;
+    s_scroll_off   = 0;
+    s_scroll_top   = 0;
+    s_scroll_bot   = s_vis_rows - 1;
+    s_pending_wrap = false;
+    if (restore_cur) {
+        s_cur_r = s_alt_saved_r;
+        s_cur_c = s_alt_saved_c;
+        if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
+        if (s_cur_c >= s_vis_cols) s_cur_c = s_vis_cols - 1;
+    }
+    term_invalidate_rows();
+}
+
+static void vt_exec_csi(uint8_t fin)
+{
+    vt_row_t *scr = active_scr();
+    if (!scr) return;
+
+    int p0 = (s_csi_nparams >= 1) ? s_csi_params[0] : 0;
+    int p1 = (s_csi_nparams >= 2) ? s_csi_params[1] : 0;
+
+    if (s_csi_priv == '?') {
+        bool set = (fin == 'h');
+        if (fin == 'h' || fin == 'l') {
+            for (int i = 0; i < (s_csi_nparams > 0 ? s_csi_nparams : 1); i++) {
+                int m = (i < s_csi_nparams) ? s_csi_params[i] : 0;
+                switch (m) {
+                case 1:    s_app_cursor = set; break;
+                case 7:    s_autowrap   = set; break;
+                case 25:   s_cursor_vis = set; break;
+                case 47:
+                case 1047: if (set) vt_enter_alt_screen(false); else vt_leave_alt_screen(false); break;
+                case 1049: if (set) vt_enter_alt_screen(true);  else vt_leave_alt_screen(true);  break;
+                default: break;
+                }
+            }
+        }
+        return;
+    }
+
+    if (s_csi_priv != 0) return; /* Ignore '>' / '=' / '<' private queries cleanly */
+
+    switch (fin) {
+    case 'A': { /* CUU */
+        int n = p0 > 0 ? p0 : 1;
+        s_pending_wrap = false;
+        s_cur_r -= n;
+        if (s_cur_r < s_scroll_top && (s_cur_r + n) >= s_scroll_top) s_cur_r = s_scroll_top;
+        if (s_cur_r < 0) s_cur_r = 0;
+        break;
+    }
+    case 'B': { /* CUD */
+        int n = p0 > 0 ? p0 : 1;
+        s_pending_wrap = false;
+        s_cur_r += n;
+        if (s_cur_r > s_scroll_bot && (s_cur_r - n) <= s_scroll_bot) s_cur_r = s_scroll_bot;
+        if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
+        break;
+    }
+    case 'C': { /* CUF */
+        int n = p0 > 0 ? p0 : 1;
+        s_pending_wrap = false;
+        s_cur_c += n;
+        if (s_cur_c >= s_vis_cols) s_cur_c = s_vis_cols - 1;
+        break;
+    }
+    case 'D': { /* CUB */
+        int n = p0 > 0 ? p0 : 1;
+        s_pending_wrap = false;
+        s_cur_c -= n;
+        if (s_cur_c < 0) s_cur_c = 0;
+        break;
+    }
+    case 'E': { /* CNL */
+        int n = p0 > 0 ? p0 : 1;
+        s_pending_wrap = false;
+        s_cur_c = 0;
+        s_cur_r += n;
+        if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
+        break;
+    }
+    case 'F': { /* CPL */
+        int n = p0 > 0 ? p0 : 1;
+        s_pending_wrap = false;
+        s_cur_c = 0;
+        s_cur_r -= n;
+        if (s_cur_r < 0) s_cur_r = 0;
+        break;
+    }
+    case 'G':
+    case '`': { /* CHA */
+        int c = (p0 > 0 ? p0 - 1 : 0);
+        s_pending_wrap = false;
+        if (c < 0) c = 0;
+        if (c >= s_vis_cols) c = s_vis_cols - 1;
+        s_cur_c = c;
+        break;
+    }
+    case 'd': { /* VPA */
+        int r = (p0 > 0 ? p0 - 1 : 0);
+        s_pending_wrap = false;
+        if (r < 0) r = 0;
+        if (r >= s_vis_rows) r = s_vis_rows - 1;
+        s_cur_r = r;
+        break;
+    }
+    case 'H':
+    case 'f': { /* CUP / HVP */
+        int r = (p0 > 0 ? p0 - 1 : 0);
+        int c = (p1 > 0 ? p1 - 1 : 0);
+        s_pending_wrap = false;
+        if (r < 0) r = 0;
+        if (r >= s_vis_rows) r = s_vis_rows - 1;
+        if (c < 0) c = 0;
+        if (c >= s_vis_cols) c = s_vis_cols - 1;
+        s_cur_r = r;
+        s_cur_c = c;
+        break;
+    }
+    case 'J': { /* ED */
+        if (p0 == 0) {
+            vt_clear_row_range(&scr[s_cur_r], s_cur_c, TERM_MAX_COLS);
+            for (int32_t r = s_cur_r + 1; r < s_vis_rows; r++) {
+                vt_clear_row_range(&scr[r], 0, TERM_MAX_COLS);
+            }
+        } else if (p0 == 1) {
+            for (int32_t r = 0; r < s_cur_r; r++) {
+                vt_clear_row_range(&scr[r], 0, TERM_MAX_COLS);
+            }
+            vt_clear_row_range(&scr[s_cur_r], 0, s_cur_c + 1);
+        } else if (p0 == 2 || p0 == 3) {
+            vt_clear_screen_buf(scr);
+            if (p0 == 3 && !s_alt_active) {
+                s_scroll_cnt = 0;
+                s_scroll_off = 0;
+            }
+        }
+        break;
+    }
+    case 'K': { /* EL */
+        if (p0 == 0)      vt_clear_row_range(&scr[s_cur_r], s_cur_c, TERM_MAX_COLS);
+        else if (p0 == 1) vt_clear_row_range(&scr[s_cur_r], 0, s_cur_c + 1);
+        else if (p0 == 2) vt_clear_row_range(&scr[s_cur_r], 0, TERM_MAX_COLS);
+        break;
+    }
+    case 'L': { /* IL */
+        int n = p0 > 0 ? p0 : 1;
+        if (s_cur_r >= s_scroll_top && s_cur_r <= s_scroll_bot) {
+            vt_scroll_down_region(s_cur_r, s_scroll_bot, n);
+        }
+        break;
+    }
+    case 'M': { /* DL */
+        int n = p0 > 0 ? p0 : 1;
+        if (s_cur_r >= s_scroll_top && s_cur_r <= s_scroll_bot) {
+            vt_scroll_up_region(s_cur_r, s_scroll_bot, n);
+        }
+        break;
+    }
+    case '@': { /* ICH */
+        int n = p0 > 0 ? p0 : 1;
+        vt_row_t *row = &scr[s_cur_r];
+        if (n > s_vis_cols - s_cur_c) n = s_vis_cols - s_cur_c;
+        for (int32_t c = s_vis_cols - 1; c >= s_cur_c + n; c--) {
+            row->cells[c] = row->cells[c - n];
+        }
+        vt_clear_row_range(row, s_cur_c, s_cur_c + n);
+        break;
+    }
+    case 'P': { /* DCH */
+        int n = p0 > 0 ? p0 : 1;
+        vt_row_t *row = &scr[s_cur_r];
+        if (n > s_vis_cols - s_cur_c) n = s_vis_cols - s_cur_c;
+        for (int32_t c = s_cur_c; c < s_vis_cols - n; c++) {
+            row->cells[c] = row->cells[c + n];
+        }
+        vt_clear_row_range(row, s_vis_cols - n, s_vis_cols);
+        break;
+    }
+    case 'X': { /* ECH */
+        int n = p0 > 0 ? p0 : 1;
+        int32_t end = s_cur_c + n;
+        if (end > s_vis_cols) end = s_vis_cols;
+        vt_clear_row_range(&scr[s_cur_r], s_cur_c, end);
+        break;
+    }
+    case 'S': { /* SU */
+        vt_scroll_up_region(s_scroll_top, s_scroll_bot, p0 > 0 ? p0 : 1);
+        break;
+    }
+    case 'T': { /* SD */
+        vt_scroll_down_region(s_scroll_top, s_scroll_bot, p0 > 0 ? p0 : 1);
+        break;
+    }
+    case 'r': { /* DECSTBM */
+        int top = (p0 > 0 ? p0 - 1 : 0);
+        int bot = (p1 > 0 ? p1 - 1 : s_vis_rows - 1);
+        if (top < 0) top = 0;
+        if (bot >= s_vis_rows) bot = s_vis_rows - 1;
+        if (top < bot) {
+            s_scroll_top = top;
+            s_scroll_bot = bot;
+        } else {
+            s_scroll_top = 0;
+            s_scroll_bot = s_vis_rows - 1;
+        }
+        s_cur_r = 0;
+        s_cur_c = 0;
+        s_pending_wrap = false;
+        break;
+    }
+    case 's': {
+        s_saved_r = s_cur_r; s_saved_c = s_cur_c;
+        s_saved_fg = s_pen_fg; s_saved_bg = s_pen_bg; s_saved_attr = s_pen_attr;
+        break;
+    }
+    case 'u': {
+        s_cur_r = s_saved_r; s_cur_c = s_saved_c;
+        s_pen_fg = s_saved_fg; s_pen_bg = s_saved_bg; s_pen_attr = s_saved_attr;
+        if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
+        if (s_cur_c >= s_vis_cols) s_cur_c = s_vis_cols - 1;
+        s_pending_wrap = false;
+        break;
+    }
+    case 'm':
+        vt_apply_sgr();
+        break;
+    case 'n': { /* DSR */
+        if (p0 == 6) {
+            char rep[24];
+            int rn = snprintf(rep, sizeof(rep), "\x1b[%d;%dR", (int)(s_cur_r + 1), (int)(s_cur_c + 1));
+            if (rn > 0) ssh_tx_queue(rep, (size_t)rn);
+        } else if (p0 == 5) {
+            ssh_tx_queue("\x1b[0n", 4);
+        }
+        break;
+    }
+    case 'c': { /* DA1 */
+        if (p0 == 0) {
+            ssh_tx_queue("\x1b[?1;2c", 7);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void term_feed_bytes(const uint8_t *buf, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = buf[i];
+
+        if (s_esc_state == 1) {
+            if (c == '[') {
+                s_esc_state    = 2;
+                s_csi_priv     = 0;
+                s_csi_nparams  = 0;
+                s_csi_has_num  = false;
+                s_csi_subparam = false;
+                s_csi_params[0] = 0;
+                continue;
+            }
+            if (c == ']') { s_esc_state = 3; continue; }
+            if (c == 'P' || c == '_' || c == '^') { s_esc_state = 6; continue; }
+            if (c == '(' || c == ')' || c == '*' || c == '+') { s_esc_state = 5; continue; }
+            if (c == '7') {
+                s_saved_r = s_cur_r; s_saved_c = s_cur_c;
+                s_saved_fg = s_pen_fg; s_saved_bg = s_pen_bg; s_saved_attr = s_pen_attr;
+            } else if (c == '8') {
+                s_cur_r = s_saved_r; s_cur_c = s_saved_c;
+                s_pen_fg = s_saved_fg; s_pen_bg = s_saved_bg; s_pen_attr = s_saved_attr;
+                if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
+                if (s_cur_c >= s_vis_cols) s_cur_c = s_vis_cols - 1;
+                s_pending_wrap = false;
+            } else if (c == 'D') {
+                vt_index();
+            } else if (c == 'M') {
+                vt_rev_index();
+            } else if (c == 'E') {
+                s_cur_c = 0;
+                vt_index();
+            } else if (c == 'c') {
+                term_clear_all();
+            }
+            s_esc_state = 0;
+            continue;
+        }
+
+        if (s_esc_state == 2) { /* CSI */
+            if (c == '?' || c == '>' || c == '=' || c == '<') {
+                if (s_csi_nparams == 0 && !s_csi_has_num) s_csi_priv = (char)c;
+                continue;
+            }
+            if (c >= '0' && c <= '9') {
+                if (!s_csi_subparam) {
+                    if (!s_csi_has_num) {
+                        if (s_csi_nparams < 16) s_csi_params[s_csi_nparams] = 0;
+                        s_csi_has_num = true;
+                    }
+                    if (s_csi_nparams < 16) {
+                        s_csi_params[s_csi_nparams] = s_csi_params[s_csi_nparams] * 10 + (c - '0');
+                    }
+                }
+                continue;
+            }
+            if (c == ':') {
+                s_csi_subparam = true;
+                continue;
+            }
+            if (c == ';') {
+                if (!s_csi_has_num && s_csi_nparams < 16) s_csi_params[s_csi_nparams] = 0;
+                if (s_csi_nparams < 16) s_csi_nparams++;
+                s_csi_has_num  = false;
+                s_csi_subparam = false;
+                continue;
+            }
+            if (c >= 0x20 && c <= 0x2F) continue; /* Intermediate bytes */
+            if (c >= 0x40 && c <= 0x7E) {
+                if (s_csi_has_num && s_csi_nparams < 16) s_csi_nparams++;
+                vt_exec_csi(c);
+                s_esc_state = 0;
+                continue;
+            }
+            s_esc_state = 0;
+            continue;
+        }
+
+        if (s_esc_state == 3) { /* OSC */
+            if (c == 0x07)      s_esc_state = 0;
+            else if (c == 0x1B) s_esc_state = 4;
+            continue;
+        }
+        if (s_esc_state == 4) { s_esc_state = 0; continue; }
+        if (s_esc_state == 5) {
+            s_dec_gfx = (c == '0');
+            s_esc_state = 0;
+            continue;
+        }
+        if (s_esc_state == 6) { /* DCS / APC / PM (ignore Kitty/Sixel probes until ST) */
+            if (c == 0x1B) s_esc_state = 7;
+            else if (c == 0x07) s_esc_state = 0;
+            continue;
+        }
+        if (s_esc_state == 7) { s_esc_state = 0; continue; }
+
+        /* Normal character / control byte */
+        if (c == 0x1B) { s_esc_state = 1; s_utf8_rem = 0; continue; }
+        if (c == '\r') { s_cur_c = 0; s_pending_wrap = false; s_utf8_rem = 0; continue; }
+        if (c == '\n' || c == '\v' || c == '\f') { vt_index(); s_utf8_rem = 0; continue; }
+        if (c == '\b') {
+            s_pending_wrap = false;
+            if (s_cur_c > 0) s_cur_c--;
+            s_utf8_rem = 0;
+            continue;
+        }
+        if (c == '\t') {
+            s_pending_wrap = false;
+            int32_t next = (s_cur_c + 8) & ~7;
+            if (next >= s_vis_cols) next = s_vis_cols - 1;
+            s_cur_c = next;
+            s_utf8_rem = 0;
+            continue;
+        }
+        if (c < 0x20 || c == 0x7F) { s_utf8_rem = 0; continue; }
+
+        /* UTF-8 multi-byte decode */
+        if (c < 0x80) {
+            s_utf8_rem = 0;
+            uint32_t cp = s_dec_gfx ? dec_gfx_map(c) : (uint32_t)c;
+            vt_put_codepoint(cp);
+        } else if ((c & 0xE0) == 0xC0) {
+            s_utf8_cp = c & 0x1F; s_utf8_rem = 1;
+        } else if ((c & 0xF0) == 0xE0) {
+            s_utf8_cp = c & 0x0F; s_utf8_rem = 2;
+        } else if ((c & 0xF8) == 0xF0) {
+            s_utf8_cp = c & 0x07; s_utf8_rem = 3;
+        } else if ((c & 0xC0) == 0x80 && s_utf8_rem > 0) {
+            s_utf8_cp = (s_utf8_cp << 6) | (c & 0x3F);
+            if (--s_utf8_rem == 0) {
+                vt_put_codepoint(s_utf8_cp);
+            }
+        } else {
+            s_utf8_rem = 0;
+        }
+    }
+}
+
+/* ==================== FAST INCREMENTAL SPANGROUP RENDERER ==================== */
+static void term_render_row(int vis_i, const vt_row_t *row)
+{
+    lv_obj_t *sg = s_row_span[vis_i];
+    lv_obj_t *bg = s_row_bg[vis_i];
+    if (!sg) return;
+
+    while (lv_spangroup_get_span_count(sg) > 0) {
+        lv_span_t *sp = lv_spangroup_get_child(sg, 0);
+        if (!sp) break;
+        lv_spangroup_delete_span(sg, sp);
+    }
+
+    if (!row) {
+        if (bg) lv_obj_add_flag(bg, LV_OBJ_FLAG_HIDDEN);
+        lv_spangroup_refresh(sg);
+        return;
+    }
+
+    lv_color_t def_fg = G3K_COL_TERM_FG;
+    lv_color_t def_bg = G3K_COL_TERM_BG;
+    uint32_t def_fg_rgb = ((uint32_t)def_fg.red << 16) | ((uint32_t)def_fg.green << 8) | def_fg.blue;
+    uint32_t def_bg_rgb = ((uint32_t)def_bg.red << 16) | ((uint32_t)def_bg.green << 8) | def_bg.blue;
+
+    /* Find last non-blank / styled column so trailing empty spaces are skipped cleanly */
+    int32_t last_c = -1;
+    int32_t hl_start = -1, hl_end = -1;
+    uint32_t hl_rgb = def_fg_rgb;
+
+    for (int32_t c = 0; c < s_vis_cols && c < TERM_MAX_COLS; c++) {
+        const vt_cell_t *cell = &row->cells[c];
+        uint8_t attr = CELL_GET_ATTR(cell);
+        bool has_bg = ((cell->bg & VT_COL_SET) != 0) || ((attr & VT_ATTR_REVERSE) != 0);
+        if (has_bg) {
+            uint32_t bgr = (attr & VT_ATTR_REVERSE)
+                           ? ((cell->fg & VT_COL_SET) ? (cell->fg & VT_RGB_MASK) : def_fg_rgb)
+                           : (cell->bg & VT_RGB_MASK);
+            if (hl_start < 0) {
+                hl_start = c;
+                hl_end   = c + 1;
+                hl_rgb   = bgr;
+            } else if (c == hl_end && bgr == hl_rgb) {
+                hl_end = c + 1;
+            }
+        }
+        if ((cell->cp != 0 && cell->cp != ' ') || has_bg) {
+            last_c = c;
+        }
+    }
+
+    if (bg) {
+        if (hl_start >= 0 && hl_end > hl_start) {
+            lv_obj_set_pos(bg, 14 + hl_start * s_cell_w, 8 + vis_i * s_row_h);
+            lv_obj_set_size(bg, (hl_end - hl_start) * s_cell_w, s_row_h);
+            lv_obj_set_style_bg_color(bg, lv_color_hex(hl_rgb), 0);
+            lv_obj_remove_flag(bg, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(bg, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    if (last_c < 0) {
+        lv_spangroup_refresh(sg);
+        return;
+    }
+
+    char run[TERM_MAX_COLS * 4 + 4];
+    size_t rlen = 0;
+    uint32_t cur_col = 0;
+    uint8_t  cur_opa = LV_OPA_COVER;
+    bool     cur_ul  = false;
+    bool     has_run = false;
+
+    for (int32_t c = 0; c <= last_c; c++) {
+        const vt_cell_t *cell = &row->cells[c];
+        if (cell->cp == VT_WIDE_CONT) continue;
+
+        uint8_t attr = CELL_GET_ATTR(cell);
+        bool rev = (attr & VT_ATTR_REVERSE) != 0;
+        uint32_t fg_rgb = (cell->fg & VT_COL_SET) ? (cell->fg & VT_RGB_MASK) : def_fg_rgb;
+        uint32_t bg_rgb = (cell->bg & VT_COL_SET) ? (cell->bg & VT_RGB_MASK) : def_bg_rgb;
+        uint32_t eff_fg = rev ? bg_rgb : fg_rgb;
+        if (!rev && (attr & VT_ATTR_BOLD) && !(cell->fg & VT_COL_SET)) {
+            eff_fg = 0xE6E6E6;
+        }
+        uint8_t eff_opa = (!rev && (attr & VT_ATTR_DIM)) ? LV_OPA_60 : LV_OPA_COVER;
+        bool    eff_ul  = (attr & VT_ATTR_UNDERLINE) != 0;
+
+        if (has_run && (eff_fg != cur_col || eff_opa != cur_opa || eff_ul != cur_ul || rlen + 6 >= sizeof(run))) {
+            run[rlen] = '\0';
+            lv_span_t *sp = lv_spangroup_add_span(sg);
+            if (sp) {
+                lv_span_set_text(sp, run);
+                lv_style_t *st = lv_span_get_style(sp);
+                lv_style_set_text_color(st, lv_color_hex(cur_col));
+                lv_style_set_text_opa(st, cur_opa);
+                if (cur_ul) lv_style_set_text_decor(st, LV_TEXT_DECOR_UNDERLINE);
+            }
+            rlen = 0;
+        }
+
+        cur_col = eff_fg;
+        cur_opa = eff_opa;
+        cur_ul  = eff_ul;
+        has_run = true;
+
+        char u8[4];
+        size_t ulen = encode_utf8(cell->cp, u8);
+        memcpy(run + rlen, u8, ulen);
+        rlen += ulen;
+    }
+
+    if (has_run && rlen > 0) {
+        run[rlen] = '\0';
+        lv_span_t *sp = lv_spangroup_add_span(sg);
+        if (sp) {
+            lv_span_set_text(sp, run);
+            lv_style_t *st = lv_span_get_style(sp);
+            lv_style_set_text_color(st, lv_color_hex(cur_col));
+            lv_style_set_text_opa(st, cur_opa);
+            if (cur_ul) lv_style_set_text_decor(st, LV_TEXT_DECOR_UNDERLINE);
+        }
+    }
+
+    lv_spangroup_refresh(sg);
 }
 
 static void term_render(void)
 {
-    if (!s_lines || !s_term_pane) return;
-    term_clamp_view();
+    if (!s_main_scr || !s_term_pane) return;
 
+    int32_t max_sb = s_alt_active ? 0 : (int32_t)(s_scroll_cnt < TERM_SCROLL_MAX ? s_scroll_cnt : TERM_SCROLL_MAX);
+    if (s_scroll_off < 0) s_scroll_off = 0;
+    if (s_scroll_off > max_sb) s_scroll_off = max_sb;
+
+    vt_row_t *scr = active_scr();
     for (int i = 0; i < s_vis_rows && i < TERM_MAX_VIS_ROWS; i++) {
-        lv_obj_t *lbl = s_row_lbl[i];
-        if (!lbl) continue;
-        size_t logical = s_view_top + (size_t)i;
-        if (logical < s_total_lines) {
-            term_line_t *ln = line_at(logical);
-            if (s_row_logical[i] != logical || s_row_gen[i] != ln->gen) {
-                lv_label_set_text(lbl, ln->text);
-                s_row_logical[i] = logical;
-                s_row_gen[i]     = ln->gen;
+        const vt_row_t *row = NULL;
+        size_t key_id = (size_t)i;
+        if (!s_alt_active && s_scroll_off > 0) {
+            int32_t idx_from_sb = i - s_scroll_off;
+            if (idx_from_sb < 0) {
+                /* Row comes from scrollback ring */
+                size_t sb_idx = s_scroll_cnt + (size_t)idx_from_sb;
+                row = &s_scroll_buf[sb_idx & (TERM_SCROLL_MAX - 1)];
+                key_id = 0x100000U + sb_idx;
+            } else {
+                row = &scr[idx_from_sb];
+                key_id = (size_t)idx_from_sb;
             }
         } else {
-            if (s_row_logical[i] != (size_t)-2) {
-                lv_label_set_text(lbl, "");
-                s_row_logical[i] = (size_t)-2;
-                s_row_gen[i]     = 0;
-            }
+            row = &scr[i];
+        }
+
+        uint32_t g = row ? row->gen : 0;
+        if (s_rendered_gen[i] != g || s_rendered_alt[i] != s_alt_active || s_rendered_sb[i] != key_id) {
+            term_render_row(i, row);
+            s_rendered_gen[i] = g;
+            s_rendered_alt[i] = s_alt_active;
+            s_rendered_sb[i]  = key_id;
+        }
+    }
+
+    if (s_cursor_obj) {
+        if (s_cursor_vis && s_scroll_off == 0 && s_cur_r >= 0 && s_cur_r < s_vis_rows) {
+            lv_obj_set_pos(s_cursor_obj, 14 + s_cur_c * s_cell_w, 8 + s_cur_r * s_row_h + s_row_h - 3);
+            lv_obj_set_size(s_cursor_obj, s_cell_w, 2);
+            lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
         }
     }
 }
@@ -279,34 +1132,36 @@ static void term_recalc_layout(void)
     int32_t rows = (pane_h - 14) / s_row_h;
     if (rows < 4) rows = 4;
     if (rows > TERM_MAX_VIS_ROWS) rows = TERM_MAX_VIS_ROWS;
+    bool changed = (rows != s_vis_rows);
     s_vis_rows = rows;
+    if (s_scroll_bot >= s_vis_rows || changed) {
+        s_scroll_top = 0;
+        s_scroll_bot = s_vis_rows - 1;
+    }
+    if (s_cur_r >= s_vis_rows) s_cur_r = s_vis_rows - 1;
 
     for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
-        if (!s_row_lbl[i]) continue;
-        if (i < s_vis_rows) lv_obj_remove_flag(s_row_lbl[i], LV_OBJ_FLAG_HIDDEN);
-        else                lv_obj_add_flag(s_row_lbl[i], LV_OBJ_FLAG_HIDDEN);
+        if (s_row_span[i]) {
+            if (i < s_vis_rows) lv_obj_remove_flag(s_row_span[i], LV_OBJ_FLAG_HIDDEN);
+            else                lv_obj_add_flag(s_row_span[i], LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_row_bg[i] && i >= s_vis_rows) {
+            lv_obj_add_flag(s_row_bg[i], LV_OBJ_FLAG_HIDDEN);
+        }
     }
+    if (changed && s_connected) s_winch_pending = true;
     term_invalidate_rows();
     term_render();
 }
 
 static void term_scroll_by(int32_t delta_lines)
 {
-    if (!s_lines) return;
-    size_t old = oldest_line();
-    size_t vis = (size_t)(s_vis_rows > 0 ? s_vis_rows : 1);
-    size_t max_top = (s_total_lines > vis) ? (s_total_lines - vis) : old;
-    if (max_top < old) max_top = old;
-
-    int64_t nt = (int64_t)s_view_top + (int64_t)delta_lines;
-    if (nt < (int64_t)old) nt = (int64_t)old;
-    if (nt >= (int64_t)max_top) {
-        s_view_top = max_top;
-        s_follow_tail = true;
-    } else {
-        s_view_top = (size_t)nt;
-        s_follow_tail = false;
-    }
+    if (s_alt_active || !s_scroll_buf) return;
+    int32_t max_sb = (int32_t)(s_scroll_cnt < TERM_SCROLL_MAX ? s_scroll_cnt : TERM_SCROLL_MAX);
+    /* delta_lines < 0 scrolls UP into older history (increases s_scroll_off) */
+    s_scroll_off -= delta_lines;
+    if (s_scroll_off < 0) s_scroll_off = 0;
+    if (s_scroll_off > max_sb) s_scroll_off = max_sb;
     term_render();
 }
 
@@ -333,70 +1188,6 @@ static void on_term_touch(lv_event_t *e)
     }
 }
 
-static void term_feed_bytes(const uint8_t *buf, size_t n)
-{
-    for (size_t i = 0; i < n; i++) {
-        uint8_t c = buf[i];
-        if (s_rx_esc_state == 1) {
-            if (c == '[') { s_rx_esc_state = 2; s_csi_param = 0; continue; }
-            if (c == ']') { s_rx_esc_state = 3; continue; }
-            if (c == '(' || c == ')') { s_rx_esc_state = 5; continue; }
-            s_rx_esc_state = 0;
-            continue;
-        }
-        if (s_rx_esc_state == 2) {
-            if (c >= '0' && c <= '9') {
-                s_csi_param = s_csi_param * 10 + (c - '0');
-                continue;
-            }
-            if (c >= 0x40 && c <= 0x7E) {
-                if (c == 'J' && (s_csi_param == 2 || s_csi_param == 3)) {
-                    term_clear_all(); /* ESC[2J clear screen */
-                } else if (c == 'K') {
-                    term_line_t *ln = line_at(s_total_lines - 1);
-                    if (s_csi_param == 2) {
-                        ln->text[0] = '\0';
-                        ln->len = 0;
-                        s_cur_col = 0;
-                        ln->gen = ++s_gen_seq;
-                    } else if (s_cur_col < ln->len) {
-                        ln->text[s_cur_col] = '\0';
-                        ln->len = s_cur_col;
-                        ln->gen = ++s_gen_seq;
-                    }
-                } else if (c == 'D') {
-                    int step = s_csi_param > 0 ? s_csi_param : 1;
-                    s_cur_col = (s_cur_col > (uint16_t)step) ? (uint16_t)(s_cur_col - step) : 0;
-                } else if (c == 'C') {
-                    int step = s_csi_param > 0 ? s_csi_param : 1;
-                    uint16_t nc = (uint16_t)(s_cur_col + step);
-                    if (nc < TERM_LINE_COLS - 1) s_cur_col = nc;
-                } else if (c == 'G') {
-                    s_cur_col = (s_csi_param > 1 && s_csi_param < TERM_LINE_COLS)
-                                ? (uint16_t)(s_csi_param - 1) : 0;
-                }
-                s_rx_esc_state = 0;
-            }
-            continue;
-        }
-        if (s_rx_esc_state == 3) {
-            if (c == 0x07) { s_rx_esc_state = 0; }
-            else if (c == 0x1B) { s_rx_esc_state = 4; }
-            continue;
-        }
-        if (s_rx_esc_state == 4) {
-            s_rx_esc_state = 0; /* BEL/ST end of OSC */
-            continue;
-        }
-        if (s_rx_esc_state == 5) {
-            s_rx_esc_state = 0; /* Consume charset designator e.g. ESC(B */
-            continue;
-        }
-        if (c == 0x1B) { s_rx_esc_state = 1; continue; }
-        term_put_byte(c);
-    }
-}
-
 /* ==================== RX / TX RING & PROMPT SYNC ==================== */
 static void ssh_rx_append(const void *s, size_t n)
 {
@@ -415,6 +1206,16 @@ static void ssh_rx_append(const void *s, size_t n)
 static void ssh_rx_str(const char *s)
 {
     if (s && s[0]) ssh_rx_append(s, strlen(s));
+}
+
+static void ssh_queue_toast(const char *msg)
+{
+    if (!s_io_mtx || !msg) return;
+    if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(s_pending_toast, sizeof(s_pending_toast), "%s", msg);
+        s_has_toast = true;
+        xSemaphoreGive(s_io_mtx);
+    }
 }
 
 static bool ssh_tx_queue(const void *s, size_t n)
@@ -505,6 +1306,119 @@ static bool try_password_auth(LIBSSH2_SESSION *session, const char *user, const 
     int rc = libssh2_userauth_keyboard_interactive(session, user, kbdint_auth_cb);
     s_kbdint_pass = NULL;
     return rc == 0;
+}
+
+/* ==================== SSH ALGORITHM COMPATIBILITY & WEAK-CRYPTO AUDIT ==================== */
+static void configure_all_ssh_methods(LIBSSH2_SESSION *session)
+{
+    /* Modern secure algorithms first, legacy algorithms at tail for max compatibility */
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_KEX,
+        "curve25519-sha256,curve25519-sha256@libssh.org,"
+        "ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,"
+        "diffie-hellman-group-exchange-sha256,"
+        "diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,"
+        "diffie-hellman-group14-sha256,"
+        "diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,"
+        "diffie-hellman-group-exchange-sha1");
+
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_HOSTKEY,
+        "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,"
+        "rsa-sha2-512,rsa-sha2-256,ssh-rsa");
+
+    static const char *k_ciphers =
+        "chacha20-poly1305@openssh.com,"
+        "aes256-ctr,aes192-ctr,aes128-ctr,"
+        "aes256-cbc,aes192-cbc,aes128-cbc,"
+        "rijndael-cbc@lysator.liu.se,3des-cbc";
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_CRYPT_CS, k_ciphers);
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_CRYPT_SC, k_ciphers);
+
+    static const char *k_macs =
+        "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,"
+        "hmac-sha2-256,hmac-sha2-512,"
+        "hmac-sha1-etm@openssh.com,hmac-sha1,hmac-sha1-96,"
+        "hmac-md5,hmac-md5-96";
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_MAC_CS, k_macs);
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_MAC_SC, k_macs);
+}
+
+static bool ends_with_ci(const char *s, const char *suf)
+{
+    if (!s || !suf) return false;
+    size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && strcasecmp(s + sl - fl, suf) == 0;
+}
+
+static bool is_weak_kex(const char *s)
+{
+    return s && ends_with_ci(s, "-sha1");
+}
+
+static bool is_weak_hostkey(const char *s)
+{
+    return s && (strcasecmp(s, "ssh-rsa") == 0 || strcasecmp(s, "ssh-dss") == 0);
+}
+
+static bool is_weak_cipher(const char *s)
+{
+    if (!s) return false;
+    return ends_with_ci(s, "-cbc") ||
+           strncasecmp(s, "3des", 4) == 0 ||
+           strncasecmp(s, "arcfour", 7) == 0 ||
+           strncasecmp(s, "blowfish", 8) == 0 ||
+           strncasecmp(s, "rijndael-cbc", 12) == 0;
+}
+
+static bool is_weak_mac(const char *s)
+{
+    if (!s) return false;
+    return strncasecmp(s, "hmac-md5", 8) == 0 ||
+           strcasecmp(s, "hmac-sha1") == 0 ||
+           strcasecmp(s, "hmac-sha1-96") == 0 ||
+           strncasecmp(s, "hmac-ripemd160", 14) == 0;
+}
+
+static void audit_negotiated_crypto(LIBSSH2_SESSION *session)
+{
+    const char *kex   = libssh2_session_methods(session, LIBSSH2_METHOD_KEX);
+    const char *hk    = libssh2_session_methods(session, LIBSSH2_METHOD_HOSTKEY);
+    const char *c_cs  = libssh2_session_methods(session, LIBSSH2_METHOD_CRYPT_CS);
+    const char *c_sc  = libssh2_session_methods(session, LIBSSH2_METHOD_CRYPT_SC);
+    const char *m_cs  = libssh2_session_methods(session, LIBSSH2_METHOD_MAC_CS);
+    const char *m_sc  = libssh2_session_methods(session, LIBSSH2_METHOD_MAC_SC);
+
+    ESP_LOGI(TAG, "SSH negotiated: kex=%s hostkey=%s cipher=%s mac=%s",
+             kex ? kex : "?", hk ? hk : "?", c_cs ? c_cs : "?", m_cs ? m_cs : "?");
+
+    char weak[220];
+    size_t wlen = 0;
+    weak[0] = '\0';
+
+    if (is_weak_kex(kex)) {
+        wlen += (size_t)snprintf(weak + wlen, sizeof(weak) - wlen, "%skex=%s", wlen ? ", " : "", kex);
+    }
+    if (is_weak_hostkey(hk)) {
+        wlen += (size_t)snprintf(weak + wlen, sizeof(weak) - wlen, "%shostkey=%s", wlen ? ", " : "", hk);
+    }
+    const char *wc = is_weak_cipher(c_cs) ? c_cs : (is_weak_cipher(c_sc) ? c_sc : NULL);
+    if (wc) {
+        wlen += (size_t)snprintf(weak + wlen, sizeof(weak) - wlen, "%scipher=%s", wlen ? ", " : "", wc);
+    }
+    const char *wm = is_weak_mac(m_cs) ? m_cs : (is_weak_mac(m_sc) ? m_sc : NULL);
+    if (wm) {
+        wlen += (size_t)snprintf(weak + wlen, sizeof(weak) - wlen, "%smac=%s", wlen ? ", " : "", wm);
+    }
+
+    if (wlen > 0) {
+        /* OpenSSH / PuTTY style non-blocking warning in terminal + floating toast */
+        char msg[320];
+        snprintf(msg, sizeof(msg),
+                 "\x1b[33mWARNING: Legacy/weak SSH algorithm negotiated (%s) - connection is less secure.\x1b[0m\r\n",
+                 weak);
+        ssh_rx_str(msg);
+        ESP_LOGW(TAG, "Weak SSH crypto negotiated: %s", weak);
+        ssh_queue_toast("Warning: legacy SSH crypto");
+    }
 }
 
 /* ==================== TX COMMAND HISTORY (OH-MY-ZSH PREFIX MATCH) ==================== */
@@ -678,12 +1592,21 @@ static void ssh_worker_task(void *arg)
     session = libssh2_session_init();
     if (!session) { ssh_rx_str("Session init failed\r\n"); goto cleanup; }
 
+    configure_all_ssh_methods(session);
     libssh2_session_set_timeout(session, (long)timeout_s * 1000L);
     libssh2_session_set_blocking(session, 1);
-    if (libssh2_session_handshake(session, sock) != 0) {
-        ssh_rx_str("SSH handshake failed\r\n");
+    int hs_rc = libssh2_session_handshake(session, sock);
+    if (hs_rc != 0) {
+        char *emsg = NULL;
+        libssh2_session_last_error(session, &emsg, NULL, 0);
+        char ebuf[160];
+        snprintf(ebuf, sizeof(ebuf), "SSH handshake failed (%d: %.80s)\r\n", hs_rc, emsg ? emsg : "unknown");
+        ssh_rx_str(ebuf);
+        ESP_LOGW(TAG, "SSH handshake failed rc=%d (%s)", hs_rc, emsg ? emsg : "");
         goto cleanup;
     }
+
+    audit_negotiated_crypto(session);
 
     char priv_path[96] = {0}, pub_path[96] = {0};
     bool has_key = g3k_ssh_key_find_pair(priv_path, sizeof(priv_path), pub_path, sizeof(pub_path));
@@ -723,7 +1646,6 @@ static void ssh_worker_task(void *arg)
         char pmsg[140];
         snprintf(pmsg, sizeof(pmsg), "%.31s@%.63s's password: ", user, s_active_prof.host);
         ssh_rx_str(pmsg);
-
         if (!wait_for_prompt(SSH_PROMPT_PASS, pass, sizeof(pass))) {
             goto cleanup;
         }
@@ -744,7 +1666,7 @@ static void ssh_worker_task(void *arg)
     channel = libssh2_channel_open_session(session);
     if (!channel) { ssh_rx_str("Channel open failed\r\n"); goto cleanup; }
 
-    static const char *const k_terms[3] = { "dumb", "vt100", "xterm" };
+    static const char *const k_terms[3] = { "dumb", "vt100", "xterm-256color" };
     const char *term_s = k_terms[term_idx < 3 ? term_idx : 1];
     int pty_cols = s_vis_cols > 20 ? (int)s_vis_cols : 80;
     int pty_rows = s_vis_rows > 4  ? (int)s_vis_rows : 24;
@@ -761,9 +1683,16 @@ static void ssh_worker_task(void *arg)
     libssh2_session_set_blocking(session, 0);
     s_connected = true;
 
-    uint8_t raw[512];
+    uint8_t raw[1024];
     TickType_t last_ka = xTaskGetTickCount();
     while (s_running) {
+        if (s_winch_pending) {
+            s_winch_pending = false;
+            int wc = s_vis_cols > 20 ? (int)s_vis_cols : 80;
+            int wr = s_vis_rows > 4  ? (int)s_vis_rows : 24;
+            libssh2_channel_request_pty_size_ex(channel, wc, wr, 0, 0);
+        }
+
         ssize_t n = libssh2_channel_read(channel, (char *)raw, sizeof(raw));
         if (n > 0) {
             ssh_rx_append(raw, (size_t)n);
@@ -810,7 +1739,7 @@ cleanup:
         s_active_sock = -1;
         close(sock);
     }
-    ssh_rx_str("\r\n[Disconnected - press Enter to reconnect]\r\n");
+    ssh_rx_str("\x1b[?1049l\x1b[0m\r\n[Disconnected - press Enter to reconnect]\r\n");
     ESP_LOGI(TAG, "SSH worker exited");
     s_worker_alive = false;
     vTaskDelete(NULL);
@@ -851,16 +1780,16 @@ static void update_chrome(bool force)
 static void start_session(void)
 {
     if (s_running || s_worker_alive || !s_has_prof || !s_active_prof.host[0]) return;
-    s_rx_len = 0;
-    s_tx_len = 0;
-    s_rx_esc_state = 0;
-    s_csi_param    = 0;
+    s_rx_len       = 0;
+    s_tx_len       = 0;
+    s_esc_state    = 0;
+    s_utf8_rem     = 0;
     s_running      = true;
     s_last_hdr_st  = -1;
     s_last_prompt  = (ssh_prompt_t)-1;
     update_chrome(true);
 
-    if (xTaskCreate(ssh_worker_task, "g3k_ssh", 16384, NULL, 5, NULL) != pdTRUE) {
+    if (xTaskCreate(ssh_worker_task, "g3k_ssh", 20480, NULL, 5, NULL) != pdTRUE) {
         s_running = false;
         ui_shell_toast("Task error");
         update_chrome(true);
@@ -936,7 +1865,7 @@ static void on_send_line(lv_event_t *e)
     int n = snprintf(line, sizeof(line), "%s\r", txt);
     if (n > 0 && ssh_tx_queue(line, (size_t)n)) {
         hal_audio_play(HAL_SFX_NAV);
-        s_follow_tail = true;
+        s_scroll_off = 0;
         lv_textarea_set_text(s_tx_ta, "");
     } else if (!s_connected) {
         hal_audio_play(HAL_SFX_ERROR);
@@ -952,7 +1881,7 @@ static void send_live_bytes(const uint8_t *data, size_t len)
         ui_shell_toast("Not connected");
         return;
     }
-    s_follow_tail = true;
+    s_scroll_off = 0;
 }
 
 static void ssh_live_commit_cb(const char *utf8, void *ctx)
@@ -972,7 +1901,17 @@ static bool ssh_live_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     bool gui   = (mod & (HAL_MOD_LGUI   | HAL_MOD_RGUI))   != 0;
     bool shift = (mod & (HAL_MOD_LSHIFT | HAL_MOD_RSHIFT)) != 0;
 
-    if (alt || gui) return false;
+    if (gui) return false;
+
+    /* Alt + printable -> ESC + char (Meta key for TUI / emacs / readline) */
+    if (alt) {
+        if (lv_key >= 0x20 && lv_key <= 0x7E) {
+            uint8_t seq[2] = { 0x1B, (uint8_t)lv_key };
+            send_live_bytes(seq, 2);
+            return true;
+        }
+        return false;
+    }
 
     /* Ctrl+A .. Ctrl+Z -> 0x01 .. 0x1A */
     if (ctrl && lv_key >= 0x01 && lv_key <= 0x1A) {
@@ -996,9 +1935,13 @@ static bool ssh_live_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         send_live_bytes(&b, 1);
         return true;
     }
-    if (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV) {
+    if (lv_key == LV_KEY_NEXT) {
         uint8_t b = 0x09;
         send_live_bytes(&b, 1);
+        return true;
+    }
+    if (lv_key == LV_KEY_PREV) {
+        send_live_bytes((const uint8_t *)"\x1b[Z", 3); /* Shift+Tab BackTab */
         return true;
     }
     if (lv_key == LV_KEY_ESC) {
@@ -1007,7 +1950,7 @@ static bool ssh_live_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         return true;
     }
 
-    /* Shift + PgUp/PgDn scrolls local scrollback; plain arrows/PgUp/PgDn send VT100 sequences */
+    /* Shift + PgUp/PgDn scrolls local scrollback */
     if (shift && (hid == 0x4B || lv_key == HAL_KEY_PGUP)) { term_scroll_by(-(s_vis_rows - 2)); return true; }
     if (shift && (hid == 0x4E || lv_key == HAL_KEY_PGDN)) { term_scroll_by(+(s_vis_rows - 2)); return true; }
 
@@ -1015,10 +1958,10 @@ static bool ssh_live_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     if (hid == 0x4B || lv_key == HAL_KEY_PGUP)      seq = "\x1b[5~";
     else if (hid == 0x4E || lv_key == HAL_KEY_PGDN) seq = "\x1b[6~";
     else switch (lv_key) {
-    case LV_KEY_UP:    seq = "\x1b[A";  break;
-    case LV_KEY_DOWN:  seq = "\x1b[B";  break;
-    case LV_KEY_RIGHT: seq = "\x1b[C";  break;
-    case LV_KEY_LEFT:  seq = "\x1b[D";  break;
+    case LV_KEY_UP:    seq = s_app_cursor ? "\x1bOA" : "\x1b[A"; break;
+    case LV_KEY_DOWN:  seq = s_app_cursor ? "\x1bOB" : "\x1b[B"; break;
+    case LV_KEY_RIGHT: seq = s_app_cursor ? "\x1bOC" : "\x1b[C"; break;
+    case LV_KEY_LEFT:  seq = s_app_cursor ? "\x1bOD" : "\x1b[D"; break;
     case LV_KEY_HOME:  seq = "\x1b[H";  break;
     case LV_KEY_END:   seq = "\x1b[F";  break;
     case LV_KEY_DEL:   seq = "\x1b[3~"; break;
@@ -1254,11 +2197,16 @@ static void ssh_poll_cb(lv_timer_t *t)
     (void)t;
     update_chrome(false);
     sync_input_mode_ui(false);
-    if (!s_io_mtx || !s_lines) return;
+    if (!s_io_mtx || !s_main_scr) return;
 
-    uint8_t local[1024];
+    char toast_local[96] = {0};
+    uint8_t local[4096];
     size_t n = 0;
     if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
+        if (s_has_toast) {
+            snprintf(toast_local, sizeof(toast_local), "%s", s_pending_toast);
+            s_has_toast = false;
+        }
         if (s_rx_len > 0) {
             n = s_rx_len > sizeof(local) ? sizeof(local) : s_rx_len;
             memcpy(local, s_rx_buf, n);
@@ -1266,6 +2214,9 @@ static void ssh_poll_cb(lv_timer_t *t)
             s_rx_len -= n;
         }
         xSemaphoreGive(s_io_mtx);
+    }
+    if (toast_local[0]) {
+        ui_shell_toast(toast_local);
     }
     if (n > 0) {
         term_feed_bytes(local, n);
@@ -1278,19 +2229,26 @@ void app_ssh_create(lv_obj_t *parent)
     const g3k_fonts_t *f = g3k_fonts_get();
     if (!s_io_mtx)     s_io_mtx     = xSemaphoreCreateMutex();
     if (!s_prompt_sem) s_prompt_sem = xSemaphoreCreateBinary();
-    s_rx_len       = 0;
-    s_tx_len       = 0;
-    s_rx_esc_state = 0;
-    s_csi_param    = 0;
-    s_has_prof     = false;
-    s_last_hdr_st  = -1;
-    s_prompt_mode  = SSH_PROMPT_NONE;
-    s_last_prompt  = (ssh_prompt_t)-1;
+    s_rx_len        = 0;
+    s_tx_len        = 0;
+    s_esc_state     = 0;
+    s_utf8_rem      = 0;
+    s_has_prof      = false;
+    s_has_toast     = false;
+    s_winch_pending = false;
+    s_last_hdr_st   = -1;
+    s_prompt_mode   = SSH_PROMPT_NONE;
+    s_last_prompt   = (ssh_prompt_t)-1;
     memset(&s_active_prof, 0, sizeof(s_active_prof));
 
-    if (!s_lines) {
-        s_lines = heap_caps_calloc(TERM_MAX_LINES, sizeof(term_line_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_lines) s_lines = calloc(TERM_MAX_LINES, sizeof(term_line_t));
+    if (!s_scroll_buf) {
+        s_scroll_buf = heap_caps_calloc(TERM_SCROLL_MAX, sizeof(vt_row_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!s_main_scr) {
+        s_main_scr = heap_caps_calloc(TERM_MAX_VIS_ROWS, sizeof(vt_row_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!s_alt_scr) {
+        s_alt_scr = heap_caps_calloc(TERM_MAX_VIS_ROWS, sizeof(vt_row_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     hist_ensure_loaded();
     s_hist_browsing = false;
@@ -1316,10 +2274,16 @@ void app_ssh_create(lv_obj_t *parent)
     s_row_h = (lh > 0 ? lh : 18) + 4;
     int32_t gw = lv_font_get_glyph_width(f->mono_sm, 'M', 0);
     if (gw < 7) gw = 10;
-    int32_t cols = (G3K_SCREEN_W - 28) / gw;
+    s_cell_w = gw;
+    int32_t cols = (G3K_SCREEN_W - 28) / s_cell_w;
     if (cols < 40) cols = 40;
-    if (cols >= TERM_LINE_COLS) cols = TERM_LINE_COLS - 1;
-    s_vis_cols = (uint16_t)cols;
+    if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
+    s_vis_cols = cols;
+
+    int32_t init_rows = (G3K_CONTENT_H - (tx_bar_should_show() ? 42 : 0) - 14) / s_row_h;
+    if (init_rows < 4) init_rows = 4;
+    if (init_rows > TERM_MAX_VIS_ROWS) init_rows = TERM_MAX_VIS_ROWS;
+    s_vis_rows = init_rows;
 
     term_clear_all();
 
@@ -1329,7 +2293,7 @@ void app_ssh_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(root, 0, 0);
 
-    /* Zero-textarea fixed-row-pool terminal canvas */
+    /* Zero-textarea fixed-row-pool VT100/ANSI terminal canvas */
     s_term_pane = lv_obj_create(root);
     lv_obj_set_size(s_term_pane, LV_PCT(100), LV_PCT(100));
     lv_obj_set_flex_grow(s_term_pane, 1);
@@ -1345,17 +2309,44 @@ void app_ssh_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_term_pane, on_term_touch, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_term_pane, on_term_touch, LV_EVENT_PRESS_LOST, NULL);
 
+    /* Background highlight strips (for reverse-video / colored selection bars) */
     for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
-        lv_obj_t *rl = lv_label_create(s_term_pane);
-        lv_label_set_text(rl, "");
-        lv_label_set_long_mode(rl, LV_LABEL_LONG_CLIP);
-        lv_obj_set_size(rl, G3K_SCREEN_W - 28, s_row_h);
-        lv_obj_set_pos(rl, 14, 8 + i * s_row_h);
-        lv_obj_set_style_text_font(rl, f->mono_sm, 0);
-        lv_obj_set_style_text_color(rl, G3K_COL_TERM_FG, 0);
-        lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
-        s_row_lbl[i] = rl;
+        lv_obj_t *bg = lv_obj_create(s_term_pane);
+        lv_obj_remove_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(bg, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_opa(bg, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bg, 0, 0);
+        lv_obj_set_style_radius(bg, 0, 0);
+        lv_obj_set_style_pad_all(bg, 0, 0);
+        lv_obj_add_flag(bg, LV_OBJ_FLAG_HIDDEN);
+        s_row_bg[i] = bg;
     }
+
+    /* Per-row spangroups (supports ANSI 16/256/TrueColor + bold/dim/underline/reverse) */
+    for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
+        lv_obj_t *sg = lv_spangroup_create(s_term_pane);
+        lv_spangroup_set_mode(sg, LV_SPAN_MODE_FIXED);
+        lv_spangroup_set_overflow(sg, LV_SPAN_OVERFLOW_CLIP);
+        lv_spangroup_set_max_lines(sg, 1);
+        lv_obj_set_size(sg, G3K_SCREEN_W - 28, s_row_h);
+        lv_obj_set_pos(sg, 14, 8 + i * s_row_h);
+        lv_obj_set_style_text_font(sg, f->mono_sm, 0);
+        lv_obj_set_style_text_color(sg, G3K_COL_TERM_FG, 0);
+        lv_obj_set_style_bg_opa(sg, LV_OPA_TRANSP, 0);
+        lv_obj_remove_flag(sg, LV_OBJ_FLAG_CLICKABLE);
+        s_row_span[i] = sg;
+    }
+
+    /* Crisp underline cursor indicator */
+    s_cursor_obj = lv_obj_create(s_term_pane);
+    lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(s_cursor_obj, G3K_COL_TERM_FG, 0);
+    lv_obj_set_style_bg_opa(s_cursor_obj, LV_OPA_80, 0);
+    lv_obj_set_style_border_width(s_cursor_obj, 0, 0);
+    lv_obj_set_style_radius(s_cursor_obj, 0, 0);
+    lv_obj_set_style_pad_all(s_cursor_obj, 0, 0);
+    lv_obj_set_size(s_cursor_obj, s_cell_w, 2);
 
     /* Line-compose & Auth-prompt strip (hidden in Live mode once authenticated) */
     s_tx_bar = g3k_ui_pane(root, G3K_COL_SURFACE);
@@ -1412,16 +2403,23 @@ void app_ssh_destroy(void)
     if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
         s_rx_len = 0;
         s_tx_len = 0;
+        s_has_toast = false;
         memset(s_prompt_reply, 0, sizeof(s_prompt_reply));
         s_prompt_mode = SSH_PROMPT_NONE;
         xSemaphoreGive(s_io_mtx);
     }
-    free(s_lines);
-    s_lines = NULL;
-    for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) s_row_lbl[i] = NULL;
-    s_has_prof    = false;
-    s_last_hdr_st = -1;
-    s_last_prompt = (ssh_prompt_t)-1;
+    free(s_scroll_buf); s_scroll_buf = NULL;
+    free(s_main_scr);   s_main_scr   = NULL;
+    free(s_alt_scr);    s_alt_scr    = NULL;
+    for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
+        s_row_span[i] = NULL;
+        s_row_bg[i]   = NULL;
+    }
+    s_cursor_obj    = NULL;
+    s_has_prof      = false;
+    s_winch_pending = false;
+    s_last_hdr_st   = -1;
+    s_last_prompt   = (ssh_prompt_t)-1;
     memset(&s_active_prof, 0, sizeof(s_active_prof));
     s_term_pane = s_tx_bar = s_ps_lbl = s_tx_ta = NULL;
     ui_shell_set_top_title(NULL, NULL);

@@ -2,6 +2,7 @@
 #include "hal/hal_input.h"
 #include "ui/ui_shell.h"
 #include "apps/app_video.h"
+#include "apps/app_ssh.h"
 #include "core/sys_state.h"
 #include "core/ssh_key.h"
 #include "mbedtls/pk.h"
@@ -183,6 +184,16 @@ static void handle_serial_cmd(const char *line)
                    (unsigned)i, st->streams[i].name, st->streams[i].url, (unsigned)st->streams[i].codec);
         }
         g3k_state_unlock();
+    } else if (strncasecmp(line, "ssh ", 4) == 0) {
+        int idx = atoi(line + 4);
+        if (bsp_display_lock(1000)) {
+            app_ssh_set_next_launch(idx);
+            ui_shell_open_app(G3K_APP_SSH);
+            bsp_display_unlock();
+            printf("@OK ssh=%d\n", idx);
+        } else {
+            printf("@ERR lvgl_locked\n");
+        }
     } else if (strncasecmp(line, "stream ", 7) == 0) {
         int idx = atoi(line + 7);
         if (bsp_display_lock(1000)) {

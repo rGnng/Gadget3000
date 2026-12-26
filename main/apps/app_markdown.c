@@ -1114,20 +1114,6 @@ static void ctx_del_row(void *ud) { (void)ud; if (s_rows > 1) { s_rows--; if (s_
 static void ctx_add_col(void *ud) { (void)ud; if (s_cols < MAX_TBL_COLS) { s_cols++; mark_dirty(); refresh_table_widget(); } }
 static void ctx_del_col(void *ud) { (void)ud; if (s_cols > 1) { s_cols--; if (s_sel_c >= s_cols) s_sel_c = s_cols - 1; mark_dirty(); refresh_table_widget(); } }
 
-static void ctx_upload(void *ud)
-{
-    (void)ud;
-    if (s_is_new_file || !s_cur_fname[0]) {
-        open_fn_dialog(true, false);
-        return;
-    }
-    if (write_current_file()) {
-        g3k_nextcloud_upload_file_async(s_cur_path);
-        ui_shell_toast("Uploading...");
-    }
-    restore_editor_focus();
-}
-
 static void open_md_ctx(void)
 {
     if (s_mode == MD_MODE_TEXT) {
@@ -1141,7 +1127,6 @@ static void open_md_ctx(void)
             { "Markdown Render",     ren ? "On" : "Off", ctx_toggle_render,    NULL },
             { "Open File",           "",                 open_file_picker_ctx, NULL },
             { "New Document",        "",                 ctx_new,              NULL },
-            { "Upload to Nextcloud", "DAV",              ctx_upload,           NULL },
         };
         ui_shell_open_ctx("MARKDOWN", items, sizeof(items) / sizeof(items[0]));
     } else {
@@ -1155,7 +1140,6 @@ static void open_md_ctx(void)
             { "Delete Row",          "-R",               ctx_del_row,          NULL },
             { "Add Column",          "+C",               ctx_add_col,          NULL },
             { "Delete Column",       "-C",               ctx_del_col,          NULL },
-            { "Upload to Nextcloud", "DAV",              ctx_upload,           NULL },
         };
         ui_shell_open_ctx("SHEET", items, sizeof(items) / sizeof(items[0]));
     }

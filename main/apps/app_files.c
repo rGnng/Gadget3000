@@ -309,21 +309,6 @@ static void do_open_selected(void)
     }
 }
 
-static void do_upload_nc(void)
-{
-    if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count ||
-        s_entries[s_selected].is_dir || s_entries[s_selected].is_up) {
-        ui_shell_toast("Select a file");
-        return;
-    }
-    char full[FM_PATH_MAX];
-    selected_full_path(full, sizeof(full));
-    if (full[0]) {
-        g3k_nextcloud_upload_file_async(full);
-        ui_shell_toast("Uploading...");
-    }
-}
-
 /* ==================== RECURSIVE SAFE DELETE ==================== */
 static int delete_recursive(const char *path, int depth)
 {
@@ -702,7 +687,6 @@ static void ctx_open(void *ud)    { (void)ud; do_open_selected(); }
 static void ctx_mkdir(void *ud)   { (void)ud; open_text_modal(FM_MODAL_MKDIR); }
 static void ctx_rename(void *ud)  { (void)ud; open_text_modal(FM_MODAL_RENAME); }
 static void ctx_delete(void *ud)  { (void)ud; open_delete_modal(); }
-static void ctx_upload(void *ud)  { (void)ud; do_upload_nc(); }
 static void ctx_scope(void *ud)   { (void)ud; toggle_scope(); }
 static void ctx_refresh(void *ud) { (void)ud; save_current_cursor(); refresh_dir(mem_lookup(s_cwd)); render_preview(); }
 
@@ -713,7 +697,6 @@ static void open_files_ctx(void)
         { "New Folder",          "N",     ctx_mkdir,   NULL, NULL },
         { "Rename",              "R",     ctx_rename,  NULL, NULL },
         { "Delete",              "Del",   ctx_delete,  NULL, NULL },
-        { "Upload to Nextcloud", "DAV",   ctx_upload,  NULL, NULL },
         { s_root_mode ? "Back to /Gadget3000" : "Switch to / SD Root", "/", ctx_scope, NULL, NULL },
         { "Refresh",             "",      ctx_refresh, NULL, NULL },
     };

@@ -1,0 +1,28 @@
+# Gadget3000
+
+Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP32-P4` + `ESP32-C6`, 1280×720 MIPI-DSI, 16 MB Flash, 32 MB PSRAM), built with **ESP-IDF v5.5.6** and **LVGL 9.6.1**.
+
+## Implemented Features
+
+- **Markdown & Tables**: Live Markdown editor + spreadsheet/table editor with offline Chinese IME (Pinyin / Wubi86) and 9 recent files (`1`–`9`).
+- **Serial Console**: Dedicated USB Serial (CDC-ACM / CH34x / CP210x / FTDI) and BLE Serial (`FFE1` / `FFF6` / Nordic NUS), Line (with Zsh-style history prefix search) & Live (minicom) modes, real-time timestamped session logging.
+- **Secure Shell (SSH)**: VT100/dumb/xterm client with password & SD-card SSH key auth, Line & Live modes, reorderable host list (`Ctrl+[/]`).
+- **UVC Capture**: USB Video Class camera viewer with fullscreen and JPEG snapshot capture to `/sdcard/Gadget3000/dcim`.
+- **File Manager**: 2-column browser defaulting to `/sdcard/Gadget3000` (with `/` toggle to SD root), text/image preview, file ops.
+- **Media Streaming**: Low-latency MJPEG / JPEG / H.264 stream viewer with PPA acceleration, fullscreen, snapshot, and reorderable streams (`Ctrl+[/]`).
+- **Nextcloud Sync**: Background automatic WebDAV sync for `/sdcard/Gadget3000` (with manual sync and status indicator).
+- **Peripherals & Power**: USB HID keyboard/mouse, Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding + Air Mouse), auto-dim (monochrome darkened), auto-sleep, and auto turn-off.
+
+## Roadmap / Planned Features
+
+- [ ] **APRS** (Automatic Packet Reporting System)
+  - 1200 baud Bell 202 AFSK / AX.25 packet decode & encode (via 3.5mm audio jack / ES8388 or external TNC / KISS over USB/BLE Serial), APRS-IS over Wi-Fi, station list / messages / beacon log.
+- [ ] **POCSAG** (Pager Protocol)
+  - 512 / 1200 / 2400 bps POCSAG numeric & alphanumeric message decoding/encoding (via Sub-GHz RF module on Ext.Port1 such as CC1101/SX1278/Si4463, discriminator audio, or RTL-SDR/USB serial), RIC filter & message archive.
+
+## Build & Deploy
+
+```bash
+idf.py build
+python tools/deploy_tab5.py -p /dev/cu.usbmodem*
+```

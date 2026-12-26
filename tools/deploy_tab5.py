@@ -379,10 +379,6 @@ def deploy_serial(port, baud, bin_path, no_reset=False, via_sd=False, delete_onl
                 check=True,
                 env=env,
             )
-            subprocess.run(
-                [sys.executable, "-m", "esptool", "--port", port, "--after", "hard_reset", "run"],
-                check=True,
-            )
         else:
             subprocess.run(
                 [sys.executable, "-m", "esptool", "--port", port, "--after", "hard_reset", "run"],

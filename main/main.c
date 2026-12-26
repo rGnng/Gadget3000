@@ -60,6 +60,7 @@ void app_main(void)
     if (hal_sdcard_mount() == ESP_OK) {
         g3k_state_load_sd();
     }
+    hal_sdcard_start_monitor();
 
     /* 3. Tab5 I2C + Display (mpdtab5 full-screen PSRAM double buffer + 32KB PSRAM LVGL stack + PPA rotation) */
     ESP_ERROR_CHECK(bsp_i2c_init());

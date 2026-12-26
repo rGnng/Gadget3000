@@ -672,9 +672,10 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
         s_ctx_idx   = 0;
     }
 
+    bool is_fs = (s_keybar && lv_obj_has_flag(s_keybar, LV_OBJ_FLAG_HIDDEN));
     s_ctx_scrim = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(s_ctx_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
-    lv_obj_align(s_ctx_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(s_ctx_scrim, G3K_SCREEN_W, is_fs ? G3K_SCREEN_H : G3K_CONTENT_H);
+    lv_obj_align(s_ctx_scrim, LV_ALIGN_TOP_LEFT, 0, is_fs ? 0 : G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_ctx_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_ctx_scrim, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(s_ctx_scrim, LV_OPA_70, 0);
@@ -719,7 +720,7 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
         return;
     }
 
-    /* Dual-Tab bar ONLY when both App & Settings exist (no redundant bar on Settings-only, no 'Esc Close' clutter) */
+    /* Title bar: Dual-Tab when App+Settings, clean "SETTINGS" bar when Settings-only */
     if (mode == CTX_MODE_DUAL) {
         lv_obj_t *tbar = lv_obj_create(box);
         lv_obj_remove_flag(tbar, LV_OBJ_FLAG_SCROLLABLE);
@@ -748,6 +749,8 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
         lv_obj_set_flex_flow(s_ctx_app_pane, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(s_ctx_app_pane, 0, 0);
         s_ctx_list = s_ctx_app_pane;
+    } else {
+        g3k_ui_pane_hdr(box, "SETTINGS", "", NULL);
     }
 
     /* 2-column Settings pane */

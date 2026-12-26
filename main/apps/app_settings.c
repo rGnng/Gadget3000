@@ -76,6 +76,7 @@ static hal_bt_device_t s_bt_devs[HAL_BT_MAX_DEVICES];
 static size_t          s_bt_dev_n        = 0;
 static bool            s_bt_was_scanning = false;
 static bool            s_last_hp_state   = false;
+static bool            s_last_sd_mounted = false;
 static char            s_pending_ssid[64];
 
 static lv_obj_t        *s_edit_scrim = NULL;
@@ -102,9 +103,9 @@ static int item_count(settings_tab_t tab)
     case SET_TAB_DATETIME:  return 6;
     case SET_TAB_DISPLAY:   return 3;
     case SET_TAB_SOUND:     return 3;
-    case SET_TAB_USBC:      return 2;
+    case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
-    case SET_TAB_SDCARD:    return 2;
+    case SET_TAB_SDCARD:    return 1;
     case SET_TAB_NEXTCLOUD: return 6;
     case SET_TAB_BLUETOOTH: return 3 + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
@@ -121,7 +122,6 @@ static bool item_is_adjustable(settings_tab_t tab, int idx)
     case SET_TAB_SOUND:     return idx <= 1;
     case SET_TAB_USBC:      return idx == 0;
     case SET_TAB_LANGUAGE:  return idx == 1;
-    case SET_TAB_SDCARD:    return idx == 0;
     case SET_TAB_BLUETOOTH: return idx == 0;
     default:                return false;
     }
@@ -406,7 +406,10 @@ static void toggle_ime_scheme(void)
 
 static void reload_sd_config(void)
 {
-    if (!hal_sdcard_is_mounted()) { ui_shell_toast("No SD card"); return; }
+    if (!hal_sdcard_is_mounted() && hal_sdcard_mount() != ESP_OK) {
+        ui_shell_toast("No SD card");
+        return;
+    }
     if (g3k_state_load_sd() != ESP_OK) { ui_shell_toast("Load failed"); return; }
 
     g3k_state_lock();
@@ -421,22 +424,6 @@ static void reload_sd_config(void)
     g3k_theme_set((g3k_theme_id_t)st.theme);
     ui_shell_refresh_fonts();
     ui_shell_toast("Reloaded");
-}
-
-static void toggle_sd_mount(void)
-{
-    if (hal_sdcard_is_mounted()) {
-        hal_sdcard_unmount();
-        ui_shell_toast("Unmounted");
-    } else {
-        if (hal_sdcard_mount() == ESP_OK) {
-            g3k_state_load_sd();
-            ui_shell_toast("Mounted");
-        } else {
-            ui_shell_toast("Mount failed");
-        }
-    }
-    render_panel();
 }
 
 static void toggle_bluetooth(void)
@@ -704,8 +691,8 @@ static void open_edit_modal(set_edit_field_t field)
     const g3k_fonts_t *f = g3k_fonts_get();
 
     s_edit_scrim = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(s_edit_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
-    lv_obj_align(s_edit_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(s_edit_scrim, G3K_SCREEN_W, G3K_CONTENT_H);
+    lv_obj_align(s_edit_scrim, LV_ALIGN_TOP_LEFT, 0, G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_edit_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_edit_scrim, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(s_edit_scrim, LV_OPA_60, 0);
@@ -817,14 +804,12 @@ static void activate_item(int idx)
         break;
     case SET_TAB_USBC:
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_usbc_mode(); }
-        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); esp_restart(); }
         break;
     case SET_TAB_LANGUAGE:
         if (idx == 1)      { hal_audio_play(HAL_SFX_CONFIRM); toggle_ime_scheme(); }
         break;
     case SET_TAB_SDCARD:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); toggle_sd_mount(); }
-        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); reload_sd_config(); }
+        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); reload_sd_config(); }
         break;
     case SET_TAB_NEXTCLOUD:
         if (idx == 0)      { open_edit_modal(EDIT_NC_URL); }
@@ -886,9 +871,6 @@ static bool adjust_item(int delta)
         break;
     case SET_TAB_LANGUAGE:
         if (s_idx == 1) { hal_audio_play(HAL_SFX_NAV); toggle_ime_scheme(); return true; }
-        break;
-    case SET_TAB_SDCARD:
-        if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_sd_mount(); return true; }
         break;
     case SET_TAB_BLUETOOTH:
         if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_bluetooth(); return true; }
@@ -1058,7 +1040,6 @@ static void render_panel(void)
         make_opt_row(s_body, "USB-C Mode",
                      umode == G3K_USBC_OTG_HOST ? "OTG Host" : "Serial/JTAG",
                      foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Reboot", "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
 
         int total = g3k_state_periph_total_count(&periph);
         if (total == 0) {
@@ -1090,9 +1071,11 @@ static void render_panel(void)
         g3k_state_lock();
         g3k_sdcard_state_t sd = g3k_state_get()->sdcard;
         g3k_state_unlock();
+        s_last_sd_mounted = sd.mounted;
 
-        make_opt_row(s_body, "SD Card",       sd.mounted ? "Mounted" : "Unmounted", foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Reload Config", "",                                   foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_opt_row(s_body, "Reload Config", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_info_row(s_body, "Status", sd.mounted ? "Mounted" : "Offline",
+                      sd.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, NULL);
 
         if (sd.mounted && sd.total_mb > 0) {
             uint64_t used = sd.total_mb > sd.free_mb ? (sd.total_mb - sd.free_mb) : 0;
@@ -1224,6 +1207,12 @@ static void settings_poll_cb(lv_timer_t *t)
         bool hp = hal_audio_headphones_connected();
         if (hp != s_last_hp_state) {
             s_last_hp_state = hp;
+            render_panel();
+        }
+    } else if (s_tab == SET_TAB_SDCARD) {
+        bool mnt = hal_sdcard_is_mounted();
+        if (mnt != s_last_sd_mounted) {
+            s_last_sd_mounted = mnt;
             render_panel();
         }
     } else if (s_tab == SET_TAB_NEXTCLOUD && s_live_nc_lbl) {

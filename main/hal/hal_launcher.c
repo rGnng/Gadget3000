@@ -238,9 +238,9 @@ static void handle_serial_cmd(const char *line)
         printf("@OK typed=%d\n", n);
     } else if (strncasecmp(line, "pwr ", 4) == 0) {
         const char *m = line + 4;
-        if (strcasecmp(m, "dim") == 0)        { hal_power_set_state(HAL_PWR_DIMMED); printf("@OK pwr=dim\n"); }
-        else if (strcasecmp(m, "sleep") == 0) { hal_power_set_state(HAL_PWR_SLEEP);  printf("@OK pwr=sleep\n"); }
-        else if (strcasecmp(m, "wake") == 0)  { hal_power_note_activity();           printf("@OK pwr=wake\n"); }
+        if (strcasecmp(m, "dim") == 0)        { hal_power_set_state(HAL_PWR_DIMMED); printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
+        else if (strcasecmp(m, "sleep") == 0) { hal_power_set_state(HAL_PWR_SLEEP);  printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
+        else if (strcasecmp(m, "wake") == 0)  { hal_power_note_activity();           printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
         else                                  { printf("@ERR pwr\n"); }
     } else if (strcasecmp(line, "reboot") == 0) {
         printf("@OK rebooting\n");

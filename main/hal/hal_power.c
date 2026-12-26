@@ -98,6 +98,7 @@ static int   s_chg_off_cnt   = 0;
 
 static volatile hal_pwr_state_t s_pwr_state      = HAL_PWR_AWAKE;
 static volatile int64_t         s_last_act_us    = 0;
+static volatile bool            s_idle_inhibited = false;
 static hal_pwr_state_cb_t       s_pwr_state_cb   = NULL;
 
 static void set_pwr_state(hal_pwr_state_t next)
@@ -130,6 +131,20 @@ void hal_power_set_state_cb(hal_pwr_state_cb_t cb)
     s_pwr_state_cb = cb;
 }
 
+void hal_power_set_idle_inhibit(bool inhibit)
+{
+    s_idle_inhibited = inhibit;
+    s_last_act_us = esp_timer_get_time();
+    if (inhibit && s_pwr_state != HAL_PWR_AWAKE) {
+        set_pwr_state(HAL_PWR_AWAKE);
+    }
+}
+
+bool hal_power_is_idle_inhibited(void)
+{
+    return s_idle_inhibited;
+}
+
 hal_pwr_state_t hal_power_get_state(void)
 {
     return s_pwr_state;
@@ -137,6 +152,7 @@ hal_pwr_state_t hal_power_get_state(void)
 
 void hal_power_set_state(hal_pwr_state_t state)
 {
+    if (s_idle_inhibited && state != HAL_PWR_AWAKE) return;
     if (state == HAL_PWR_AWAKE) s_last_act_us = esp_timer_get_time();
     set_pwr_state(state);
 }
@@ -189,6 +205,13 @@ void hal_power_shutdown(void)
 
 static void check_idle_power(void)
 {
+    if (s_idle_inhibited) {
+        s_last_act_us = esp_timer_get_time();
+        if (s_pwr_state != HAL_PWR_AWAKE) {
+            set_pwr_state(HAL_PWR_AWAKE);
+        }
+        return;
+    }
     if (s_last_act_us == 0) {
         s_last_act_us = esp_timer_get_time();
         return;

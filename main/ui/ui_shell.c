@@ -1211,6 +1211,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     }
     destroy_current_app();
     s_cur_app = app_id;
+    hal_power_set_idle_inhibit(s_cur_app != G3K_APP_LAUNCHER);
     update_breadcrumb(app_id);
 
     hal_input_set_intercept(shell_key_intercept, NULL);
@@ -1226,6 +1227,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     default:
         ui_launcher_create(s_content);
         s_cur_app = G3K_APP_LAUNCHER;
+        hal_power_set_idle_inhibit(false);
         break;
     }
 

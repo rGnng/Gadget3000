@@ -15,6 +15,7 @@
 #include "hal/hal_input.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_bt.h"
+#include "hal/hal_usb.h"
 #include "hal/hal_sdcard.h"
 #include "hal/hal_launcher.h"
 #include "app_config.h"
@@ -79,7 +80,7 @@ typedef enum {
     SUB_ACT_SSH_SET_TERM,
     SUB_ACT_SSH_SET_KA,
     SUB_ACT_SSH_SET_TO,
-    SUB_ACT_UVC_RES,
+    SUB_ACT_UVC_START,
     SUB_ACT_UVC_DCIM,
     SUB_ACT_FILES_DIR,
     SUB_ACT_VID_NEW,
@@ -327,12 +328,21 @@ static void build_sub_items(g3k_app_id_t app_id)
         break;
     }
 
-    case G3K_APP_UVC:
-        add_sub("CAPTURE", '1', "Start 640x480",  "MJPEG", SUB_ACT_UVC_RES,  0, NULL);
-        add_sub("CAPTURE", '2', "Start 800x600",  "MJPEG", SUB_ACT_UVC_RES,  1, NULL);
-        add_sub("CAPTURE", '3', "Start 1280x720", "MJPEG", SUB_ACT_UVC_RES,  2, NULL);
-        add_sub("FILE",    '4', "Open Photos",    "/Gadget3000/dcim", SUB_ACT_UVC_DCIM, 0, G3K_DIR_DCIM);
+    case G3K_APP_UVC: {
+        char uvc_r[24] = "Auto";
+        hal_usb_uvc_mode_t modes[HAL_USB_UVC_MAX_MODES];
+        size_t mn = hal_usb_uvc_get_modes(modes, HAL_USB_UVC_MAX_MODES);
+        if (mn > 0) {
+            size_t best = 0;
+            for (size_t i = 0; i < mn; i++) {
+                if (modes[i].width <= G3K_SCREEN_W && modes[i].height <= G3K_SCREEN_H) best = i;
+            }
+            snprintf(uvc_r, sizeof(uvc_r), "%ux%u", (unsigned)modes[best].width, (unsigned)modes[best].height);
+        }
+        add_sub("CAPTURE", '1', "Start Capture", uvc_r,               SUB_ACT_UVC_START, 0, NULL);
+        add_sub("FILE",    '2', "Open Photos",   "/Gadget3000/dcim",  SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
         break;
+    }
 
     case G3K_APP_FILES:
         add_sub("GADGET3000", '1', "Gadget3000", "/Gadget3000",       SUB_ACT_FILES_DIR, 0, G3K_DIR_ROOT);
@@ -1915,8 +1925,7 @@ static void execute_sub_item(int idx)
         app_ssh_set_next_launch(it->param);
         ui_shell_open_app(G3K_APP_SSH);
         break;
-    case SUB_ACT_UVC_RES:
-        app_uvc_set_next_res((uint32_t)it->param);
+    case SUB_ACT_UVC_START:
         ui_shell_open_app(G3K_APP_UVC);
         break;
     case SUB_ACT_VID_STREAM:

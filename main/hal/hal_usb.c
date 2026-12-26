@@ -490,17 +490,124 @@ void hal_usb_serial_set_rx_cb(hal_usb_serial_rx_cb_t cb, void *ctx)
 static uvc_host_stream_hdl_t s_uvc_stream = NULL;
 static volatile bool s_uvc_present = false;
 static volatile bool s_uvc_streaming = false;
+static volatile uint32_t s_uvc_gen = 0;
 static uint8_t s_uvc_dev_addr = 0;
 static uint8_t s_uvc_stream_idx = 0;
 static hal_usb_uvc_frame_cb_t s_uvc_frame_cb = NULL;
 static void *s_uvc_frame_ctx = NULL;
+static hal_usb_uvc_mode_t s_uvc_modes[HAL_USB_UVC_MAX_MODES];
+static size_t s_uvc_mode_cnt = 0;
+
+static uint8_t uvc_best_fps(const uvc_host_frame_info_t *fi)
+{
+    uint32_t best_le30 = 0;
+    uint32_t min_fps   = 0;
+
+    if (fi->interval_type > 0) {
+        size_t n = fi->interval_type;
+        if (n > CONFIG_UVC_INTERVAL_ARRAY_SIZE) n = CONFIG_UVC_INTERVAL_ARRAY_SIZE;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t iv = fi->interval[i];
+            if (iv == 0) continue;
+            uint32_t fps = (10000000U + iv / 2U) / iv;
+            if (fps == 0) fps = 1;
+            if (fps <= 30 && fps > best_le30) best_le30 = fps;
+            if (min_fps == 0 || fps < min_fps) min_fps = fps;
+        }
+    } else if (fi->interval_min > 0) {
+        uint32_t fmax = (10000000U + fi->interval_min / 2U) / fi->interval_min;
+        uint32_t fmin = fi->interval_max > 0 ? (10000000U + fi->interval_max / 2U) / fi->interval_max : fmax;
+        if (fmax >= 30 && fmin <= 30) best_le30 = 30;
+        else if (fmax < 30)           best_le30 = fmax;
+        else                          min_fps   = fmin;
+    }
+
+    if (best_le30 == 0 && fi->default_interval > 0) {
+        uint32_t dfps = (10000000U + fi->default_interval / 2U) / fi->default_interval;
+        if (dfps > 0 && dfps <= 60) best_le30 = dfps;
+    }
+    uint32_t out = best_le30 ? best_le30 : min_fps;
+    if (out > 60) out = 60;
+    return (uint8_t)out;
+}
+
+static int cmp_uvc_mode_asc(const void *a, const void *b)
+{
+    const hal_usb_uvc_mode_t *ma = (const hal_usb_uvc_mode_t *)a;
+    const hal_usb_uvc_mode_t *mb = (const hal_usb_uvc_mode_t *)b;
+    uint32_t aa = (uint32_t)ma->width * ma->height;
+    uint32_t ab = (uint32_t)mb->width * mb->height;
+    if (aa != ab) return (aa < ab) ? -1 : 1;
+    if (ma->width != mb->width) return (ma->width < mb->width) ? -1 : 1;
+    return (int)mb->fps - (int)ma->fps;
+}
+
+static void uvc_refresh_frame_list(uint8_t dev_addr, uint8_t stream_idx, size_t hint_num)
+{
+    size_t cap = hint_num > 0 ? hint_num : 32;
+    if (cap > 64) cap = 64;
+    uvc_host_frame_info_t *raw = calloc(cap, sizeof(uvc_host_frame_info_t));
+    if (!raw) return;
+
+    size_t got = cap;
+    esp_err_t err = uvc_host_get_frame_list(dev_addr, stream_idx,
+                                            (uvc_host_frame_info_t (*)[])raw, &got);
+    hal_usb_uvc_mode_t tmp[HAL_USB_UVC_MAX_MODES];
+    size_t cnt = 0;
+
+    if (err == ESP_OK && got > 0) {
+        /* First pass: MJPEG modes up to 1280x720 (native hardware JPEG decode) */
+        for (int pass = 0; pass < 2 && cnt == 0; pass++) {
+            uint16_t max_w = (pass == 0) ? 1280 : 1920;
+            uint16_t max_h = (pass == 0) ? 720  : 1080;
+            for (size_t i = 0; i < got; i++) {
+                if (raw[i].format != UVC_VS_FORMAT_MJPEG) continue;
+                if (raw[i].h_res == 0 || raw[i].v_res == 0) continue;
+                if (raw[i].h_res > max_w || raw[i].v_res > max_h) continue;
+                uint16_t w = (uint16_t)raw[i].h_res;
+                uint16_t h = (uint16_t)raw[i].v_res;
+                uint8_t fps = uvc_best_fps(&raw[i]);
+                bool dup = false;
+                for (size_t j = 0; j < cnt; j++) {
+                    if (tmp[j].width == w && tmp[j].height == h) {
+                        if (fps > tmp[j].fps) tmp[j].fps = fps;
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && cnt < HAL_USB_UVC_MAX_MODES) {
+                    tmp[cnt].width  = w;
+                    tmp[cnt].height = h;
+                    tmp[cnt].fps    = fps;
+                    cnt++;
+                }
+            }
+        }
+        if (cnt > 1) qsort(tmp, cnt, sizeof(tmp[0]), cmp_uvc_mode_asc);
+    }
+    free(raw);
+
+    g3k_state_lock();
+    s_uvc_mode_cnt = cnt;
+    if (cnt > 0) memcpy(s_uvc_modes, tmp, cnt * sizeof(tmp[0]));
+    g3k_state_unlock();
+
+    ESP_LOGI(TAG, "UVC enumerated %u MJPEG mode(s) (raw=%u, err=%s)",
+             (unsigned)cnt, (unsigned)got, esp_err_to_name(err));
+    for (size_t i = 0; i < cnt; i++) {
+        ESP_LOGI(TAG, "  UVC mode[%u]: %ux%u @ %ufps",
+                 (unsigned)i, (unsigned)tmp[i].width, (unsigned)tmp[i].height, (unsigned)tmp[i].fps);
+    }
+}
 
 static void uvc_driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
 {
     (void)user_ctx;
     if (event->type == UVC_HOST_DRIVER_EVENT_DEVICE_CONNECTED) {
-        s_uvc_dev_addr = event->device_connected.dev_addr;
+        s_uvc_dev_addr   = event->device_connected.dev_addr;
         s_uvc_stream_idx = event->device_connected.uvc_stream_index;
+        uvc_refresh_frame_list(s_uvc_dev_addr, s_uvc_stream_idx, event->device_connected.frame_info_num);
+        s_uvc_gen++;
         s_uvc_present = true;
         g3k_state_lock();
         g3k_state_get()->periph.uvc_count = 1;
@@ -518,11 +625,13 @@ static void uvc_stream_event_cb(const uvc_host_stream_event_data_t *event, void 
         ESP_LOGI(TAG, "UVC camera disconnected");
         s_uvc_streaming = false;
         s_uvc_present = false;
+        s_uvc_gen++;
         if (s_uvc_stream) {
             uvc_host_stream_close(s_uvc_stream);
             s_uvc_stream = NULL;
         }
         g3k_state_lock();
+        s_uvc_mode_cnt = 0;
         g3k_state_get()->periph.uvc_count = 0;
         g3k_state_update_periph_mask(&g3k_state_get()->periph);
         g3k_state_unlock();
@@ -545,6 +654,16 @@ static bool uvc_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
 
 bool hal_usb_uvc_is_present(void)   { return s_uvc_present; }
 bool hal_usb_uvc_is_streaming(void) { return s_uvc_streaming; }
+uint32_t hal_usb_uvc_generation(void) { return s_uvc_gen; }
+
+size_t hal_usb_uvc_get_modes(hal_usb_uvc_mode_t *out, size_t max_count)
+{
+    g3k_state_lock();
+    size_t n = s_uvc_mode_cnt < max_count ? s_uvc_mode_cnt : max_count;
+    if (out && n > 0) memcpy(out, s_uvc_modes, n * sizeof(hal_usb_uvc_mode_t));
+    g3k_state_unlock();
+    return n;
+}
 
 esp_err_t hal_usb_uvc_start(uint16_t width, uint16_t height, uint8_t fps, hal_usb_uvc_frame_cb_t cb, void *ctx)
 {
@@ -571,7 +690,7 @@ esp_err_t hal_usb_uvc_start(uint16_t width, uint16_t height, uint8_t fps, hal_us
         },
         .advanced = {
             .number_of_frame_buffers = 3,
-            .frame_size = 160 * 1024,
+            .frame_size = 200 * 1024,
             .frame_heap_caps = MALLOC_CAP_SPIRAM,
             .number_of_urbs = 4,
             .urb_size = 16 * 1024,

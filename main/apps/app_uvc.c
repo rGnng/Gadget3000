@@ -68,19 +68,35 @@ static volatile bool     s_worker_has_signal = false;
 static volatile uint32_t s_last_frame_ms     = 0;
 static volatile uint32_t s_fps               = 0;
 static bool              s_has_signal        = false;
-static uint32_t          s_frame_count       = 0;
-static uint32_t          s_last_fps_ts       = 0;
-static uint32_t          s_res_idx           = 0;
-static int               s_next_res          = -1;
-static char              s_last_hud[64]      = "";
+static uint32_t           s_frame_count       = 0;
+static uint32_t           s_last_fps_ts       = 0;
+static hal_usb_uvc_mode_t s_modes[HAL_USB_UVC_MAX_MODES];
+static size_t             s_mode_cnt          = 0;
+static size_t             s_mode_idx          = 0;
+static uint32_t           s_seen_gen          = 0xFFFFFFFFU;
+static uint32_t           s_retry_after_ms    = 0;
+static char               s_last_hud[64]      = "";
+static char               s_ctx_res_lbls[HAL_USB_UVC_MAX_MODES][28];
 
-void app_uvc_set_next_res(uint32_t res_idx)
+static size_t pick_best_mode_idx(const hal_usb_uvc_mode_t *modes, size_t cnt)
 {
-    s_next_res = (res_idx < 3) ? (int)res_idx : 0;
+    if (cnt == 0) return 0;
+    /* Modes are sorted ascending by area: prefer largest resolution <= 1280x720 */
+    size_t best = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        if (modes[i].width <= UVC_MAX_W && modes[i].height <= UVC_MAX_H) {
+            best = i;
+        }
+    }
+    return best;
 }
 
-static const uint16_t s_res_w[] = { 640, 800, 1280 };
-static const uint16_t s_res_h[] = { 480, 600, 720 };
+static void refresh_uvc_modes(void)
+{
+    s_seen_gen = hal_usb_uvc_generation();
+    s_mode_cnt = hal_usb_uvc_get_modes(s_modes, HAL_USB_UVC_MAX_MODES);
+    s_mode_idx = pick_best_mode_idx(s_modes, s_mode_cnt);
+}
 
 static void uvc_blit_direct_dpi_locked(const uint8_t *src, uint32_t src_pic_w, uint32_t src_pic_h,
                                        uint32_t src_w, uint32_t src_h)
@@ -254,11 +270,47 @@ static void uvc_decode_worker(void *arg)
     vTaskDeleteWithCaps(NULL);
 }
 
+static bool try_open_mode(const hal_usb_uvc_mode_t *m)
+{
+    if (!m || m->width == 0 || m->height == 0) return false;
+    if (m->fps > 0 && hal_usb_uvc_start(m->width, m->height, m->fps, on_uvc_frame, NULL) == ESP_OK) {
+        return true;
+    }
+    if (hal_usb_uvc_start(m->width, m->height, 0, on_uvc_frame, NULL) == ESP_OK) {
+        return true;
+    }
+    return false;
+}
+
 static void start_uvc_hw_stream(void)
 {
-    if (hal_usb_uvc_start(s_res_w[s_res_idx], s_res_h[s_res_idx], 30, on_uvc_frame, NULL) != ESP_OK) {
-        hal_usb_uvc_start(s_res_w[s_res_idx], s_res_h[s_res_idx], 15, on_uvc_frame, NULL);
+    if (s_seen_gen != hal_usb_uvc_generation()) {
+        refresh_uvc_modes();
     }
+
+    if (s_mode_cnt > 0) {
+        if (s_mode_idx >= s_mode_cnt) s_mode_idx = pick_best_mode_idx(s_modes, s_mode_cnt);
+        if (try_open_mode(&s_modes[s_mode_idx])) return;
+
+        /* Step down through remaining discovered modes if preferred one fails */
+        for (size_t step = s_mode_cnt; step > 0; step--) {
+            size_t idx = step - 1;
+            if (idx == s_mode_idx) continue;
+            if (try_open_mode(&s_modes[idx])) {
+                s_mode_idx = idx;
+                return;
+            }
+        }
+    } else {
+        /* Fallback probe if device did not expose a parseable frame list */
+        static const hal_usb_uvc_mode_t k_fb[] = {
+            { 1280, 720, 0 }, { 800, 600, 0 }, { 640, 480, 0 },
+        };
+        for (size_t i = 0; i < sizeof(k_fb) / sizeof(k_fb[0]); i++) {
+            if (try_open_mode(&k_fb[i])) return;
+        }
+    }
+    s_retry_after_ms = lv_tick_get() + 1500;
 }
 
 static void update_hud(bool force)
@@ -266,13 +318,15 @@ static void update_hud(bool force)
     if (!s_hud_left || s_fullscreen) return;
     char buf[48];
     if (s_has_signal) {
-        uint16_t w = s_cur_w ? s_cur_w : s_res_w[s_res_idx];
-        uint16_t h = s_cur_h ? s_cur_h : s_res_h[s_res_idx];
+        uint16_t w = s_cur_w ? s_cur_w : (s_mode_cnt > 0 ? s_modes[s_mode_idx].width : 0);
+        uint16_t h = s_cur_h ? s_cur_h : (s_mode_cnt > 0 ? s_modes[s_mode_idx].height : 0);
         snprintf(buf, sizeof(buf), "UVC %ux%u %lu FPS",
                  (unsigned)w, (unsigned)h, (unsigned long)s_fps);
-    } else {
+    } else if (hal_usb_uvc_is_present() && s_mode_cnt > 0 && s_mode_idx < s_mode_cnt) {
         snprintf(buf, sizeof(buf), "UVC %ux%u",
-                 (unsigned)s_res_w[s_res_idx], (unsigned)s_res_h[s_res_idx]);
+                 (unsigned)s_modes[s_mode_idx].width, (unsigned)s_modes[s_mode_idx].height);
+    } else {
+        snprintf(buf, sizeof(buf), "UVC");
     }
     if (force || strcmp(buf, s_last_hud) != 0) {
         snprintf(s_last_hud, sizeof(s_last_hud), "%s", buf);
@@ -379,14 +433,15 @@ static void capture_photo(void)
     free(copy);
 }
 
-static void select_res(uint32_t idx)
+static void select_res(size_t idx)
 {
-    if (idx >= 3) return;
-    s_res_idx = idx;
+    if (idx >= s_mode_cnt) return;
+    s_mode_idx = idx;
     update_hud(true);
     if (hal_usb_uvc_is_streaming()) {
         hal_usb_uvc_stop();
         s_worker_has_signal = false;
+        s_retry_after_ms = 0;
         start_uvc_hw_stream();
     }
 }
@@ -426,26 +481,48 @@ static void toggle_fullscreen(void)
 
 static void ctx_capture(void *ud) { (void)ud; capture_photo(); }
 static void ctx_fs(void *ud)      { (void)ud; toggle_fullscreen(); }
-static void ctx_res(void *ud)     { select_res((uint32_t)(uintptr_t)ud); }
+static void ctx_res(void *ud)     { select_res((size_t)(uintptr_t)ud); }
 
 static void open_uvc_ctx(void)
 {
     s_dpi_paused = true;
-    const g3k_ctx_item_t items[] = {
-        { s_fullscreen ? "Exit Fullscreen" : "Fullscreen", "Enter", ctx_fs,      NULL, NULL },
-        { "Capture Photo",                                 "Space", ctx_capture, NULL, NULL },
-        { "640x480",       s_res_idx == 0 ? "*" : "", ctx_res, (void *)0, NULL },
-        { "800x600",       s_res_idx == 1 ? "*" : "", ctx_res, (void *)1, NULL },
-        { "1280x720",      s_res_idx == 2 ? "*" : "", ctx_res, (void *)2, NULL },
-    };
-    ui_shell_open_ctx("UVC CAPTURE", items, sizeof(items) / sizeof(items[0]));
+    if (s_seen_gen != hal_usb_uvc_generation()) {
+        refresh_uvc_modes();
+    }
+
+    g3k_ctx_item_t items[2 + HAL_USB_UVC_MAX_MODES];
+    size_t n = 0;
+    items[n++] = (g3k_ctx_item_t){ s_fullscreen ? "Exit Fullscreen" : "Fullscreen", "Enter", ctx_fs,      NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Capture Photo",                                 "Space", ctx_capture, NULL, NULL };
+
+    size_t max_show = s_mode_cnt < 8 ? s_mode_cnt : 8;
+    for (size_t i = 0; i < max_show; i++) {
+        if (s_modes[i].fps > 0) {
+            snprintf(s_ctx_res_lbls[i], sizeof(s_ctx_res_lbls[i]), "%ux%u @ %ufps",
+                     (unsigned)s_modes[i].width, (unsigned)s_modes[i].height, (unsigned)s_modes[i].fps);
+        } else {
+            snprintf(s_ctx_res_lbls[i], sizeof(s_ctx_res_lbls[i]), "%ux%u",
+                     (unsigned)s_modes[i].width, (unsigned)s_modes[i].height);
+        }
+        items[n++] = (g3k_ctx_item_t){ s_ctx_res_lbls[i], (i == s_mode_idx) ? "*" : "",
+                                       ctx_res, (void *)(uintptr_t)i, NULL };
+    }
+    ui_shell_open_ctx("UVC CAPTURE", items, n);
 }
 
 static void uvc_render_cb(lv_timer_t *t)
 {
     (void)t;
-    if (hal_usb_uvc_is_present() && !hal_usb_uvc_is_streaming()) {
+    uint32_t now_ms = lv_tick_get();
+    if (s_seen_gen != hal_usb_uvc_generation()) {
+        refresh_uvc_modes();
+        s_retry_after_ms = 0;
+        update_hud(true);
+    }
+    if (hal_usb_uvc_is_present() && !hal_usb_uvc_is_streaming() &&
+        (int32_t)(now_ms - s_retry_after_ms) >= 0) {
         start_uvc_hw_stream();
+        update_hud(true);
     }
 
     if (s_dpi_paused && !ui_shell_is_ctx_open()) {
@@ -454,7 +531,6 @@ static void uvc_render_cb(lv_timer_t *t)
         s_dpi_paused = false;
     }
 
-    uint32_t now_ms = lv_tick_get();
     bool live = s_worker_has_signal && hal_usb_uvc_is_streaming() && ((now_ms - s_last_frame_ms) <= 1500);
     if (live != s_has_signal) {
         s_dpi_paused = true;
@@ -550,11 +626,8 @@ void app_uvc_create(lv_obj_t *parent)
     s_fps               = 0;
     s_last_fps_ts       = lv_tick_get();
     s_last_hud[0]       = '\0';
-
-    if (s_next_res >= 0) {
-        s_res_idx = (uint32_t)s_next_res;
-        s_next_res = -1;
-    }
+    s_retry_after_ms    = 0;
+    refresh_uvc_modes();
 
     const g3k_hint_t hints[] = {
         { "Enter", "Fullscreen" },

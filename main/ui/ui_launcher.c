@@ -217,7 +217,7 @@ static void add_sub(const char *section, char shortcut, const char *label, const
 
 static void build_sub_items(g3k_app_id_t app_id)
 {
-    static const char s_hist_keys[9] = { 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o' };
+    static const char s_hist_keys[9] = { '1', '2', '3', '4', '5', '6', '7', '8', '9' };
     s_sub_count = 0;
     s_md_has_recent   = false;
     s_ssh_has_hosts   = false;
@@ -225,7 +225,7 @@ static void build_sub_items(g3k_app_id_t app_id)
 
     switch (app_id) {
     case G3K_APP_MARKDOWN: {
-        /* Top section: RECENT files sorted newest-first (up to 9) -> shortcuts q w e r t y u i o */
+        /* Top section: RECENT files sorted newest-first (up to 9) -> shortcuts 1..9 */
         if (hal_sdcard_is_mounted()) {
             recent_file_t *rf = calloc(64, sizeof(recent_file_t));
             if (rf) {
@@ -254,10 +254,10 @@ static void build_sub_items(g3k_app_id_t app_id)
                 free(rf);
             }
         }
-        /* Bottom section: FILE fixed actions -> shortcuts 1 2 3 */
-        add_sub("FILE", '1', "New Table",    "", SUB_ACT_MD_NEW_TABLE, 0, NULL);
-        add_sub("FILE", '2', "New Markdown", "", SUB_ACT_MD_NEW_DOC,   0, NULL);
-        add_sub("FILE", '3', "Open File",    "", SUB_ACT_MD_OPEN_DIR,  0, G3K_DIR_NOTES);
+        /* Bottom section: FILE fixed actions -> shortcuts T / N / O */
+        add_sub("FILE", 'T', "New Table",    "", SUB_ACT_MD_NEW_TABLE, 0, NULL);
+        add_sub("FILE", 'N', "New Markdown", "", SUB_ACT_MD_NEW_DOC,   0, NULL);
+        add_sub("FILE", 'O', "Open File",    "", SUB_ACT_MD_OPEN_DIR,  0, G3K_DIR_NOTES);
         break;
     }
 

@@ -20,6 +20,7 @@ extern const lv_image_dsc_t g3k_key_icon_alt_q;
 extern const lv_image_dsc_t g3k_key_icon_ctrl_s;
 extern const lv_image_dsc_t g3k_key_icon_num;
 extern const lv_image_dsc_t g3k_key_icon_brackets;
+extern const lv_image_dsc_t g3k_key_icon_ctrl_brackets;
 extern const lv_image_dsc_t g3k_key_icon_del;
 extern const lv_image_dsc_t g3k_key_icon_f;
 

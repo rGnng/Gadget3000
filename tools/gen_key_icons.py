@@ -6,10 +6,11 @@ Outputs:
   main/ui/ui_key_icons.h       — LVGL 9 A8 image declarations + lookup API
   main/ui/ui_key_icons.c       — embedded A8 alpha masks (recolored live by theme)
 """
+import struct
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
-from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 SVG_DIR = ROOT / "assets" / "icons" / "keys"
@@ -177,6 +178,25 @@ ICONS = [
         'stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>\n'
     ),
     (
+        "ctrl_brackets", 84, 22,
+        keycap_frame(0, 40) + keycap_frame(42, 20) + keycap_frame(64, 20) +
+        # Crisp geometric C T R L inside left 40x22 keycap (y=6..14)
+        '  <path d="M10 6 H5.5 V14 H10" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square"/>\n'
+        '  <path d="M13 6 H18.5 M15.75 6 V14" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square"/>\n'
+        '  <path d="M21.5 14 V6 H26 V10 H21.5 M24 10 L26.5 14" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+        '  <path d="M30 6 V14 H34.5" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square"/>\n'
+        # '[' in middle 20x22 keycap (x=42..62, center 52)
+        '  <path d="M54 5.5 H50 V14.5 H54" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>\n'
+        # ']' in right 20x22 keycap (x=64..84, center 74)
+        '  <path d="M72 5.5 H76 V14.5 H72" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>\n'
+    ),
+    (
         "del", 34, 22,
         keycap_frame(0, 34) +
         # Crisp geometric D E L (matching ESC 34x22, y=6..14)
@@ -197,6 +217,63 @@ ICONS = [
 ]
 
 
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def read_png_alpha(png_path: Path, exp_w: int, exp_h: int) -> bytes:
+    """Pure-stdlib PNG reader returning the 8-bit alpha channel of an RGBA PNG."""
+    raw = png_path.read_bytes()
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "Not a PNG file"
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    idat = bytearray()
+    while pos < len(raw):
+        length, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        data = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type = struct.unpack(">IIBB", data[:10])
+        elif ctype == b"IDAT":
+            idat.extend(data)
+        elif ctype == b"IEND":
+            break
+    assert w == exp_w and h == exp_h, f"Expected {exp_w}x{exp_h}, got {w}x{h}"
+    assert bit_depth == 8 and color_type == 6, f"Expected RGBA8 PNG, got depth={bit_depth} type={color_type}"
+    bpp = 4
+    stride = w * bpp
+    decomp = zlib.decompress(bytes(idat))
+    prev = bytearray(stride)
+    alpha = bytearray(w * h)
+    for y in range(h):
+        ftype = decomp[y * (stride + 1)]
+        row = bytearray(decomp[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+        for x in range(w):
+            alpha[y * w + x] = row[x * bpp + 3]
+        prev = row
+    return bytes(alpha)
+
+
 def rasterize_alpha(svg_text: str, w: int, h: int) -> bytes:
     """Rasterize SVG with rsvg-convert (white on transparent) -> raw A8 bytes."""
     white_svg = svg_text.replace("currentColor", "#FFFFFF")
@@ -208,9 +285,7 @@ def rasterize_alpha(svg_text: str, w: int, h: int) -> bytes:
             ["rsvg-convert", "-w", str(w), "-h", str(h), "-o", str(pp), str(sp)],
             check=True,
         )
-        im = Image.open(pp).convert("RGBA")
-        assert im.size == (w, h), f"Expected {(w, h)}, got {im.size}"
-        return bytes(im.getchannel("A").getdata())
+        return read_png_alpha(pp, w, h)
 
 
 def main():
@@ -291,6 +366,7 @@ def main():
         "    if (strcasecmp(key, \"Ctrl+S\") == 0)        return &g3k_key_icon_ctrl_s;\n"
         "    if (strcasecmp(key, \"1-6 / 9\") == 0 || strcasecmp(key, \"1-9\") == 0) return &g3k_key_icon_num;\n"
         "    if (strcasecmp(key, \"[/]\") == 0 || strcasecmp(key, \"[ ]\") == 0) return &g3k_key_icon_brackets;\n"
+        "    if (strcasecmp(key, \"Ctrl+[/]\") == 0 || strcasecmp(key, \"Ctrl+[]\") == 0) return &g3k_key_icon_ctrl_brackets;\n"
         "    if (strcasecmp(key, \"Del\") == 0)           return &g3k_key_icon_del;\n"
         "    if (strcasecmp(key, \"F\") == 0)             return &g3k_key_icon_f;\n"
         "    return NULL;\n"

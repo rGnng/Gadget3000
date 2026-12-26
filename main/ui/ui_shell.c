@@ -68,6 +68,7 @@ typedef enum {
     CTX_MODE_PICKER,       /* Compact single-list picker (e.g. OPEN FILE) */
 } ctx_mode_t;
 
+#define CTX_ROW_H     46
 #define SET_CAT_COUNT 9
 static const char *const s_set_cat_names[SET_CAT_COUNT] = {
     "Network", "Date & Time", "Display", "Sound", "USB & Periph.",
@@ -87,6 +88,12 @@ static lv_obj_t  *s_ctx_list        = NULL;
 static lv_obj_t  *s_ctx_set_pane    = NULL;
 static lv_obj_t  *s_ctx_set_cats    = NULL;
 static lv_obj_t  *s_ctx_set_body    = NULL;
+static lv_obj_t  *s_ctx_rows[MAX_CTX_ITEMS];
+static lv_obj_t  *s_ctx_lbl_l[MAX_CTX_ITEMS];
+static lv_obj_t  *s_ctx_lbl_r[MAX_CTX_ITEMS];
+static lv_obj_t  *s_ctx_cat_rows[SET_CAT_COUNT];
+static lv_obj_t  *s_ctx_cat_keys[SET_CAT_COUNT];
+static lv_obj_t  *s_ctx_cat_lbls[SET_CAT_COUNT];
 static ctx_mode_t s_ctx_mode        = CTX_MODE_DUAL;
 static bool       s_ctx_on_settings = false;
 static int        s_ctx_set_cat     = 0;
@@ -418,6 +425,7 @@ static void render_ctx_rows(void);
 static void render_ctx_rows(void);
 static void render_ctx_set_cats(void);
 static void update_ctx_hints(void);
+static void update_ctx_set_cats(void);
 static void switch_ctx_tab(bool to_settings);
 
 static void run_ctx_item(int idx)
@@ -462,44 +470,103 @@ static void on_ctx_set_cat_click(lv_event_t *e)
     s_ctx_set_col = 1;
     app_settings_embed_set_tab(idx);
     app_settings_embed_set_focused(true);
-    render_ctx_set_cats();
+    update_ctx_set_cats();
     update_ctx_hints();
 }
 
 static void on_ctx_settings_focus(void)
 {
     s_ctx_set_col = 1;
-    render_ctx_set_cats();
+    update_ctx_set_cats();
     update_ctx_hints();
 }
 
 static void on_ctx_settings_leave(void)
 {
     s_ctx_set_col = 0;
-    render_ctx_set_cats();
+    update_ctx_set_cats();
     update_ctx_hints();
 }
 
-static void render_ctx_rows(void)
+static void update_ctx_rows(void)
 {
     if (!s_ctx_list) return;
-    lv_obj_clean(s_ctx_list);
-    lv_group_t *g = hal_input_get_group();
+    const g3k_fonts_t *f = g3k_fonts_get();
     for (size_t i = 0; i < s_ctx_count; i++) {
+        if (!s_ctx_rows[i]) continue;
         bool foc = ((int)i == s_ctx_idx);
-        lv_obj_t *row = g3k_ui_menu_row(s_ctx_list, s_ctx_labels[i], s_ctx_rights[i],
-                                        foc, false, 48, on_ctx_row_click, (void *)(intptr_t)i);
-        if (g) lv_group_remove_obj(row);
-        if (foc) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(s_ctx_rows[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+        if (s_ctx_lbl_l[i]) {
+            lv_obj_set_style_text_font(s_ctx_lbl_l[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
+            lv_obj_set_style_text_color(s_ctx_lbl_l[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+        }
+        if (s_ctx_lbl_r[i]) {
+            lv_label_set_text(s_ctx_lbl_r[i], s_ctx_rights[i]);
+            lv_obj_set_style_text_color(s_ctx_lbl_r[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+        }
+        if (foc) lv_obj_scroll_to_view(s_ctx_rows[i], LV_ANIM_OFF);
     }
 }
 
-static void render_ctx_set_cats(void)
+static void build_ctx_rows(void)
+{
+    if (!s_ctx_list) return;
+    lv_obj_clean(s_ctx_list);
+    memset(s_ctx_rows,  0, sizeof(s_ctx_rows));
+    memset(s_ctx_lbl_l, 0, sizeof(s_ctx_lbl_l));
+    memset(s_ctx_lbl_r, 0, sizeof(s_ctx_lbl_r));
+
+    lv_group_t *g = hal_input_get_group();
+    const g3k_fonts_t *f = g3k_fonts_get();
+    for (size_t i = 0; i < s_ctx_count; i++) {
+        bool foc = ((int)i == s_ctx_idx);
+        lv_obj_t *row = g3k_ui_menu_row(s_ctx_list, s_ctx_labels[i], s_ctx_rights[i],
+                                        foc, false, CTX_ROW_H, on_ctx_row_click, (void *)(intptr_t)i);
+        if (g) lv_group_remove_obj(row);
+        s_ctx_rows[i]  = row;
+        s_ctx_lbl_l[i] = lv_obj_get_child(row, 0);
+        if (lv_obj_get_child_count(row) >= 2) {
+            s_ctx_lbl_r[i] = lv_obj_get_child(row, 1);
+        } else if (s_ctx_adjs[i]) {
+            lv_obj_t *r = lv_label_create(row);
+            lv_label_set_text(r, s_ctx_rights[i]);
+            lv_obj_set_style_text_font(r, f->mono_sm, 0);
+            lv_obj_set_style_text_color(r, foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+            s_ctx_lbl_r[i] = r;
+        }
+    }
+}
+
+static void update_ctx_set_cats(void)
+{
+    if (!s_ctx_set_cats) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    for (int i = 0; i < SET_CAT_COUNT; i++) {
+        if (!s_ctx_cat_rows[i]) continue;
+        bool cur = (i == s_ctx_set_cat);
+        bool foc = cur && (s_ctx_set_col == 0);
+        bool sel = cur && (s_ctx_set_col == 1);
+        lv_obj_set_style_bg_color(s_ctx_cat_rows[i], foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
+        if (s_ctx_cat_keys[i]) {
+            lv_obj_set_style_text_color(s_ctx_cat_keys[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
+        }
+        if (s_ctx_cat_lbls[i]) {
+            lv_obj_set_style_text_font(s_ctx_cat_lbls[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
+            lv_obj_set_style_text_color(s_ctx_cat_lbls[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+        }
+        if (cur) lv_obj_scroll_to_view(s_ctx_cat_rows[i], LV_ANIM_OFF);
+    }
+}
+
+static void build_ctx_set_cats(void)
 {
     if (!s_ctx_set_cats) return;
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_group_t *g = hal_input_get_group();
     lv_obj_clean(s_ctx_set_cats);
+    memset(s_ctx_cat_rows, 0, sizeof(s_ctx_cat_rows));
+    memset(s_ctx_cat_keys, 0, sizeof(s_ctx_cat_keys));
+    memset(s_ctx_cat_lbls, 0, sizeof(s_ctx_cat_lbls));
 
     for (int i = 0; i < SET_CAT_COUNT; i++) {
         bool cur = (i == s_ctx_set_cat);
@@ -507,7 +574,7 @@ static void render_ctx_set_cats(void)
         bool sel = cur && (s_ctx_set_col == 1);
 
         lv_obj_t *row = lv_button_create(s_ctx_set_cats);
-        lv_obj_set_size(row, LV_PCT(100), 46);
+        lv_obj_set_size(row, LV_PCT(100), CTX_ROW_H);
         lv_obj_set_style_radius(row, 0, 0);
         lv_obj_set_style_shadow_width(row, 0, 0);
         lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
@@ -538,7 +605,9 @@ static void render_ctx_set_cats(void)
         lv_obj_set_style_text_font(tl, foc ? f->ui_bold_sm : f->ui_sm, 0);
         lv_obj_set_style_text_color(tl, foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
 
-        if (cur) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+        s_ctx_cat_rows[i] = row;
+        s_ctx_cat_keys[i] = kl;
+        s_ctx_cat_lbls[i] = tl;
     }
 }
 
@@ -616,11 +685,11 @@ static void switch_ctx_tab(bool to_settings)
             lv_obj_remove_flag(s_ctx_set_pane, LV_OBJ_FLAG_HIDDEN);
             app_settings_embed_set_tab(s_ctx_set_cat);
             app_settings_embed_set_focused(s_ctx_set_col == 1);
-            render_ctx_set_cats();
+            update_ctx_set_cats();
         } else {
             app_settings_embed_set_focused(false);
             lv_obj_add_flag(s_ctx_set_pane, LV_OBJ_FLAG_HIDDEN);
-            render_ctx_rows();
+            update_ctx_rows();
         }
     }
     update_ctx_hints();
@@ -695,7 +764,7 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
 
     lv_obj_t *box = lv_obj_create(s_ctx_scrim);
     if (mode == CTX_MODE_PICKER) {
-        int32_t h = (int32_t)(40 + s_ctx_count * 48 + 2);
+        int32_t h = (int32_t)(40 + s_ctx_count * CTX_ROW_H + 2);
         if (h > 520) h = 520;
         lv_obj_set_size(box, 420, h);
     } else {
@@ -724,7 +793,7 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
         lv_obj_set_style_pad_all(s_ctx_list, 0, 0);
         lv_obj_set_flex_flow(s_ctx_list, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(s_ctx_list, 0, 0);
-        render_ctx_rows();
+        build_ctx_rows();
         update_ctx_hints();
         return;
     }
@@ -791,6 +860,8 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
     lv_obj_set_style_pad_row(s_ctx_set_body, 0, 0);
 
     app_settings_embed_create(s_ctx_set_body, on_ctx_settings_focus, on_ctx_settings_leave);
+    if (s_ctx_list) build_ctx_rows();
+    build_ctx_set_cats();
     switch_ctx_tab(mode == CTX_MODE_SETTINGS);
 }
 
@@ -827,6 +898,12 @@ void ui_shell_close_ctx(void)
         s_ctx_set_pane    = NULL;
         s_ctx_set_cats    = NULL;
         s_ctx_set_body    = NULL;
+        memset(s_ctx_rows,     0, sizeof(s_ctx_rows));
+        memset(s_ctx_lbl_l,    0, sizeof(s_ctx_lbl_l));
+        memset(s_ctx_lbl_r,    0, sizeof(s_ctx_lbl_r));
+        memset(s_ctx_cat_rows, 0, sizeof(s_ctx_cat_rows));
+        memset(s_ctx_cat_keys, 0, sizeof(s_ctx_cat_keys));
+        memset(s_ctx_cat_lbls, 0, sizeof(s_ctx_cat_lbls));
         s_ctx_count       = 0;
         if (!s_is_refreshing) {
             s_ctx_set_col = 0;
@@ -1019,14 +1096,14 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
                 s_ctx_set_cat = (s_ctx_set_cat + 1) % SET_CAT_COUNT;
                 hal_audio_play(HAL_SFX_NAV);
                 app_settings_embed_set_tab(s_ctx_set_cat);
-                render_ctx_set_cats();
+                update_ctx_set_cats();
                 return true;
             }
             if (lv_key == LV_KEY_UP) {
                 s_ctx_set_cat = (s_ctx_set_cat + SET_CAT_COUNT - 1) % SET_CAT_COUNT;
                 hal_audio_play(HAL_SFX_NAV);
                 app_settings_embed_set_tab(s_ctx_set_cat);
-                render_ctx_set_cats();
+                update_ctx_set_cats();
                 return true;
             }
             if (lv_key == LV_KEY_RIGHT || lv_key == LV_KEY_ENTER) {
@@ -1034,7 +1111,7 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
                 s_ctx_set_col = 1;
                 app_settings_embed_set_tab(s_ctx_set_cat);
                 app_settings_embed_set_focused(true);
-                render_ctx_set_cats();
+                update_ctx_set_cats();
                 update_ctx_hints();
                 return true;
             }
@@ -1045,7 +1122,7 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
                 s_ctx_set_col = 1;
                 app_settings_embed_set_tab(target);
                 app_settings_embed_set_focused(true);
-                render_ctx_set_cats();
+                update_ctx_set_cats();
                 update_ctx_hints();
                 return true;
             }
@@ -1059,18 +1136,18 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         } else if (lv_key == LV_KEY_DOWN && s_ctx_count > 0) {
             s_ctx_idx = (s_ctx_idx + 1) % (int)s_ctx_count;
             hal_audio_play(HAL_SFX_NAV);
-            render_ctx_rows();
+            update_ctx_rows();
             update_ctx_hints();
         } else if (lv_key == LV_KEY_UP && s_ctx_count > 0) {
             s_ctx_idx = (s_ctx_idx - 1 + (int)s_ctx_count) % (int)s_ctx_count;
             hal_audio_play(HAL_SFX_NAV);
-            render_ctx_rows();
+            update_ctx_rows();
             update_ctx_hints();
         } else if ((lv_key == '[' || lv_key == ']') && s_ctx_count > 0 && s_ctx_adjs[s_ctx_idx]) {
             int delta = (lv_key == ']') ? 1 : -1;
             s_ctx_adjs[s_ctx_idx](delta, s_ctx_rights[s_ctx_idx], sizeof(s_ctx_rights[0]), s_ctx_uds[s_ctx_idx]);
             hal_audio_play(HAL_SFX_NAV);
-            render_ctx_rows();
+            update_ctx_rows();
         } else if (lv_key == LV_KEY_ENTER) {
             run_ctx_item(s_ctx_idx);
         }

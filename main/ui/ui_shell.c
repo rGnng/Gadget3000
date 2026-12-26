@@ -272,9 +272,10 @@ void ui_shell_refresh_ime_ui(void)
 
     if (s_lbl_ime && s_btn_ime) {
         lv_label_set_text(s_lbl_ime, g3k_ime_mode_label());
-        lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_color(s_btn_ime, G3K_COL_BORDER_STRONG, 0);
-        lv_obj_set_style_text_color(s_lbl_ime, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_bg_color(s_btn_ime, G3K_COL_BAR_TEXT, 0);
+        lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_btn_ime, 0, 0);
+        lv_obj_set_style_text_color(s_lbl_ime, G3K_COL_BAR, 0);
         lv_obj_center(s_lbl_ime);
     }
 
@@ -1341,7 +1342,7 @@ static void apply_shell_styles(void)
         lv_obj_set_style_text_color(s_lbl_periph_plus, G3K_COL_BAR_TEXT, 0);
     }
     if (s_img_periph) lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_TEXT, 0);
-    if (s_lbl_bat)    lv_obj_set_style_text_font(s_lbl_bat, f->mono_sm, 0);
+    if (s_lbl_bat)    lv_obj_set_style_text_font(s_lbl_bat, f->mono_md, 0);
     if (s_content)    lv_obj_set_style_bg_color(s_content, G3K_COL_BG, 0);
     if (s_keybar) {
         lv_obj_set_style_bg_color(s_keybar, G3K_COL_PANEL, 0);
@@ -1468,10 +1469,8 @@ static void status_timer_cb(lv_timer_t *t)
         lv_obj_remove_flag(s_periph_box, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* Bluetooth (Bootstrap SVG icon) */
+    /* Bluetooth (dim when not connected, normal when connected) */
     if (bt.connected) {
-        lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_SUCCESS, 0);
-    } else if (bt.enabled) {
         lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_TEXT, 0);
     } else {
         lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_MUTED, 0);
@@ -1486,10 +1485,10 @@ static void status_timer_cb(lv_timer_t *t)
         lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
     }
 
-    /* Battery / USB Power (Lucide SVG icon + percentage; only tint on low battery) */
+    /* Battery / USB Power (36x20 V2 iOS proportional icon + percentage; red only on low battery) */
     char btxt[16];
     lv_color_t bcol = G3K_COL_BAR_TEXT;
-    const lv_image_dsc_t *bicon = &g3k_st_icon_bat_full;
+    const lv_image_dsc_t *bicon = &g3k_st_icon_bat_100;
     if (!bat.present) {
         bicon = &g3k_st_icon_plug;
         snprintf(btxt, sizeof(btxt), "USB");
@@ -1497,16 +1496,20 @@ static void status_timer_cb(lv_timer_t *t)
     } else {
         int pct = bat.percent;
         if (bat.charging) {
-            bicon = &g3k_st_icon_bat_charging;
+            if (pct <= 40)      bicon = &g3k_st_icon_bat_chg_low;
+            else if (pct <= 80) bicon = &g3k_st_icon_bat_chg_mid;
+            else                bicon = &g3k_st_icon_bat_chg_full;
         } else if (pct <= 20) {
-            bicon = &g3k_st_icon_bat_empty;
+            bicon = &g3k_st_icon_bat_low;
             bcol = G3K_COL_DANGER;
-        } else if (pct <= 35) {
-            bicon = &g3k_st_icon_bat_empty;
-        } else if (pct <= 75) {
-            bicon = &g3k_st_icon_bat_half;
+        } else if (pct <= 40) {
+            bicon = &g3k_st_icon_bat_25;
+        } else if (pct <= 65) {
+            bicon = &g3k_st_icon_bat_50;
+        } else if (pct <= 88) {
+            bicon = &g3k_st_icon_bat_75;
         } else {
-            bicon = &g3k_st_icon_bat_full;
+            bicon = &g3k_st_icon_bat_100;
         }
         snprintf(btxt, sizeof(btxt), "%d%%", pct);
     }
@@ -1615,7 +1618,7 @@ void ui_shell_init(void)
     lv_label_set_text(s_lbl_clock, "12:00");
     lv_obj_align(s_lbl_clock, LV_ALIGN_CENTER, 0, 0);
 
-    /* Right: Status cluster (unified 20x20 Bootstrap SVG icons) */
+    /* Right: Status cluster (V2 solid Apple/iOS 24-26px icons + 36x20 battery) */
     lv_obj_t *right = lv_obj_create(s_bar);
     lv_obj_remove_flag(right, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(right, LV_SIZE_CONTENT, G3K_STATUS_BAR_H - 4);
@@ -1625,7 +1628,7 @@ void ui_shell_init(void)
     lv_obj_set_style_pad_all(right, 0, 0);
     lv_obj_set_flex_flow(right, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(right, 14, 0);
+    lv_obj_set_style_pad_column(right, 17, 0);
 
     s_img_nc = lv_image_create(right);
     lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
@@ -1633,13 +1636,13 @@ void ui_shell_init(void)
     lv_obj_set_style_image_recolor_opa(s_img_nc, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
 
-    /* Top-right IME mode indicator: A / 拼 / 五 (exact fixed 24x24 square outline box, zero size jump) */
+    /* Top-right IME mode indicator: A / 拼 / 五 (V2 solid inverted 26x25 block) */
     s_btn_ime = lv_button_create(right);
-    lv_obj_set_size(s_btn_ime, 24, 24);
+    lv_obj_set_size(s_btn_ime, 26, 25);
     lv_obj_remove_flag(s_btn_ime, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_color(s_btn_ime, G3K_COL_BORDER_STRONG, 0);
-    lv_obj_set_style_border_width(s_btn_ime, 1, 0);
+    lv_obj_set_style_bg_color(s_btn_ime, G3K_COL_BAR_TEXT, 0);
+    lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_btn_ime, 0, 0);
     lv_obj_set_style_radius(s_btn_ime, 0, 0);
     lv_obj_set_style_pad_all(s_btn_ime, 0, 0);
     lv_obj_set_style_shadow_width(s_btn_ime, 0, 0);
@@ -1691,10 +1694,10 @@ void ui_shell_init(void)
     lv_obj_set_style_pad_all(s_bat_box, 0, 0);
     lv_obj_set_flex_flow(s_bat_box, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(s_bat_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(s_bat_box, 5, 0);
+    lv_obj_set_style_pad_column(s_bat_box, 7, 0);
 
     s_img_bat = lv_image_create(s_bat_box);
-    lv_image_set_src(s_img_bat, &g3k_st_icon_bat_full);
+    lv_image_set_src(s_img_bat, &g3k_st_icon_bat_100);
     lv_obj_set_style_image_recolor(s_img_bat, G3K_COL_BAR_TEXT, 0);
     lv_obj_set_style_image_recolor_opa(s_img_bat, LV_OPA_COVER, 0);
 

@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Rasterize unified Lucide (Iconify lucide:*) SVGs + iOS 5 12-spoke spinner into LVGL 9 A8 bitmaps.
-
-Inputs:
-  assets/icons/status/lucide_*.svg  (24x24 Lucide icons, uniform stroke-width=2)
+"""Rasterize V2 Apple/iOS-style bold solid status icons + 12-frame iOS 5 spinner into LVGL 9 A8 bitmaps.
 
 Outputs:
   main/ui/ui_status_icons.h
@@ -16,34 +13,11 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SVG_DIR = ROOT / "assets" / "icons" / "status"
 OUT_H = ROOT / "main" / "ui" / "ui_status_icons.h"
 OUT_C = ROOT / "main" / "ui" / "ui_status_icons.c"
 
-# Uniform 20x20 optical size across the entire top-right status cluster
-ICON_SIZE = 20
+SPIN_SIZE = 24
 SPIN_FRAMES = 12
-
-ICONS = [
-    ("cloud",        "lucide_cloud.svg"),
-    ("cloud_up",     "lucide_cloud-upload.svg"),
-    ("cloud_x",      "lucide_cloud-x.svg"),
-    ("sync",         "lucide_refresh-cw.svg"),
-    ("warn",         "lucide_triangle-exclamation-point.svg"),
-    ("keyboard",     "lucide_keyboard.svg"),
-    ("scanner",      "lucide_scan-barcode.svg"),
-    ("mouse",        "lucide_mouse.svg"),
-    ("gamepad",      "lucide_gamepad-2.svg"),
-    ("usb_plug",     "lucide_usb.svg"),
-    ("bluetooth",    "lucide_bluetooth.svg"),
-    ("wifi",         "lucide_wifi.svg"),
-    ("wifi_off",     "lucide_wifi-off.svg"),
-    ("bat_empty",    "lucide_battery-low.svg"),
-    ("bat_half",     "lucide_battery-medium.svg"),
-    ("bat_full",     "lucide_battery-full.svg"),
-    ("bat_charging", "lucide_battery-charging.svg"),
-    ("plug",         "lucide_plug.svg"),
-]
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -58,7 +32,7 @@ def _paeth(a: int, b: int, c: int) -> int:
     return c
 
 
-def read_png_alpha(png_path: Path, expected_size: int) -> bytes:
+def read_png_alpha(png_path: Path, exp_w: int, exp_h: int) -> bytes:
     """Pure-stdlib PNG reader returning the 8-bit alpha channel of an RGBA PNG."""
     raw = png_path.read_bytes()
     assert raw[:8] == b"\x89PNG\r\n\x1a\n", "Not a PNG file"
@@ -76,7 +50,7 @@ def read_png_alpha(png_path: Path, expected_size: int) -> bytes:
         elif ctype == b"IEND":
             break
 
-    assert w == expected_size and h == expected_size, f"Expected {expected_size}x{expected_size}, got {w}x{h}"
+    assert w == exp_w and h == exp_h, f"Expected {exp_w}x{exp_h}, got {w}x{h}"
     assert bit_depth == 8 and color_type == 6, f"Expected 8-bit RGBA PNG, got depth={bit_depth} type={color_type}"
 
     bpp = 4
@@ -88,17 +62,17 @@ def read_png_alpha(png_path: Path, expected_size: int) -> bytes:
     for y in range(h):
         ftype = decomp[y * (stride + 1)]
         row = bytearray(decomp[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
-        if ftype == 1:  # Sub
+        if ftype == 1:
             for i in range(bpp, stride):
                 row[i] = (row[i] + row[i - bpp]) & 0xFF
-        elif ftype == 2:  # Up
+        elif ftype == 2:
             for i in range(stride):
                 row[i] = (row[i] + prev[i]) & 0xFF
-        elif ftype == 3:  # Average
+        elif ftype == 3:
             for i in range(stride):
                 a = row[i - bpp] if i >= bpp else 0
                 row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
-        elif ftype == 4:  # Paeth
+        elif ftype == 4:
             for i in range(stride):
                 a = row[i - bpp] if i >= bpp else 0
                 b = prev[i]
@@ -114,27 +88,56 @@ def read_png_alpha(png_path: Path, expected_size: int) -> bytes:
     return bytes(alpha)
 
 
-def rasterize_svg_str(svg_text: str, size: int) -> bytes:
-    white_svg = svg_text.replace("currentColor", "#FFFFFF")
+def rasterize_svg(svg_text: str, w: int, h: int) -> bytes:
     with tempfile.TemporaryDirectory() as td:
         sp = Path(td) / "in.svg"
         pp = Path(td) / "out.png"
-        sp.write_text(white_svg, encoding="utf-8")
+        sp.write_text(svg_text, encoding="utf-8")
         subprocess.run(
-            ["rsvg-convert", "-w", str(size), "-h", str(size), "-o", str(pp), str(sp)],
+            ["rsvg-convert", "-w", str(w), "-h", str(h), "-o", str(pp), str(sp)],
             check=True,
         )
-        return read_png_alpha(pp, size)
+        return read_png_alpha(pp, w, h)
+
+
+def make_bat_svg(fill_ratio: float, charging: bool) -> str:
+    """36x20 iOS-style proportional solid battery with optional crisp cutout lightning bolt."""
+    w, h = 36, 20
+    inner_max = 26.0
+    fill_w = max(3.0, round(inner_max * fill_ratio, 1))
+    bolt_path = "M17.4 2.8 L11.8 10.6 H16.1 L14.6 17.2 L20.4 9.4 H16.0 Z"
+
+    if charging:
+        # Punch a clean halo around the bolt out of the fill+shell, then draw crisp solid bolt inside
+        return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+          <defs>
+            <mask id="bcut">
+              <rect width="{w}" height="{h}" fill="#FFFFFF"/>
+              <path d="{bolt_path}" fill="#000000" stroke="#000000" stroke-width="2.2" stroke-linejoin="round"/>
+            </mask>
+          </defs>
+          <g mask="url(#bcut)">
+            <rect x="1.1" y="2.1" width="30.2" height="15.8" rx="3.2" fill="none" stroke="#FFFFFF" stroke-width="1.9"/>
+            <rect x="32.4" y="6.6" width="2.6" height="6.8" rx="1.2" fill="#FFFFFF"/>
+            <rect x="3.2" y="4.2" width="{fill_w}" height="11.6" rx="1.5" fill="#FFFFFF"/>
+          </g>
+          <path d="{bolt_path}" fill="#FFFFFF"/>
+        </svg>'''
+
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+      <rect x="1.1" y="2.1" width="30.2" height="15.8" rx="3.2" fill="none" stroke="#FFFFFF" stroke-width="1.9"/>
+      <rect x="32.4" y="6.6" width="2.6" height="6.8" rx="1.2" fill="#FFFFFF"/>
+      <rect x="3.2" y="4.2" width="{fill_w}" height="11.6" rx="1.5" fill="#FFFFFF"/>
+    </svg>'''
 
 
 def make_ios5_spinner_svg(frame: int) -> str:
     """Classic iOS 5 UIActivityIndicatorView: 12 radial rounded spokes with fading trail."""
     opacities = [1.00, 0.88, 0.76, 0.64, 0.52, 0.42, 0.34, 0.27, 0.21, 0.16, 0.12, 0.09]
     cx, cy = 12.0, 12.0
-    r0, r1 = 4.6, 9.6
+    r0, r1 = 4.6, 9.8
     lines = []
     for i in range(SPIN_FRAMES):
-        # Clockwise rotation: leading spoke is at index `frame`, trailing spokes behind it
         age = (frame - i) % SPIN_FRAMES
         opa = opacities[age]
         ang = math.radians(i * 30.0 - 90.0)
@@ -144,7 +147,7 @@ def make_ios5_spinner_svg(frame: int) -> str:
         y2 = cy + r1 * math.sin(ang)
         lines.append(
             f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
-            f'stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-opacity="{opa:.2f}"/>'
+            f'stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-opacity="{opa:.2f}"/>'
         )
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
@@ -153,26 +156,142 @@ def make_ios5_spinner_svg(frame: int) -> str:
     )
 
 
-def format_map(sym: str, alpha: bytes) -> str:
+# V2 Solid Apple / modern iOS icon set (24-26px square + 36x20 proportional battery)
+ICONS = [
+    # Solid Apple/SF Cloud (26x26)
+    ("cloud", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<path fill="#FFFFFF" d="M17.5 19H7a5 5 0 0 1-.58-9.97A7 7 0 0 1 19.6 9.5a4.5 4.5 0 0 1-2.1 9.5Z"/>'
+     '</svg>'),
+
+    # Solid Cloud with punched-out X (26x26)
+    ("cloud_x", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<defs><mask id="cx"><rect width="24" height="24" fill="#FFFFFF"/>'
+     '<path d="m9.5 11.2 5 5m0-5-5 5" stroke="#000000" stroke-width="2.7" stroke-linecap="round"/>'
+     '</mask></defs>'
+     '<path mask="url(#cx)" fill="#FFFFFF" d="M17.5 19H7a5 5 0 0 1-.58-9.97A7 7 0 0 1 19.6 9.5a4.5 4.5 0 0 1-2.1 9.5Z"/>'
+     '</svg>'),
+
+    # Modern iOS 3-level Wi-Fi (2 bold arcs + 1 solid dot = 3 clean tiers, 26x26)
+    ("wifi", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.9" stroke-linecap="round" d="M2.6 9.6a13.6 13.6 0 0 1 18.8 0"/>'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.9" stroke-linecap="round" d="M6.6 14.0a7.8 7.8 0 0 1 10.8 0"/>'
+     '<circle cx="12" cy="18.8" r="2.2" fill="#FFFFFF"/>'
+     '</svg>'),
+
+    # Modern iOS 3-level Wi-Fi Off (diagonal slash cleanly masked, 26x26)
+    ("wifi_off", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<defs><mask id="wo"><rect width="24" height="24" fill="#FFFFFF"/>'
+     '<line x1="3" y1="3" x2="21" y2="21" stroke="#000000" stroke-width="4.4" stroke-linecap="round"/>'
+     '</mask></defs>'
+     '<g mask="url(#wo)">'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.9" stroke-linecap="round" d="M2.6 9.6a13.6 13.6 0 0 1 18.8 0"/>'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.9" stroke-linecap="round" d="M6.6 14.0a7.8 7.8 0 0 1 10.8 0"/>'
+     '<circle cx="12" cy="18.8" r="2.2" fill="#FFFFFF"/>'
+     '</g>'
+     '<line x1="3.2" y1="3.2" x2="20.8" y2="20.8" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/>'
+     '</svg>'),
+
+    # Bold crisp Bluetooth (24x24)
+    ("bluetooth", 24, 24,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" '
+     'd="m7 7 10 10-5 5V2l5 5L7 17"/>'
+     '</svg>'),
+
+    # Solid SF-style USB Peripherals (26x26)
+    ("keyboard", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<defs><mask id="kb"><rect width="24" height="24" fill="#FFFFFF"/>'
+     '<rect x="5" y="8.2" width="2.2" height="2.2" rx="0.5" fill="#000000"/>'
+     '<rect x="8.8" y="8.2" width="2.2" height="2.2" rx="0.5" fill="#000000"/>'
+     '<rect x="12.6" y="8.2" width="2.2" height="2.2" rx="0.5" fill="#000000"/>'
+     '<rect x="16.4" y="8.2" width="2.2" height="2.2" rx="0.5" fill="#000000"/>'
+     '<rect x="7" y="13.2" width="10" height="2.2" rx="0.6" fill="#000000"/>'
+     '</mask></defs>'
+     '<rect mask="url(#kb)" x="2" y="5" width="20" height="14" rx="2.5" fill="#FFFFFF"/>'
+     '</svg>'),
+
+    ("scanner", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" '
+     'd="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/>'
+     '<rect x="7" y="7" width="2.2" height="10" rx="0.6" fill="#FFFFFF"/>'
+     '<rect x="11" y="7" width="1.6" height="10" rx="0.5" fill="#FFFFFF"/>'
+     '<rect x="14.5" y="7" width="2.5" height="10" rx="0.6" fill="#FFFFFF"/>'
+     '</svg>'),
+
+    ("mouse", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<defs><mask id="ms"><rect width="24" height="24" fill="#FFFFFF"/>'
+     '<rect x="11" y="5.5" width="2" height="5" rx="1" fill="#000000"/>'
+     '</mask></defs>'
+     '<rect mask="url(#ms)" x="5.5" y="2.5" width="13" height="19" rx="6.5" fill="#FFFFFF"/>'
+     '</svg>'),
+
+    ("gamepad", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<defs><mask id="gp"><rect width="24" height="24" fill="#FFFFFF"/>'
+     '<path d="M6.5 11.5h4M8.5 9.5v4" stroke="#000000" stroke-width="2" stroke-linecap="round"/>'
+     '<circle cx="15.2" cy="10.2" r="1.2" fill="#000000"/>'
+     '<circle cx="17.4" cy="12.4" r="1.2" fill="#000000"/>'
+     '</mask></defs>'
+     '<path mask="url(#gp)" fill="#FFFFFF" d="M6.5 6h11a4.5 4.5 0 0 1 4.4 5.4l-.8 4.2A3 3 0 0 1 18.2 18c-1.1 0-2-.6-2.5-1.5l-.7-1.2h-6l-.7 1.2A2.8 2.8 0 0 1 5.8 18a3 3 0 0 1-2.9-2.4l-.8-4.2A4.5 4.5 0 0 1 6.5 6Z"/>'
+     '</svg>'),
+
+    ("usb_plug", 26, 26,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<g fill="none" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">'
+     '<path d="M12 20V5"/><path d="m9 8 3-3 3 3"/>'
+     '<path d="M12 16l-5-3v-2"/><path d="M12 14l5-3V9"/>'
+     '</g>'
+     '<circle cx="12" cy="20" r="2.2" fill="#FFFFFF"/>'
+     '<circle cx="7" cy="10" r="1.8" fill="#FFFFFF"/>'
+     '<rect x="15.4" y="7.4" width="3.2" height="3.2" rx="0.5" fill="#FFFFFF"/>'
+     '</svg>'),
+
+    # Solid USB Power Plug (when running on USB without battery, 24x24)
+    ("plug", 24, 24,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" d="M9 3v5M15 3v5M12 16v5"/>'
+     '<path fill="#FFFFFF" d="M6 8h12v4a6 6 0 0 1-12 0V8Z"/>'
+     '</svg>'),
+
+    # 36x20 iOS proportional battery states (solid fill + crisp cutout charging bolt)
+    ("bat_low",      36, 20, make_bat_svg(0.18, False)),
+    ("bat_25",       36, 20, make_bat_svg(0.32, False)),
+    ("bat_50",       36, 20, make_bat_svg(0.55, False)),
+    ("bat_75",       36, 20, make_bat_svg(0.78, False)),
+    ("bat_100",      36, 20, make_bat_svg(1.00, False)),
+    ("bat_chg_low",  36, 20, make_bat_svg(0.35, True)),
+    ("bat_chg_mid",  36, 20, make_bat_svg(0.68, True)),
+    ("bat_chg_full", 36, 20, make_bat_svg(1.00, True)),
+]
+
+
+def format_map(sym: str, alpha: bytes, w: int, h: int) -> str:
     rows = []
-    for y in range(ICON_SIZE):
-        chunk = alpha[y * ICON_SIZE : (y + 1) * ICON_SIZE]
+    for y in range(h):
+        chunk = alpha[y * w : (y + 1) * w]
         rows.append("    " + ", ".join(f"0x{b:02X}" for b in chunk) + ",")
-    return f"static const uint8_t {sym}_map[{ICON_SIZE * ICON_SIZE}] = {{\n" + "\n".join(rows) + "\n};\n"
+    return f"static const uint8_t {sym}_map[{w * h}] = {{\n" + "\n".join(rows) + "\n};\n"
 
 
-def format_dsc(sym: str) -> str:
+def format_dsc(sym: str, w: int, h: int) -> str:
     return (
         f"const lv_image_dsc_t {sym} = {{\n"
         f"    .header = {{\n"
         f"        .magic = LV_IMAGE_HEADER_MAGIC,\n"
         f"        .cf = LV_COLOR_FORMAT_A8,\n"
         f"        .flags = 0,\n"
-        f"        .w = {ICON_SIZE},\n"
-        f"        .h = {ICON_SIZE},\n"
-        f"        .stride = {ICON_SIZE},\n"
+        f"        .w = {w},\n"
+        f"        .h = {h},\n"
+        f"        .stride = {w},\n"
         f"    }},\n"
-        f"    .data_size = {ICON_SIZE * ICON_SIZE},\n"
+        f"    .data_size = {w * h},\n"
         f"    .data = {sym}_map,\n"
         f"}};\n"
     )
@@ -183,28 +302,27 @@ def main():
     c_arrays = []
     c_descs = []
 
-    for name, fname in ICONS:
-        svg_path = SVG_DIR / fname
-        alpha = rasterize_svg_str(svg_path.read_text(encoding="utf-8"), ICON_SIZE)
+    for name, w, h, svg in ICONS:
+        alpha = rasterize_svg(svg, w, h)
         sym = f"g3k_st_icon_{name}"
         h_decls.append(f"extern const lv_image_dsc_t {sym};")
-        c_arrays.append(format_map(sym, alpha))
-        c_descs.append(format_dsc(sym))
+        c_arrays.append(format_map(sym, alpha, w, h))
+        c_descs.append(format_dsc(sym, w, h))
 
-    # iOS 5 12-frame radial activity spinner
+    # iOS 5 12-frame radial activity spinner (24x24)
     h_decls.append(f"#define G3K_IOS_SPIN_FRAMES {SPIN_FRAMES}")
     h_decls.append(f"extern const lv_image_dsc_t g3k_st_icon_ios_spin[{SPIN_FRAMES}];")
 
     spin_inits = []
     for fidx in range(SPIN_FRAMES):
-        alpha = rasterize_svg_str(make_ios5_spinner_svg(fidx), ICON_SIZE)
+        alpha = rasterize_svg(make_ios5_spinner_svg(fidx), SPIN_SIZE, SPIN_SIZE)
         msym = f"g3k_st_icon_ios_spin_{fidx}"
-        c_arrays.append(format_map(msym, alpha))
+        c_arrays.append(format_map(msym, alpha, SPIN_SIZE, SPIN_SIZE))
         spin_inits.append(
             f"    {{\n"
             f"        .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .flags = 0, "
-            f".w = {ICON_SIZE}, .h = {ICON_SIZE}, .stride = {ICON_SIZE} }},\n"
-            f"        .data_size = {ICON_SIZE * ICON_SIZE},\n"
+            f".w = {SPIN_SIZE}, .h = {SPIN_SIZE}, .stride = {SPIN_SIZE} }},\n"
+            f"        .data_size = {SPIN_SIZE * SPIN_SIZE},\n"
             f"        .data = {msym}_map,\n"
             f"    }},"
         )
@@ -228,14 +346,14 @@ def main():
     )
 
     OUT_C.write_text(
-        "// Auto-generated from assets/icons/status/lucide_*.svg + iOS 5 spinner by tools/gen_status_icons.py\n"
+        "// Auto-generated V2 Apple/iOS bold status icons + iOS 5 spinner by tools/gen_status_icons.py\n"
         "#include \"ui/ui_status_icons.h\"\n\n"
         + "\n".join(c_arrays)
         + "\n"
         + "\n".join(c_descs),
         encoding="utf-8",
     )
-    print(f"Generated {len(ICONS)} Lucide icons + {SPIN_FRAMES}-frame iOS 5 spinner ({ICON_SIZE}x{ICON_SIZE}) -> {OUT_C}")
+    print(f"Generated {len(ICONS)} V2 solid icons + {SPIN_FRAMES}-frame iOS 5 spinner -> {OUT_C}")
 
 
 if __name__ == "__main__":

@@ -62,12 +62,13 @@ typedef enum {
     CTX_MODE_PICKER,       /* Compact single-list picker (e.g. OPEN FILE) */
 } ctx_mode_t;
 
-static const char *const s_set_cat_names[10] = {
+#define SET_CAT_COUNT 9
+static const char *const s_set_cat_names[SET_CAT_COUNT] = {
     "Network", "Date & Time", "Display", "Sound", "USB & Periph.",
-    "Language", "SD Card", "Nextcloud", "Bluetooth", "About",
+    "Language", "Nextcloud", "Bluetooth", "About",
 };
-static const char s_set_cat_keys[10] = {
-    '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
+static const char s_set_cat_keys[SET_CAT_COUNT] = {
+    '1', '2', '3', '4', '5', '6', '7', '8', '9',
 };
 
 static lv_obj_t  *s_ctx_scrim       = NULL;
@@ -448,7 +449,7 @@ static void on_ctx_tab_click(lv_event_t *e)
 static void on_ctx_set_cat_click(lv_event_t *e)
 {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (idx < 0 || idx >= 10) return;
+    if (idx < 0 || idx >= SET_CAT_COUNT) return;
     hal_audio_play(HAL_SFX_NAV);
     s_ctx_set_cat = idx;
     s_ctx_set_col = 1;
@@ -493,7 +494,7 @@ static void render_ctx_set_cats(void)
     lv_group_t *g = hal_input_get_group();
     lv_obj_clean(s_ctx_set_cats);
 
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < SET_CAT_COUNT; i++) {
         bool cur = (i == s_ctx_set_cat);
         bool foc = cur && (s_ctx_set_col == 0);
         bool sel = cur && (s_ctx_set_col == 1);
@@ -604,6 +605,7 @@ static void switch_ctx_tab(bool to_settings)
     }
     if (s_ctx_set_pane) {
         if (to_settings) {
+            if (s_ctx_set_cat >= SET_CAT_COUNT) s_ctx_set_cat = 0;
             lv_obj_remove_flag(s_ctx_set_pane, LV_OBJ_FLAG_HIDDEN);
             app_settings_embed_set_tab(s_ctx_set_cat);
             app_settings_embed_set_focused(s_ctx_set_col == 1);
@@ -991,21 +993,21 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
             if (s_ctx_set_col == 1) {
                 return app_settings_embed_handle_key(lv_key, mod, hid);
             }
-            /* Left column: 10 Settings categories */
+            /* Left column: 9 Settings categories */
             if (lv_key == LV_KEY_ESC) {
                 hal_audio_play(HAL_SFX_BACK);
                 ui_shell_close_ctx();
                 return true;
             }
             if (lv_key == LV_KEY_DOWN) {
-                s_ctx_set_cat = (s_ctx_set_cat + 1) % 10;
+                s_ctx_set_cat = (s_ctx_set_cat + 1) % SET_CAT_COUNT;
                 hal_audio_play(HAL_SFX_NAV);
                 app_settings_embed_set_tab(s_ctx_set_cat);
                 render_ctx_set_cats();
                 return true;
             }
             if (lv_key == LV_KEY_UP) {
-                s_ctx_set_cat = (s_ctx_set_cat + 9) % 10;
+                s_ctx_set_cat = (s_ctx_set_cat + SET_CAT_COUNT - 1) % SET_CAT_COUNT;
                 hal_audio_play(HAL_SFX_NAV);
                 app_settings_embed_set_tab(s_ctx_set_cat);
                 render_ctx_set_cats();
@@ -1020,8 +1022,8 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
                 update_ctx_hints();
                 return true;
             }
-            if (!ctrl && !alt && ((lv_key >= '1' && lv_key <= '9') || lv_key == '0')) {
-                int target = (lv_key == '0') ? 9 : (int)(lv_key - '1');
+            if (!ctrl && !alt && lv_key >= '1' && lv_key <= '9') {
+                int target = (int)(lv_key - '1');
                 hal_audio_play(HAL_SFX_NAV);
                 s_ctx_set_cat = target;
                 s_ctx_set_col = 1;

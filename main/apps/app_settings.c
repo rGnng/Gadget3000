@@ -1,7 +1,6 @@
 #include "apps/app_settings.h"
 #include "ui/ui_shell.h"
 #include "core/sys_state.h"
-#include "core/sd_config.h"
 #include "core/fonts.h"
 #include "core/ime.h"
 #include "core/theme.h"
@@ -32,7 +31,6 @@ typedef enum {
     SET_TAB_SOUND,
     SET_TAB_USBC,
     SET_TAB_LANGUAGE,
-    SET_TAB_SDCARD,
     SET_TAB_NEXTCLOUD,
     SET_TAB_BLUETOOTH,
     SET_TAB_ABOUT,
@@ -66,6 +64,7 @@ static lv_obj_t *s_live_wifi_lbl  = NULL;
 static lv_obj_t *s_live_nc_lbl    = NULL;
 static lv_obj_t *s_live_bt_lbl    = NULL;
 static lv_obj_t *s_live_mem_lbl   = NULL;
+static lv_obj_t *s_live_sd_lbl    = NULL;
 static lv_obj_t *s_live_bat_lbl   = NULL;
 static lv_obj_t *s_live_up_lbl    = NULL;
 
@@ -76,7 +75,6 @@ static hal_bt_device_t s_bt_devs[HAL_BT_MAX_DEVICES];
 static size_t          s_bt_dev_n        = 0;
 static bool            s_bt_was_scanning = false;
 static bool            s_last_hp_state   = false;
-static bool            s_last_sd_mounted = false;
 static char            s_pending_ssid[64];
 
 static lv_obj_t        *s_edit_scrim = NULL;
@@ -105,7 +103,6 @@ static int item_count(settings_tab_t tab)
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
-    case SET_TAB_SDCARD:    return 1;
     case SET_TAB_NEXTCLOUD: return 6;
     case SET_TAB_BLUETOOTH: return 3 + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
@@ -402,28 +399,6 @@ static void toggle_ime_scheme(void)
     g3k_state_save_settings();
     ui_shell_refresh_ime_ui();
     render_panel();
-}
-
-static void reload_sd_config(void)
-{
-    if (!hal_sdcard_is_mounted() && hal_sdcard_mount() != ESP_OK) {
-        ui_shell_toast("No SD card");
-        return;
-    }
-    if (g3k_state_load_sd() != ESP_OK) { ui_shell_toast("Load failed"); return; }
-
-    g3k_state_lock();
-    g3k_sys_settings_t st = g3k_state_get()->settings;
-    g3k_state_unlock();
-
-    bsp_display_brightness_set(st.brightness);
-    hal_rtc_apply_timezone(st.timezone);
-    hal_audio_apply_settings(st.sound_enabled, st.sound_volume);
-    g3k_ime_set_cn_scheme(st.ime_scheme == 1 ? G3K_IME_WB86 : G3K_IME_PY);
-    g3k_fonts_set_delta(st.font_delta);
-    g3k_theme_set((g3k_theme_id_t)st.theme);
-    ui_shell_refresh_fonts();
-    ui_shell_toast("Reloaded");
 }
 
 static void toggle_bluetooth(void)
@@ -808,9 +783,6 @@ static void activate_item(int idx)
     case SET_TAB_LANGUAGE:
         if (idx == 1)      { hal_audio_play(HAL_SFX_CONFIRM); toggle_ime_scheme(); }
         break;
-    case SET_TAB_SDCARD:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); reload_sd_config(); }
-        break;
     case SET_TAB_NEXTCLOUD:
         if (idx == 0)      { open_edit_modal(EDIT_NC_URL); }
         else if (idx == 1) { open_edit_modal(EDIT_NC_USER); }
@@ -921,6 +893,20 @@ static void fmt_time_val(bool use_24h, char *out, size_t sz)
     }
 }
 
+static void fmt_sd_val(const g3k_sdcard_state_t *sd, char *out, size_t sz)
+{
+    if (sd->mounted && sd->total_mb > 0) {
+        uint64_t used = sd->total_mb > sd->free_mb ? (sd->total_mb - sd->free_mb) : 0;
+        int pct = (int)((used * 100) / sd->total_mb);
+        snprintf(out, sz, "Mounted, %llu / %llu MB (%d%%)",
+                 (unsigned long long)used, (unsigned long long)sd->total_mb, pct);
+    } else if (sd->mounted) {
+        snprintf(out, sz, "Mounted");
+    } else {
+        snprintf(out, sz, "Offline");
+    }
+}
+
 static void render_panel(void)
 {
     if (!s_body) return;
@@ -928,7 +914,7 @@ static void render_panel(void)
 
     s_live_time_lbl = NULL;
     s_live_wifi_lbl = s_live_nc_lbl  = s_live_bt_lbl = NULL;
-    s_live_mem_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
+    s_live_mem_lbl  = s_live_sd_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
 
     if (s_tab == SET_TAB_NETWORK) {
         s_wifi_ap_n = hal_wifi_get_scan_results(s_wifi_aps, HAL_WIFI_MAX_APS);
@@ -1066,27 +1052,6 @@ static void render_panel(void)
         break;
     }
 
-    case SET_TAB_SDCARD: {
-        hal_sdcard_refresh_stats();
-        g3k_state_lock();
-        g3k_sdcard_state_t sd = g3k_state_get()->sdcard;
-        g3k_state_unlock();
-        s_last_sd_mounted = sd.mounted;
-
-        make_opt_row(s_body, "Reload Config", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_info_row(s_body, "Status", sd.mounted ? "Mounted" : "Offline",
-                      sd.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, NULL);
-
-        if (sd.mounted && sd.total_mb > 0) {
-            uint64_t used = sd.total_mb > sd.free_mb ? (sd.total_mb - sd.free_mb) : 0;
-            int pct = (int)((used * 100) / sd.total_mb);
-            char cap[64];
-            snprintf(cap, sizeof(cap), "%llu / %llu MB (%d%%)", (unsigned long long)used, (unsigned long long)sd.total_mb, pct);
-            make_info_row(s_body, "Used", cap, G3K_COL_TEXT_MUTED, NULL);
-        }
-        break;
-    }
-
     case SET_TAB_NEXTCLOUD: {
         g3k_state_lock();
         g3k_nextcloud_state_t nc = g3k_state_get()->nextcloud;
@@ -1142,14 +1107,17 @@ static void render_panel(void)
     }
 
     case SET_TAB_ABOUT: {
+        hal_sdcard_refresh_stats();
         g3k_state_lock();
         g3k_battery_state_t bat_st = g3k_state_get()->battery;
+        g3k_sdcard_state_t  sd_st  = g3k_state_get()->sdcard;
         g3k_state_unlock();
 
-        char mem[64], bat[64], up[32];
+        char mem[64], sd_str[64], bat[64], up[32];
         snprintf(mem, sizeof(mem), "PSRAM %u KB / SRAM %u KB",
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+        fmt_sd_val(&sd_st, sd_str, sizeof(sd_str));
         if (bat_st.present) {
             snprintf(bat, sizeof(bat), "%.2f V (%d%%)%s",
                      bat_st.voltage_v, bat_st.percent, bat_st.charging ? " CHG" : "");
@@ -1165,6 +1133,7 @@ static void render_panel(void)
         make_opt_row(s_body, "Tab5Launcher", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Reboot",       "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_info_row(s_body, "Version", G3K_APP_VERSION, G3K_COL_TEXT_MUTED, NULL);
+        make_info_row(s_body, "SD Card", sd_str, sd_st.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, &s_live_sd_lbl);
         make_info_row(s_body, "Memory",  mem, G3K_COL_TEXT_MUTED, &s_live_mem_lbl);
         make_info_row(s_body, "Power",   bat, G3K_COL_TEXT_MUTED, &s_live_bat_lbl);
         make_info_row(s_body, "Uptime",  up,  G3K_COL_TEXT_MUTED, &s_live_up_lbl);
@@ -1209,12 +1178,6 @@ static void settings_poll_cb(lv_timer_t *t)
             s_last_hp_state = hp;
             render_panel();
         }
-    } else if (s_tab == SET_TAB_SDCARD) {
-        bool mnt = hal_sdcard_is_mounted();
-        if (mnt != s_last_sd_mounted) {
-            s_last_sd_mounted = mnt;
-            render_panel();
-        }
     } else if (s_tab == SET_TAB_NEXTCLOUD && s_live_nc_lbl) {
         g3k_state_lock();
         g3k_nextcloud_state_t nc = g3k_state_get()->nextcloud;
@@ -1242,7 +1205,21 @@ static void settings_poll_cb(lv_timer_t *t)
     } else if (s_tab == SET_TAB_ABOUT) {
         g3k_state_lock();
         g3k_battery_state_t bat_st = g3k_state_get()->battery;
+        g3k_sdcard_state_t  sd_st  = g3k_state_get()->sdcard;
         g3k_state_unlock();
+        if (sd_st.mounted && sd_st.total_mb == 0) {
+            hal_sdcard_refresh_stats();
+            g3k_state_lock();
+            sd_st = g3k_state_get()->sdcard;
+            g3k_state_unlock();
+        }
+        if (s_live_sd_lbl) {
+            char sd_str[64];
+            fmt_sd_val(&sd_st, sd_str, sizeof(sd_str));
+            lv_label_set_text(s_live_sd_lbl, sd_str);
+            lv_obj_set_style_text_color(s_live_sd_lbl,
+                                        sd_st.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, 0);
+        }
         if (s_live_mem_lbl) {
             char mem[64];
             snprintf(mem, sizeof(mem), "PSRAM %u KB / SRAM %u KB",
@@ -1298,7 +1275,7 @@ void app_settings_embed_destroy(void)
     s_body = NULL;
     s_live_time_lbl = NULL;
     s_live_wifi_lbl = s_live_nc_lbl  = s_live_bt_lbl = NULL;
-    s_live_mem_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
+    s_live_mem_lbl  = s_live_sd_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
     s_on_focus_cb = NULL;
     s_on_leave_cb = NULL;
     s_wifi_scanning   = false;

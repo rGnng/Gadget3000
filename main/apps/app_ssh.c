@@ -222,20 +222,7 @@ static uint32_t xterm256_rgb(int n)
 
 static int unicode_width(uint32_t cp)
 {
-    if (cp < 0x20 || cp == 0x7F) return 0;
-    if (cp < 0x1100) return 1;
-    if ((cp >= 0x1100 && cp <= 0x115F) ||
-        (cp >= 0x2E80 && cp <= 0xA4CF) ||
-        (cp >= 0xAC00 && cp <= 0xD7A3) ||
-        (cp >= 0xF900 && cp <= 0xFAFF) ||
-        (cp >= 0xFE10 && cp <= 0xFE6F) ||
-        (cp >= 0xFF00 && cp <= 0xFF60) ||
-        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-        (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-        (cp >= 0x20000 && cp <= 0x2FFFD)) {
-        return 2;
-    }
-    return 1;
+    return g3k_unicode_cell_width(cp);
 }
 
 static size_t encode_utf8(uint32_t cp, char out[4])
@@ -2269,10 +2256,11 @@ void app_ssh_create(lv_obj_t *parent)
     s_term_idx  = st->settings.ssh_term_type < 3 ? st->settings.ssh_term_type : 1;
     g3k_state_unlock();
 
-    /* Compute terminal metrics from monospace font */
-    int32_t lh = lv_font_get_line_height(f->mono_sm);
+    /* Compute terminal metrics from strict 1:2 monospace terminal font */
+    const lv_font_t *tf = f->term_mono ? f->term_mono : f->mono_sm;
+    int32_t lh = lv_font_get_line_height(tf);
     s_row_h = (lh > 0 ? lh : 18) + 4;
-    int32_t gw = lv_font_get_glyph_width(f->mono_sm, 'M', 0);
+    int32_t gw = f->term_cell_w > 0 ? f->term_cell_w : lv_font_get_glyph_width(tf, 'M', 0);
     if (gw < 7) gw = 10;
     s_cell_w = gw;
     int32_t cols = (G3K_SCREEN_W - 28) / s_cell_w;
@@ -2330,7 +2318,7 @@ void app_ssh_create(lv_obj_t *parent)
         lv_spangroup_set_max_lines(sg, 1);
         lv_obj_set_size(sg, G3K_SCREEN_W - 28, s_row_h);
         lv_obj_set_pos(sg, 14, 8 + i * s_row_h);
-        lv_obj_set_style_text_font(sg, f->mono_sm, 0);
+        lv_obj_set_style_text_font(sg, tf, 0);
         lv_obj_set_style_text_color(sg, G3K_COL_TERM_FG, 0);
         lv_obj_set_style_bg_opa(sg, LV_OPA_TRANSP, 0);
         lv_obj_remove_flag(sg, LV_OBJ_FLAG_CLICKABLE);

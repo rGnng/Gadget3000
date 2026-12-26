@@ -1474,10 +1474,11 @@ void app_serial_create(lv_obj_t *parent)
         s_next_trans = -1;
     }
 
-    /* Compute terminal metrics from monospace font */
-    int32_t lh = lv_font_get_line_height(f->mono_sm);
+    /* Compute terminal metrics from strict 1:2 monospace terminal font */
+    const lv_font_t *tf = f->term_mono ? f->term_mono : f->mono_sm;
+    int32_t lh = lv_font_get_line_height(tf);
     s_row_h = (lh > 0 ? lh : 18) + 4;
-    int32_t gw = lv_font_get_glyph_width(f->mono_sm, 'M', 0);
+    int32_t gw = f->term_cell_w > 0 ? f->term_cell_w : lv_font_get_glyph_width(tf, 'M', 0);
     if (gw < 7) gw = 10;
     int32_t cols = (G3K_SCREEN_W - 28) / gw;
     if (cols < 40) cols = 40;
@@ -1514,7 +1515,7 @@ void app_serial_create(lv_obj_t *parent)
         lv_label_set_long_mode(rl, LV_LABEL_LONG_CLIP);
         lv_obj_set_size(rl, G3K_SCREEN_W - 28, s_row_h);
         lv_obj_set_pos(rl, 14, 8 + i * s_row_h);
-        lv_obj_set_style_text_font(rl, f->mono_sm, 0);
+        lv_obj_set_style_text_font(rl, tf, 0);
         lv_obj_set_style_text_color(rl, G3K_COL_TERM_FG, 0);
         lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
         s_row_lbl[i] = rl;

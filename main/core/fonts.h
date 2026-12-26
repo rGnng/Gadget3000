@@ -22,7 +22,11 @@ typedef struct {
     lv_font_t *cjk_lg;     /* NotoSansSC Subset fallback (large) */
     const lv_font_t *sym_md; /* Built-in LVGL symbol font */
     const lv_font_t *sym_lg; /* Built-in LVGL symbol font */
+    const lv_font_t *term_mono; /* Strict 1:2 cell-snapped monospace font (ASCII=1x, CJK=2x) */
+    int32_t          term_cell_w;
 } g3k_fonts_t;
+
+int g3k_unicode_cell_width(uint32_t cp);
 
 esp_err_t          g3k_fonts_init(int delta_px);
 esp_err_t          g3k_fonts_set_delta(int delta_px);

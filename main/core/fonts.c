@@ -23,6 +23,157 @@ static bool s_inited = false;
 static bool s_has_old = false;
 static int  s_delta_px = 0;
 
+/* ==================== STRICT 1:2 MONOSPACE TERMINAL FONT WRAPPER ==================== */
+typedef struct {
+    const lv_font_t *base;
+    int32_t          cell_w;
+} term_font_wrap_t;
+
+static term_font_wrap_t s_term_wrap_mono[2];
+static term_font_wrap_t s_term_wrap_cjk[2];
+static term_font_wrap_t s_term_wrap_miss[2];
+static lv_font_t        s_term_font_mono[2];
+static lv_font_t        s_term_font_cjk[2];
+static lv_font_t        s_term_font_miss[2];
+static int              s_term_slot = 0;
+
+int g3k_unicode_cell_width(uint32_t cp)
+{
+    if (cp < 0x20 || cp == 0x7F) return 0;
+    /* Zero-width combining marks, joiners & emoji variation selectors */
+    if ((cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0xE0100 && cp <= 0xE01EF)) {
+        return 0;
+    }
+    if (cp < 0x1100) return 1;
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+        (cp >= 0x20000 && cp <= 0x2FFFD)) {
+        return 2;
+    }
+    return 1;
+}
+
+static bool term_wrap_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_out,
+                                    uint32_t letter, uint32_t letter_next)
+{
+    (void)letter_next;
+    const term_font_wrap_t *w = (const term_font_wrap_t *)font->dsc;
+    if (!w || !w->base) return false;
+
+    if (!w->base->get_glyph_dsc(w->base, dsc_out, letter, 0)) {
+        return false;
+    }
+    if (dsc_out->is_placeholder) {
+        return false;
+    }
+
+    int cols = g3k_unicode_cell_width(letter);
+    uint16_t target_adv = (uint16_t)(cols * w->cell_w);
+    int32_t extra = (int32_t)target_adv - (int32_t)dsc_out->adv_w;
+    if (extra > 0) {
+        dsc_out->ofs_x = (int16_t)(dsc_out->ofs_x + extra / 2);
+    }
+    dsc_out->adv_w = target_adv;
+    return true;
+}
+
+static const void *term_wrap_get_glyph_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf)
+{
+    const lv_font_t *wrapper = g_dsc->resolved_font;
+    const term_font_wrap_t *w = wrapper ? (const term_font_wrap_t *)wrapper->dsc : NULL;
+    if (!w || !w->base || !w->base->get_glyph_bitmap) return NULL;
+    g_dsc->resolved_font = w->base;
+    const void *res = w->base->get_glyph_bitmap(g_dsc, draw_buf);
+    g_dsc->resolved_font = wrapper;
+    return res;
+}
+
+static void term_wrap_release_glyph(const lv_font_t *font, lv_font_glyph_dsc_t *g_dsc)
+{
+    const term_font_wrap_t *w = font ? (const term_font_wrap_t *)font->dsc : NULL;
+    if (w && w->base && w->base->release_glyph) {
+        w->base->release_glyph(w->base, g_dsc);
+    }
+}
+
+/* Final fallback for emojis / missing glyphs: never breaks column grid */
+static bool term_miss_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_out,
+                                    uint32_t letter, uint32_t letter_next)
+{
+    (void)letter_next;
+    const term_font_wrap_t *w = (const term_font_wrap_t *)font->dsc;
+    int32_t cw = w ? w->cell_w : 10;
+    int cols = g3k_unicode_cell_width(letter);
+    dsc_out->adv_w          = (uint16_t)(cols * cw);
+    dsc_out->box_w          = 0;
+    dsc_out->box_h          = 0;
+    dsc_out->ofs_x          = 0;
+    dsc_out->ofs_y          = 0;
+    dsc_out->format         = LV_FONT_GLYPH_FORMAT_NONE;
+    dsc_out->is_placeholder = false;
+    return true;
+}
+
+static const void *term_miss_get_glyph_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf)
+{
+    (void)g_dsc; (void)draw_buf;
+    return NULL;
+}
+
+static void build_term_mono_font(const lv_font_t *mono, const lv_font_t *cjk)
+{
+    s_term_slot ^= 1;
+    int k = s_term_slot;
+
+    int32_t cw = lv_font_get_glyph_width(mono, 'M', 0);
+    if (cw < 6) cw = 10;
+
+    s_term_wrap_mono[k].base   = mono;
+    s_term_wrap_mono[k].cell_w = cw;
+    s_term_wrap_cjk[k].base    = cjk;
+    s_term_wrap_cjk[k].cell_w  = cw;
+    s_term_wrap_miss[k].base   = NULL;
+    s_term_wrap_miss[k].cell_w = cw;
+
+    s_term_font_miss[k]                  = *mono;
+    s_term_font_miss[k].get_glyph_dsc    = term_miss_get_glyph_dsc;
+    s_term_font_miss[k].get_glyph_bitmap = term_miss_get_glyph_bitmap;
+    s_term_font_miss[k].release_glyph    = NULL;
+    s_term_font_miss[k].dsc              = &s_term_wrap_miss[k];
+    s_term_font_miss[k].kerning          = LV_FONT_KERNING_NONE;
+    s_term_font_miss[k].fallback         = NULL;
+
+    s_term_font_cjk[k]                   = *cjk;
+    s_term_font_cjk[k].line_height       = mono->line_height;
+    s_term_font_cjk[k].base_line         = mono->base_line;
+    s_term_font_cjk[k].get_glyph_dsc     = term_wrap_get_glyph_dsc;
+    s_term_font_cjk[k].get_glyph_bitmap  = term_wrap_get_glyph_bitmap;
+    s_term_font_cjk[k].release_glyph     = term_wrap_release_glyph;
+    s_term_font_cjk[k].dsc               = &s_term_wrap_cjk[k];
+    s_term_font_cjk[k].kerning           = LV_FONT_KERNING_NONE;
+    s_term_font_cjk[k].fallback          = &s_term_font_miss[k];
+
+    s_term_font_mono[k]                  = *mono;
+    s_term_font_mono[k].get_glyph_dsc    = term_wrap_get_glyph_dsc;
+    s_term_font_mono[k].get_glyph_bitmap = term_wrap_get_glyph_bitmap;
+    s_term_font_mono[k].release_glyph    = term_wrap_release_glyph;
+    s_term_font_mono[k].dsc              = &s_term_wrap_mono[k];
+    s_term_font_mono[k].kerning          = LV_FONT_KERNING_NONE;
+    s_term_font_mono[k].fallback         = &s_term_font_cjk[k];
+
+    s_fonts.term_mono   = &s_term_font_mono[k];
+    s_fonts.term_cell_w = cw;
+}
+
 static int32_t clamp_px(int32_t px)
 {
     if (px < 10) return 10;
@@ -77,6 +228,7 @@ static void build_fonts(int delta_px)
 
     s_fonts.sym_md     = &lv_font_montserrat_20;
     s_fonts.sym_lg     = &lv_font_montserrat_24;
+    build_term_mono_font(s_fonts.mono_sm, s_fonts.cjk_sm);
 }
 
 esp_err_t g3k_fonts_init(int delta_px)

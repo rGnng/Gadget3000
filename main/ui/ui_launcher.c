@@ -99,7 +99,10 @@ static edit_field_t s_edit_field = EDIT_FIELD_NONE;
 /* SSH New/Edit Host modal state */
 static lv_obj_t    *s_host_scrim    = NULL;
 static lv_obj_t    *s_host_tas[5];  /* 0:Name, 1:Host, 2:Port, 3:User, 4:Pass */
-static int          s_host_focus    = 0;
+static lv_obj_t    *s_host_mode_box = NULL;
+static lv_obj_t    *s_host_mode_lbl = NULL;
+static int          s_host_focus    = 0; /* 0..4: text inputs, 5: Mode (SSH/Rex) */
+static uint8_t      s_host_mode     = G3K_SSH_MODE_SSH;
 static int          s_host_edit_idx = -1; /* -1=New, >=0=Edit existing */
 
 /* SSH Delete Host confirmation modal state */
@@ -292,12 +295,13 @@ static void build_sub_items(g3k_app_id_t app_id)
         size_t n = st->ssh_host_count;
         if (n > G3K_MAX_SSH_HOSTS) n = G3K_MAX_SSH_HOSTS;
         for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 6; i++) {
-            char dst[48];
+            char dst[56];
+            const char *pfx = (st->ssh_hosts[i].mode == G3K_SSH_MODE_REX) ? "REX  " : "";
             if (st->ssh_hosts[i].user[0]) {
-                snprintf(dst, sizeof(dst), "%.14s@%.22s:%u",
+                snprintf(dst, sizeof(dst), "%s%.14s@%.20s:%u", pfx,
                          st->ssh_hosts[i].user, st->ssh_hosts[i].host, (unsigned)st->ssh_hosts[i].port);
             } else {
-                snprintf(dst, sizeof(dst), "%.38s:%u",
+                snprintf(dst, sizeof(dst), "%s%.34s:%u", pfx,
                          st->ssh_hosts[i].host, (unsigned)st->ssh_hosts[i].port);
             }
             const char *nm = st->ssh_hosts[i].name[0] ? st->ssh_hosts[i].name : st->ssh_hosts[i].host;
@@ -570,15 +574,25 @@ static void close_ssh_host_modal(void)
         s_host_scrim = NULL;
     }
     for (int i = 0; i < 5; i++) s_host_tas[i] = NULL;
+    s_host_mode_box = s_host_mode_lbl = NULL;
     s_host_focus    = 0;
+    s_host_mode     = G3K_SSH_MODE_SSH;
     s_host_edit_idx = -1;
     update_launcher_hints();
+}
+
+static void update_ssh_host_mode_ui(void)
+{
+    if (s_host_mode_lbl) {
+        lv_label_set_text(s_host_mode_lbl,
+                          s_host_mode == G3K_SSH_MODE_REX ? "<  Rex  >" : "<  SSH  >");
+    }
 }
 
 static void focus_ssh_host_field(int idx)
 {
     if (idx < 0) idx = 0;
-    if (idx > 4) idx = 4;
+    if (idx > 5) idx = 5;
     s_host_focus = idx;
     for (int i = 0; i < 5; i++) {
         if (!s_host_tas[i]) continue;
@@ -588,6 +602,10 @@ static void focus_ssh_host_field(int idx)
         } else {
             lv_obj_remove_state(s_host_tas[i], LV_STATE_FOCUSED);
         }
+    }
+    if (s_host_mode_box) {
+        lv_obj_set_style_border_color(s_host_mode_box,
+            idx == 5 ? G3K_COL_FOCUS_BG : G3K_COL_BORDER_STRONG, 0);
     }
 }
 
@@ -602,6 +620,7 @@ static void confirm_ssh_host_modal(void)
     const char *port_s = lv_textarea_get_text(s_host_tas[2]);
     snprintf(h.user, sizeof(h.user), "%s", lv_textarea_get_text(s_host_tas[3]));
     snprintf(h.pass, sizeof(h.pass), "%s", lv_textarea_get_text(s_host_tas[4]));
+    h.mode = (s_host_mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_REX : G3K_SSH_MODE_SSH;
 
     trim_inplace(h.name);
     trim_inplace(h.host);
@@ -651,10 +670,7 @@ static void confirm_ssh_host_modal(void)
 
 static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
-    (void)hid; (void)ctx;
-    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 5) ? s_host_tas[s_host_focus] : NULL;
-    if (!ta) return true;
-
+    (void)ctx;
     bool ctrl = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL)) != 0;
     bool alt  = (mod & (HAL_MOD_LALT  | HAL_MOD_RALT))  != 0;
     bool gui  = (mod & (HAL_MOD_LGUI  | HAL_MOD_RGUI))  != 0;
@@ -662,15 +678,29 @@ static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, voi
     if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_ssh_host_modal(); return true; }
     if (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_DOWN) {
         hal_audio_play(HAL_SFX_NAV);
-        focus_ssh_host_field((s_host_focus + 1) % 5);
+        focus_ssh_host_field((s_host_focus + 1) % 6);
         return true;
     }
     if (lv_key == LV_KEY_PREV || lv_key == LV_KEY_UP) {
         hal_audio_play(HAL_SFX_NAV);
-        focus_ssh_host_field((s_host_focus + 4) % 5);
+        focus_ssh_host_field((s_host_focus + 5) % 6);
         return true;
     }
     if (lv_key == LV_KEY_ENTER) { confirm_ssh_host_modal(); return true; }
+
+    if (s_host_focus == 5) {
+        if (lv_key == LV_KEY_LEFT || lv_key == LV_KEY_RIGHT ||
+            lv_key == '[' || lv_key == ']' || lv_key == ' ') {
+            s_host_mode = (s_host_mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_SSH : G3K_SSH_MODE_REX;
+            hal_audio_play(HAL_SFX_NAV);
+            update_ssh_host_mode_ui();
+            return true;
+        }
+        return true;
+    }
+
+    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 5) ? s_host_tas[s_host_focus] : NULL;
+    if (!ta) return true;
     if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; } /* Ctrl+U */
     if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
     if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
@@ -701,6 +731,15 @@ static void on_host_field_click(lv_event_t *e)
     focus_ssh_host_field(idx);
 }
 
+static void on_host_mode_click(lv_event_t *e)
+{
+    (void)e;
+    focus_ssh_host_field(5);
+    s_host_mode = (s_host_mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_SSH : G3K_SSH_MODE_REX;
+    hal_audio_play(HAL_SFX_NAV);
+    update_ssh_host_mode_ui();
+}
+
 static void on_host_scrim_click(lv_event_t *e)
 {
     if (lv_event_get_target(e) == s_host_scrim) {
@@ -722,6 +761,7 @@ static void open_ssh_host_modal(int edit_idx)
     g3k_ssh_host_t init_h;
     memset(&init_h, 0, sizeof(init_h));
     init_h.port = 22;
+    init_h.mode = G3K_SSH_MODE_SSH;
     s_host_edit_idx = -1;
     if (edit_idx >= 0) {
         g3k_state_lock();
@@ -733,6 +773,7 @@ static void open_ssh_host_modal(int edit_idx)
         }
         g3k_state_unlock();
     }
+    s_host_mode = (init_h.mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_REX : G3K_SSH_MODE_SSH;
 
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_group_t *grp = hal_input_get_group();
@@ -813,6 +854,41 @@ static void open_ssh_host_modal(int edit_idx)
         if (grp) lv_group_remove_obj(ta);
         s_host_tas[i] = ta;
     }
+
+    /* Mode selector row: SSH (default) / Rex */
+    lv_obj_t *mrow = lv_obj_create(body);
+    lv_obj_remove_flag(mrow, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(mrow, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(mrow, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(mrow, 0, 0);
+    lv_obj_set_style_pad_all(mrow, 0, 0);
+    lv_obj_set_flex_flow(mrow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(mrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(mrow, 12, 0);
+
+    lv_obj_t *mlbl = lv_label_create(mrow);
+    lv_label_set_text(mlbl, "Mode");
+    lv_obj_set_width(mlbl, 112);
+    lv_obj_set_style_text_font(mlbl, f->ui_sm, 0);
+    lv_obj_set_style_text_color(mlbl, G3K_COL_TEXT_MUTED, 0);
+
+    s_host_mode_box = lv_button_create(mrow);
+    lv_obj_set_size(s_host_mode_box, 180, 42);
+    lv_obj_set_style_bg_color(s_host_mode_box, G3K_COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_host_mode_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_host_mode_box, G3K_COL_BORDER_STRONG, 0);
+    lv_obj_set_style_border_width(s_host_mode_box, 1, 0);
+    lv_obj_set_style_radius(s_host_mode_box, 0, 0);
+    lv_obj_set_style_shadow_width(s_host_mode_box, 0, 0);
+    lv_obj_set_style_pad_all(s_host_mode_box, 0, 0);
+    lv_obj_add_event_cb(s_host_mode_box, on_host_mode_click, LV_EVENT_CLICKED, NULL);
+    if (grp) lv_group_remove_obj(s_host_mode_box);
+
+    s_host_mode_lbl = lv_label_create(s_host_mode_box);
+    lv_obj_center(s_host_mode_lbl);
+    lv_obj_set_style_text_font(s_host_mode_lbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_host_mode_lbl, G3K_COL_TEXT, 0);
+    update_ssh_host_mode_ui();
 
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);

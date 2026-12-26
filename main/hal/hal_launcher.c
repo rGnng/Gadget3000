@@ -154,10 +154,11 @@ static void handle_serial_cmd(const char *line)
         g3k_state_t *st = g3k_state_get();
         printf("@HOSTS count=%u\n", (unsigned)st->ssh_host_count);
         for (size_t i = 0; i < st->ssh_host_count; i++) {
-            printf("@HOST %u name=\"%s\" host=\"%s\" port=%u user=\"%s\" has_pass=%d\n",
+            printf("@HOST %u name=\"%s\" host=\"%s\" port=%u user=\"%s\" has_pass=%d mode=%s\n",
                    (unsigned)i, st->ssh_hosts[i].name, st->ssh_hosts[i].host,
                    (unsigned)st->ssh_hosts[i].port, st->ssh_hosts[i].user,
-                   st->ssh_hosts[i].pass[0] ? 1 : 0);
+                   st->ssh_hosts[i].pass[0] ? 1 : 0,
+                   st->ssh_hosts[i].mode == G3K_SSH_MODE_REX ? "rex" : "ssh");
         }
         g3k_state_unlock();
     } else if (strcasecmp(line, "sshkey") == 0) {

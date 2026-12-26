@@ -129,12 +129,18 @@ typedef struct {
     bool     tab5_kbd_attached;
 } g3k_peripherals_t;
 
+typedef enum {
+    G3K_SSH_MODE_SSH = 0,
+    G3K_SSH_MODE_REX = 1,
+} g3k_ssh_mode_t;
+
 typedef struct {
     char     name[32];
     char     host[64];
     uint16_t port;
     char     user[32];
     char     pass[64];
+    uint8_t  mode; /* g3k_ssh_mode_t: 0=SSH (default), 1=Rex */
 } g3k_ssh_host_t;
 
 typedef struct {

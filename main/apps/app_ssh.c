@@ -4,6 +4,7 @@
 #include "core/theme.h"
 #include "core/sys_state.h"
 #include "core/ssh_key.h"
+#include "core/rex_client.h"
 #include "hal/hal_sdcard.h"
 #include "hal/hal_input.h"
 #include "hal/hal_audio.h"
@@ -28,7 +29,7 @@
 
 static const char *TAG = "app_ssh";
 
-#define SSH_RX_RING_SZ    16384
+#define SSH_RX_RING_SZ    65536
 #define SSH_TX_BUF_SZ     1024
 #define TERM_SCROLL_MAX   256   /* Power-of-2 main-screen scrollback ring in PSRAM */
 #define TERM_MAX_COLS     160
@@ -167,11 +168,24 @@ static char              s_prompt_reply[96];
 static bool              s_prompt_submitted = false;
 static bool              s_prompt_aborted   = false;
 
-static uint8_t       s_rx_buf[SSH_RX_RING_SZ];
+static uint8_t      *s_rx_buf = NULL;
 static size_t        s_rx_len = 0;
 static uint8_t       s_tx_buf[SSH_TX_BUF_SZ];
 static size_t        s_tx_len = 0;
 static ssh_profile_t s_active_prof;
+
+/* Rex session state (active when s_active_prof.mode == G3K_SSH_MODE_REX) */
+static rex_client_t  *s_rex       = NULL;
+static volatile bool  s_rex_dirty = false;
+static rex_snapshot_t s_rex_snap;
+static char           s_rex_pick_lbls[REX_MAX_BLOCKS][64];
+static char           s_rex_pick_vals[REX_MAX_BLOCKS][24];
+static char           s_rex_pick_ids[REX_MAX_BLOCKS][REX_ID_MAX];
+
+static bool is_rex_mode(void)
+{
+    return s_has_prof && s_active_prof.mode == G3K_SSH_MODE_REX;
+}
 
 /* Keyboard-interactive auth password carrier (used strictly on ssh_worker_task) */
 static const char *s_kbdint_pass = NULL;
@@ -1178,7 +1192,7 @@ static void on_term_touch(lv_event_t *e)
 /* ==================== RX / TX RING & PROMPT SYNC ==================== */
 static void ssh_rx_append(const void *s, size_t n)
 {
-    if (!s_io_mtx || !s || n == 0) return;
+    if (!s_io_mtx || !s_rx_buf || !s || n == 0) return;
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
         size_t avail = SSH_RX_RING_SZ - s_rx_len;
         if (n > avail) n = avail;
@@ -1210,6 +1224,11 @@ static bool ssh_tx_queue(const void *s, size_t n)
     if (!s_io_mtx || !s || n == 0 || !s_connected) return false;
     bool ok = false;
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (s_rex) {
+            rex_client_t *rc = s_rex;
+            xSemaphoreGive(s_io_mtx);
+            return rex_client_queue_input(rc, (const uint8_t *)s, n);
+        }
         size_t avail = SSH_TX_BUF_SZ - s_tx_len;
         if (n > avail) n = avail;
         if (n > 0) {
@@ -1220,6 +1239,34 @@ static bool ssh_tx_queue(const void *s, size_t n)
         xSemaphoreGive(s_io_mtx);
     }
     return ok;
+}
+
+static void rex_queue_cmd_safe(rex_cmd_type_t type, const char *id1, const char *id2)
+{
+    if (!s_io_mtx) return;
+    if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        rex_client_t *rc = s_rex;
+        xSemaphoreGive(s_io_mtx);
+        if (rc) rex_client_queue_cmd(rc, type, id1, id2);
+    }
+}
+
+static void rex_on_rx(const uint8_t *data, size_t len, void *ctx)
+{
+    (void)ctx;
+    ssh_rx_append(data, len);
+}
+
+static void rex_on_toast(const char *msg, void *ctx)
+{
+    (void)ctx;
+    ssh_queue_toast(msg);
+}
+
+static void rex_on_state_changed(void *ctx)
+{
+    (void)ctx;
+    s_rex_dirty = true;
 }
 
 static bool wait_for_prompt(ssh_prompt_t mode, char *out, size_t out_sz)
@@ -1650,13 +1697,72 @@ static void ssh_worker_task(void *arg)
         goto cleanup;
     }
 
+    int pty_cols = s_vis_cols > 20 ? (int)s_vis_cols : 80;
+    int pty_rows = s_vis_rows > 4  ? (int)s_vis_rows : 24;
+
+    if (s_active_prof.mode == G3K_SSH_MODE_REX) {
+        if (keepalive > 0) {
+            libssh2_keepalive_config(session, 1, keepalive);
+        }
+        rex_callbacks_t cbs = {
+            .on_rx            = rex_on_rx,
+            .on_toast         = rex_on_toast,
+            .on_state_changed = rex_on_state_changed,
+            .ctx              = NULL,
+        };
+        rex_client_t *rex = rex_client_create(session, &cbs, pty_cols, pty_rows);
+        if (!rex) {
+            ssh_rx_str("Rex alloc failed\r\n");
+            goto cleanup;
+        }
+        if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            s_rex = rex;
+            xSemaphoreGive(s_io_mtx);
+        }
+        if (!rex_client_start(rex, &s_running)) {
+            if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+                s_rex = NULL;
+                xSemaphoreGive(s_io_mtx);
+            }
+            rex_client_destroy(rex);
+            goto cleanup;
+        }
+        s_connected = true;
+        s_rex_dirty = true;
+
+        TickType_t last_ka = xTaskGetTickCount();
+        while (s_running) {
+            if (s_winch_pending) {
+                s_winch_pending = false;
+                int wc = s_vis_cols > 20 ? (int)s_vis_cols : 80;
+                int wr = s_vis_rows > 4  ? (int)s_vis_rows : 24;
+                rex_client_queue_resize(rex, wc, wr);
+            }
+            if (!rex_client_poll(rex, &s_running)) {
+                break;
+            }
+            if (keepalive > 0 && (xTaskGetTickCount() - last_ka) >= pdMS_TO_TICKS(keepalive * 1000U)) {
+                int next_ka = 0;
+                libssh2_keepalive_send(session, &next_ka);
+                last_ka = xTaskGetTickCount();
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            s_rex = NULL;
+            xSemaphoreGive(s_io_mtx);
+        }
+        rex_client_destroy(rex);
+        s_rex_dirty = true;
+        goto cleanup;
+    }
+
     channel = libssh2_channel_open_session(session);
     if (!channel) { ssh_rx_str("Channel open failed\r\n"); goto cleanup; }
 
     static const char *const k_terms[3] = { "dumb", "vt100", "xterm-256color" };
     const char *term_s = k_terms[term_idx < 3 ? term_idx : 1];
-    int pty_cols = s_vis_cols > 20 ? (int)s_vis_cols : 80;
-    int pty_rows = s_vis_rows > 4  ? (int)s_vis_rows : 24;
     libssh2_channel_request_pty_ex(channel, term_s, (unsigned int)strlen(term_s),
                                    NULL, 0, pty_cols, pty_rows, 0, 0);
     if (libssh2_channel_shell(channel) != 0) {
@@ -1742,22 +1848,58 @@ static void update_chrome(bool force)
 
     const char *nm = s_active_prof.name[0] ? s_active_prof.name : s_active_prof.host;
     const char *st_s = (st == 3) ? "CONNECTED" : (st == 2 ? "AUTH" : (st == 1 ? "CONNECTING" : "DISCONNECTED"));
-    char sub[96];
-    if (s_has_prof) {
-        snprintf(sub, sizeof(sub), "%.48s  %s", nm, st_s);
-    } else {
+    bool rex_m = is_rex_mode();
+
+    char sub[112];
+    if (!s_has_prof) {
         snprintf(sub, sizeof(sub), "NO HOST");
+    } else if (rex_m && st == 3 && s_rex_snap.session_id[0]) {
+        const char *sl = s_rex_snap.session_label[0] ? s_rex_snap.session_label : "session";
+        const char *bl = s_rex_snap.block_label[0] ? s_rex_snap.block_label
+                       : (s_rex_snap.window_label[0] ? s_rex_snap.window_label : "");
+        const char *ps = s_rex_snap.prog_state;
+        bool show_ps = ps[0] && strcasecmp(ps, "idle") != 0;
+        if (bl[0] && show_ps) {
+            snprintf(sub, sizeof(sub), "%.24s / %.24s  [%s]", sl, bl, ps);
+        } else if (bl[0]) {
+            snprintf(sub, sizeof(sub), "%.28s / %.28s", sl, bl);
+        } else if (show_ps) {
+            snprintf(sub, sizeof(sub), "%.36s  [%s]", sl, ps);
+        } else {
+            snprintf(sub, sizeof(sub), "%.48s", sl);
+        }
+    } else {
+        snprintf(sub, sizeof(sub), "%.48s  %s", nm, st_s);
     }
-    ui_shell_set_top_title("SSH", sub);
+    ui_shell_set_top_title(rex_m ? "REX" : "SSH", sub);
 
     static const char *const k_terms[3] = { "DUMB", "VT100", "XTERM" };
-    char right[80];
+    char right[88];
     if (s_has_prof) {
-        snprintf(right, sizeof(right), "%.30s:%u  %s  %s",
-                 s_active_prof.host,
-                 (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
-                 s_live_mode ? "LIVE" : "LINE",
-                 k_terms[s_term_idx < 3 ? s_term_idx : 1]);
+        if (rex_m) {
+            int cur_i = 0;
+            for (int i = 0; i < s_rex_snap.block_count; i++) {
+                if (strcmp(s_rex_snap.blocks[i].id, s_rex_snap.block_id) == 0) { cur_i = i + 1; break; }
+            }
+            if (st == 3 && s_rex_snap.block_count > 0) {
+                snprintf(right, sizeof(right), "%.24s:%u  %s  REX %d/%d",
+                         s_active_prof.host,
+                         (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
+                         s_live_mode ? "LIVE" : "LINE",
+                         cur_i > 0 ? cur_i : 1, s_rex_snap.block_count);
+            } else {
+                snprintf(right, sizeof(right), "%.28s:%u  %s  REX",
+                         s_active_prof.host,
+                         (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
+                         s_live_mode ? "LIVE" : "LINE");
+            }
+        } else {
+            snprintf(right, sizeof(right), "%.30s:%u  %s  %s",
+                     s_active_prof.host,
+                     (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
+                     s_live_mode ? "LIVE" : "LINE",
+                     k_terms[s_term_idx < 3 ? s_term_idx : 1]);
+        }
     } else {
         snprintf(right, sizeof(right), "SSH2  %s", s_live_mode ? "LIVE" : "LINE");
     }
@@ -1774,9 +1916,10 @@ static void start_session(void)
     s_running      = true;
     s_last_hdr_st  = -1;
     s_last_prompt  = (ssh_prompt_t)-1;
+    memset(&s_rex_snap, 0, sizeof(s_rex_snap));
     update_chrome(true);
 
-    if (xTaskCreate(ssh_worker_task, "g3k_ssh", 20480, NULL, 5, NULL) != pdTRUE) {
+    if (xTaskCreate(ssh_worker_task, "g3k_ssh", 24576, NULL, 5, NULL) != pdTRUE) {
         s_running = false;
         ui_shell_toast("Task error");
         update_chrome(true);
@@ -1890,8 +2033,20 @@ static bool ssh_live_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
 
     if (gui) return false;
 
-    /* Alt + printable -> ESC + char (Meta key for TUI / emacs / readline) */
+    /* Alt + printable -> Rex pane cycle on Alt+[/], else ESC + char (Meta key) */
     if (alt) {
+        if (is_rex_mode() && s_connected) {
+            if (lv_key == '[' || hid == 0x2F) {
+                hal_audio_play(HAL_SFX_NAV);
+                rex_queue_cmd_safe(REX_CMD_PREV_BLOCK, NULL, NULL);
+                return true;
+            }
+            if (lv_key == ']' || hid == 0x30) {
+                hal_audio_play(HAL_SFX_NAV);
+                rex_queue_cmd_safe(REX_CMD_NEXT_BLOCK, NULL, NULL);
+                return true;
+            }
+        }
         if (lv_key >= 0x20 && lv_key <= 0x7E) {
             uint8_t seq[2] = { 0x1B, (uint8_t)lv_key };
             send_live_bytes(seq, 2);
@@ -2148,15 +2303,117 @@ static void adj_live(int delta, char *out, size_t sz, void *ud)
     snprintf(out, sz, "%s", s_live_mode ? "Live" : "Line");
 }
 
+static void rex_pick_block_cb(void *ud)
+{
+    int idx = (int)(intptr_t)ud;
+    if (idx >= 0 && idx < REX_MAX_BLOCKS && s_rex_pick_ids[idx][0]) {
+        rex_queue_cmd_safe(REX_CMD_SWITCH_BLOCK, s_rex_pick_ids[idx], NULL);
+    }
+}
+
+static void rex_pick_session_cb(void *ud)
+{
+    int idx = (int)(intptr_t)ud;
+    if (idx >= 0 && idx < REX_MAX_SESSIONS && s_rex_pick_ids[idx][0]) {
+        rex_queue_cmd_safe(REX_CMD_SWITCH_SESSION, s_rex_pick_ids[idx], NULL);
+    }
+}
+
+static void ctx_rex_panes(void *ud)
+{
+    (void)ud;
+    if (s_rex_snap.block_count <= 0) {
+        ui_shell_toast("No panes");
+        return;
+    }
+    g3k_ctx_item_t items[REX_MAX_BLOCKS];
+    int n = s_rex_snap.block_count;
+    if (n > REX_MAX_BLOCKS) n = REX_MAX_BLOCKS;
+    for (int i = 0; i < n; i++) {
+        const rex_block_info_t *b = &s_rex_snap.blocks[i];
+        bool active = (strcmp(b->id, s_rex_snap.block_id) == 0);
+        const char *wl = b->window_label[0] ? b->window_label : "Window";
+        if (b->label[0]) {
+            snprintf(s_rex_pick_lbls[i], sizeof(s_rex_pick_lbls[i]), "%s / %s", wl, b->label);
+        } else {
+            snprintf(s_rex_pick_lbls[i], sizeof(s_rex_pick_lbls[i]), "%s #%d", wl, i + 1);
+        }
+        snprintf(s_rex_pick_vals[i], sizeof(s_rex_pick_vals[i]), "%s", active ? "*" : "");
+        snprintf(s_rex_pick_ids[i], sizeof(s_rex_pick_ids[i]), "%s", b->id);
+        items[i].label     = s_rex_pick_lbls[i];
+        items[i].right     = s_rex_pick_vals[i];
+        items[i].cb        = rex_pick_block_cb;
+        items[i].user_data = (void *)(intptr_t)i;
+        items[i].adj_cb    = NULL;
+    }
+    ui_shell_open_picker("REX PANES", items, (size_t)n);
+}
+
+static void ctx_rex_sessions(void *ud)
+{
+    (void)ud;
+    if (s_rex_snap.session_count <= 0) {
+        ui_shell_toast("No sessions");
+        return;
+    }
+    g3k_ctx_item_t items[REX_MAX_SESSIONS];
+    int n = s_rex_snap.session_count;
+    if (n > REX_MAX_SESSIONS) n = REX_MAX_SESSIONS;
+    for (int i = 0; i < n; i++) {
+        const rex_session_info_t *s = &s_rex_snap.sessions[i];
+        bool active = (strcmp(s->id, s_rex_snap.session_id) == 0);
+        snprintf(s_rex_pick_lbls[i], sizeof(s_rex_pick_lbls[i]), "%s",
+                 s->label[0] ? s->label : s->id);
+        snprintf(s_rex_pick_vals[i], sizeof(s_rex_pick_vals[i]), "%s", active ? "*" : "");
+        snprintf(s_rex_pick_ids[i], sizeof(s_rex_pick_ids[i]), "%s", s->id);
+        items[i].label     = s_rex_pick_lbls[i];
+        items[i].right     = s_rex_pick_vals[i];
+        items[i].cb        = rex_pick_session_cb;
+        items[i].user_data = (void *)(intptr_t)i;
+        items[i].adj_cb    = NULL;
+    }
+    ui_shell_open_picker("REX SESSIONS", items, (size_t)n);
+}
+
+static void ctx_rex_new_win(void *ud)   { (void)ud; rex_queue_cmd_safe(REX_CMD_NEW_WINDOW, NULL, NULL); }
+static void ctx_rex_new_split(void *ud) { (void)ud; rex_queue_cmd_safe(REX_CMD_NEW_SPLIT, NULL, NULL); }
+static void ctx_rex_close(void *ud)     { (void)ud; rex_queue_cmd_safe(REX_CMD_CLOSE_BLOCK, NULL, NULL); }
+
 static void open_ssh_ctx(void)
 {
+    if (is_rex_mode() && s_connected) {
+        static char pane_v[24];
+        static char sess_v[32];
+        int cur_i = 0;
+        for (int i = 0; i < s_rex_snap.block_count; i++) {
+            if (strcmp(s_rex_snap.blocks[i].id, s_rex_snap.block_id) == 0) { cur_i = i + 1; break; }
+        }
+        snprintf(pane_v, sizeof(pane_v), "%d/%d", cur_i > 0 ? cur_i : 1,
+                 s_rex_snap.block_count > 0 ? s_rex_snap.block_count : 1);
+        snprintf(sess_v, sizeof(sess_v), "%.24s",
+                 s_rex_snap.session_label[0] ? s_rex_snap.session_label : "-");
+        const g3k_ctx_item_t items[] = {
+            { "Switch Pane",    pane_v,                        ctx_rex_panes,     NULL, NULL },
+            { "Switch Session", sess_v,                        ctx_rex_sessions,  NULL, NULL },
+            { "New Window",     "+",                           ctx_rex_new_win,   NULL, NULL },
+            { "Split Pane",     "|",                           ctx_rex_new_split, NULL, NULL },
+            { "Close Pane",     "x",                           ctx_rex_close,     NULL, NULL },
+            { "Send Mode",      s_live_mode ? "Live" : "Line", ctx_live,          NULL, adj_live },
+            { "Send Ctrl+C",    "^C",                          ctx_ctrlc,         NULL, NULL },
+            { "Clear Screen",   "",                            ctx_clear,         NULL, NULL },
+            { "Disconnect",     "",                            ctx_toggle_conn,   NULL, NULL },
+        };
+        ui_shell_open_ctx("REX", items, sizeof(items) / sizeof(items[0]));
+        return;
+    }
+
     const g3k_ctx_item_t items[] = {
         { s_running ? "Disconnect" : "Reconnect", "",                              ctx_toggle_conn, NULL, NULL },
         { "Send Mode",    s_live_mode ? "Live" : "Line",                           ctx_live,        NULL, adj_live },
         { "Send Ctrl+C",  "^C",                                                    ctx_ctrlc,       NULL, NULL },
         { "Clear Screen", "",                                                      ctx_clear,       NULL, NULL },
     };
-    ui_shell_open_ctx("SECURE SHELL", items, sizeof(items) / sizeof(items[0]));
+    ui_shell_open_ctx(is_rex_mode() ? "REX" : "SECURE SHELL", items, sizeof(items) / sizeof(items[0]));
 }
 
 static bool ssh_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
@@ -2182,12 +2439,23 @@ static bool ssh_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 static void ssh_poll_cb(lv_timer_t *t)
 {
     (void)t;
+    if (s_rex_dirty && s_io_mtx) {
+        s_rex_dirty = false;
+        rex_client_t *rc = NULL;
+        if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
+            rc = s_rex;
+            xSemaphoreGive(s_io_mtx);
+        }
+        if (rc) rex_client_get_snapshot(rc, &s_rex_snap);
+        else    memset(&s_rex_snap, 0, sizeof(s_rex_snap));
+        update_chrome(true);
+    }
     update_chrome(false);
     sync_input_mode_ui(false);
-    if (!s_io_mtx || !s_main_scr) return;
+    if (!s_io_mtx || !s_main_scr || !s_rx_buf) return;
 
     char toast_local[96] = {0};
-    uint8_t local[4096];
+    static uint8_t local[16384];
     size_t n = 0;
     if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
         if (s_has_toast) {
@@ -2228,6 +2496,10 @@ void app_ssh_create(lv_obj_t *parent)
     s_last_prompt   = (ssh_prompt_t)-1;
     memset(&s_active_prof, 0, sizeof(s_active_prof));
 
+    if (!s_rx_buf) {
+        s_rx_buf = heap_caps_malloc(SSH_RX_RING_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_rx_buf) s_rx_buf = malloc(SSH_RX_RING_SZ);
+    }
     if (!s_scroll_buf) {
         s_scroll_buf = heap_caps_calloc(TERM_SCROLL_MAX, sizeof(vt_row_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
@@ -2396,9 +2668,12 @@ void app_ssh_destroy(void)
         s_prompt_mode = SSH_PROMPT_NONE;
         xSemaphoreGive(s_io_mtx);
     }
+    free(s_rx_buf);     s_rx_buf     = NULL;
     free(s_scroll_buf); s_scroll_buf = NULL;
     free(s_main_scr);   s_main_scr   = NULL;
     free(s_alt_scr);    s_alt_scr    = NULL;
+    memset(&s_rex_snap, 0, sizeof(s_rex_snap));
+    s_rex_dirty = false;
     for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
         s_row_span[i] = NULL;
         s_row_bg[i]   = NULL;

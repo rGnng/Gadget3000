@@ -4,6 +4,7 @@ idf_component_register(
         "core/sys_state.c"
         "core/sd_config.c"
         "core/ssh_key.c"
+        "core/rex_client.c"
         "core/fonts.c"
         "core/ime.c"
         "core/theme.c"

@@ -165,11 +165,36 @@ esp_err_t g3k_state_init(void)
     }
 
     if (nvs_open(G3K_NVS_NS_SSH, NVS_READONLY, &h) == ESP_OK) {
+        typedef struct {
+            char     name[32];
+            char     host[64];
+            uint16_t port;
+            char     user[32];
+            char     pass[64];
+        } g3k_ssh_host_v1_t;
         uint32_t cnt = 0;
-        size_t sz = sizeof(s_state.ssh_hosts);
-        if (nvs_get_u32(h, "cnt", &cnt) == ESP_OK && cnt <= G3K_MAX_SSH_HOSTS) {
-            if (nvs_get_blob(h, "profs", s_state.ssh_hosts, &sz) == ESP_OK) {
-                s_state.ssh_host_count = cnt;
+        size_t sz = 0;
+        if (nvs_get_u32(h, "cnt", &cnt) == ESP_OK && cnt <= G3K_MAX_SSH_HOSTS &&
+            nvs_get_blob(h, "profs", NULL, &sz) == ESP_OK && cnt > 0) {
+            if (sz == cnt * sizeof(g3k_ssh_host_t)) {
+                if (nvs_get_blob(h, "profs", s_state.ssh_hosts, &sz) == ESP_OK) {
+                    s_state.ssh_host_count = cnt;
+                }
+            } else if (sz == cnt * sizeof(g3k_ssh_host_v1_t)) {
+                g3k_ssh_host_v1_t *old = calloc(cnt, sizeof(g3k_ssh_host_v1_t));
+                if (old && nvs_get_blob(h, "profs", old, &sz) == ESP_OK) {
+                    memset(s_state.ssh_hosts, 0, sizeof(s_state.ssh_hosts));
+                    for (uint32_t i = 0; i < cnt; i++) {
+                        memcpy(s_state.ssh_hosts[i].name, old[i].name, sizeof(old[i].name));
+                        memcpy(s_state.ssh_hosts[i].host, old[i].host, sizeof(old[i].host));
+                        s_state.ssh_hosts[i].port = old[i].port;
+                        memcpy(s_state.ssh_hosts[i].user, old[i].user, sizeof(old[i].user));
+                        memcpy(s_state.ssh_hosts[i].pass, old[i].pass, sizeof(old[i].pass));
+                        s_state.ssh_hosts[i].mode = G3K_SSH_MODE_SSH;
+                    }
+                    s_state.ssh_host_count = cnt;
+                }
+                free(old);
             }
         }
         nvs_close(h);

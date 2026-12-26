@@ -1396,7 +1396,6 @@ void app_settings_embed_update_hints(void)
             { "[/]",     "Adjust" },
             { "Enter",   "Toggle" },
             { "Left",    "Back" },
-            { "Alt+Z",   "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else {
@@ -1404,7 +1403,6 @@ void app_settings_embed_update_hints(void)
             { "Up/Down", "Select" },
             { "Enter",   "Confirm" },
             { "Left",    "Back" },
-            { "Alt+Z",   "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     }

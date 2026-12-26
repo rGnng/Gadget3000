@@ -55,17 +55,51 @@ static lv_obj_t *s_bat_box         = NULL;
 static lv_obj_t *s_img_bat         = NULL;
 static lv_obj_t *s_lbl_bat         = NULL;
 
-/* Modal context menu state */
-static lv_obj_t *s_ctx_scrim  = NULL;
-static lv_obj_t *s_ctx_list   = NULL;
-static char      s_ctx_title[48];
-static char      s_ctx_labels[MAX_CTX_ITEMS][48];
-static char      s_ctx_rights[MAX_CTX_ITEMS][32];
+/* Modal Alt+Z panel state (Scheme A: Dual-Tab App/Settings, Settings-only, or Picker) */
+typedef enum {
+    CTX_MODE_DUAL = 0,     /* [ App ] [ Settings ] */
+    CTX_MODE_SETTINGS,     /* Settings-only 2-column (no top tab bar) */
+    CTX_MODE_PICKER,       /* Compact single-list picker (e.g. OPEN FILE) */
+} ctx_mode_t;
+
+static const char *const s_set_cat_names[10] = {
+    "Network", "Date & Time", "Display", "Sound", "USB & Periph.",
+    "Language", "SD Card", "Nextcloud", "Bluetooth", "About",
+};
+static const char s_set_cat_keys[10] = {
+    '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
+};
+
+static lv_obj_t  *s_ctx_scrim       = NULL;
+static lv_obj_t  *s_ctx_tab_app     = NULL;
+static lv_obj_t  *s_ctx_tab_app_lbl = NULL;
+static lv_obj_t  *s_ctx_tab_set     = NULL;
+static lv_obj_t  *s_ctx_tab_set_lbl = NULL;
+static lv_obj_t  *s_ctx_app_pane    = NULL;
+static lv_obj_t  *s_ctx_list        = NULL;
+static lv_obj_t  *s_ctx_set_pane    = NULL;
+static lv_obj_t  *s_ctx_set_cats    = NULL;
+static lv_obj_t  *s_ctx_set_body    = NULL;
+static ctx_mode_t s_ctx_mode        = CTX_MODE_DUAL;
+static bool       s_ctx_on_settings = false;
+static int        s_ctx_set_cat     = 0;
+static int        s_ctx_set_col     = 0; /* 0=categories, 1=settings items */
+static char       s_ctx_title[48];
+static char       s_ctx_labels[MAX_CTX_ITEMS][48];
+static char       s_ctx_rights[MAX_CTX_ITEMS][32];
 static g3k_ctx_cb_t     s_ctx_cbs[MAX_CTX_ITEMS];
 static g3k_ctx_adj_cb_t s_ctx_adjs[MAX_CTX_ITEMS];
 static void            *s_ctx_uds[MAX_CTX_ITEMS];
-static size_t    s_ctx_count  = 0;
-static int       s_ctx_idx    = 0;
+static size_t     s_ctx_count       = 0;
+static int        s_ctx_idx         = 0;
+
+/* Saved bottom keybar hints while Alt+Z panel is open */
+#define MAX_SAVED_HINTS 8
+static char   s_saved_hint_keys[MAX_SAVED_HINTS][24];
+static char   s_saved_hint_lbls[MAX_SAVED_HINTS][32];
+static size_t s_saved_hint_cnt = 0;
+static bool   s_has_saved_hints = false;
+static bool   s_in_ctx_hints    = false;
 
 /* Active app state & keyboard hook */
 static g3k_app_id_t s_cur_app = G3K_APP_LAUNCHER;
@@ -373,6 +407,11 @@ void ui_shell_set_exit_guard(g3k_exit_guard_cb_t cb, void *ctx)
 /* ==================== MODAL CONTEXT MENU ('C') ==================== */
 static void render_ctx_rows(void);
 
+static void render_ctx_rows(void);
+static void render_ctx_set_cats(void);
+static void update_ctx_hints(void);
+static void switch_ctx_tab(bool to_settings);
+
 static void run_ctx_item(int idx)
 {
     if (idx < 0 || (size_t)idx >= s_ctx_count) return;
@@ -392,40 +431,245 @@ static void on_ctx_row_click(lv_event_t *e)
 static void on_ctx_scrim_click(lv_event_t *e)
 {
     if (lv_event_get_target(e) == s_ctx_scrim) {
+        hal_audio_play(HAL_SFX_BACK);
         ui_shell_close_ctx();
     }
+}
+
+static void on_ctx_tab_click(lv_event_t *e)
+{
+    bool to_set = ((intptr_t)lv_event_get_user_data(e) != 0);
+    if (to_set != s_ctx_on_settings) {
+        hal_audio_play(HAL_SFX_NAV);
+        switch_ctx_tab(to_set);
+    }
+}
+
+static void on_ctx_set_cat_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx >= 10) return;
+    hal_audio_play(HAL_SFX_NAV);
+    s_ctx_set_cat = idx;
+    s_ctx_set_col = 1;
+    app_settings_embed_set_tab(idx);
+    app_settings_embed_set_focused(true);
+    render_ctx_set_cats();
+    update_ctx_hints();
+}
+
+static void on_ctx_settings_focus(void)
+{
+    s_ctx_set_col = 1;
+    render_ctx_set_cats();
+    update_ctx_hints();
+}
+
+static void on_ctx_settings_leave(void)
+{
+    s_ctx_set_col = 0;
+    render_ctx_set_cats();
+    update_ctx_hints();
 }
 
 static void render_ctx_rows(void)
 {
     if (!s_ctx_list) return;
     lv_obj_clean(s_ctx_list);
+    lv_group_t *g = hal_input_get_group();
     for (size_t i = 0; i < s_ctx_count; i++) {
         bool foc = ((int)i == s_ctx_idx);
         lv_obj_t *row = g3k_ui_menu_row(s_ctx_list, s_ctx_labels[i], s_ctx_rights[i],
-                                        foc, false, 46, on_ctx_row_click, (void *)(intptr_t)i);
+                                        foc, false, 48, on_ctx_row_click, (void *)(intptr_t)i);
+        if (g) lv_group_remove_obj(row);
         if (foc) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
     }
 }
 
-void ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t count)
+static void render_ctx_set_cats(void)
+{
+    if (!s_ctx_set_cats) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *g = hal_input_get_group();
+    lv_obj_clean(s_ctx_set_cats);
+
+    for (int i = 0; i < 10; i++) {
+        bool cur = (i == s_ctx_set_cat);
+        bool foc = cur && (s_ctx_set_col == 0);
+        bool sel = cur && (s_ctx_set_col == 1);
+
+        lv_obj_t *row = lv_button_create(s_ctx_set_cats);
+        lv_obj_set_size(row, LV_PCT(100), 46);
+        lv_obj_set_style_radius(row, 0, 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+        lv_obj_set_style_border_color(row, G3K_COL_BORDER, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_pad_hor(row, 14, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(row, 10, 0);
+        lv_obj_set_style_bg_color(row, foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(row, G3K_COL_SEL_BG, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(row, on_ctx_set_cat_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (g) lv_group_remove_obj(row);
+
+        char kstr[2] = { s_set_cat_keys[i], '\0' };
+        lv_obj_t *kl = lv_label_create(row);
+        lv_label_set_text(kl, kstr);
+        lv_obj_set_width(kl, 16);
+        lv_obj_set_style_text_font(kl, f->mono_sm, 0);
+        lv_obj_set_style_text_color(kl, foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
+
+        lv_obj_t *tl = lv_label_create(row);
+        lv_label_set_text(tl, s_set_cat_names[i]);
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_CLIP);
+        lv_obj_set_flex_grow(tl, 1);
+        lv_obj_set_style_text_font(tl, foc ? f->ui_bold_sm : f->ui_sm, 0);
+        lv_obj_set_style_text_color(tl, foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+
+        if (cur) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+    }
+}
+
+static void update_ctx_hints(void)
+{
+    if (!s_ctx_scrim) return;
+    s_in_ctx_hints = true;
+    if (s_ctx_mode == CTX_MODE_PICKER) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Enter",   "Open" },
+            { "Esc",     "Close" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (!s_ctx_on_settings) {
+        bool has_adj = (s_ctx_idx >= 0 && (size_t)s_ctx_idx < s_ctx_count && s_ctx_adjs[s_ctx_idx] != NULL);
+        if (has_adj) {
+            const g3k_hint_t h[] = {
+                { "Up/Down", "Select" },
+                { "[/]",     "Adjust" },
+                { "Tab",     "Settings" },
+                { "Esc",     "Close" },
+            };
+            ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        } else {
+            const g3k_hint_t h[] = {
+                { "Up/Down", "Select" },
+                { "Enter",   "Confirm" },
+                { "Tab",     "Settings" },
+                { "Esc",     "Close" },
+            };
+            ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        }
+    } else if (s_ctx_set_col == 0) {
+        if (s_ctx_mode == CTX_MODE_DUAL) {
+            const g3k_hint_t h[] = {
+                { "Up/Down", "Category" },
+                { "Enter",   "Open" },
+                { "Tab",     "App" },
+                { "Esc",     "Close" },
+            };
+            ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        } else {
+            const g3k_hint_t h[] = {
+                { "Up/Down", "Category" },
+                { "Enter",   "Open" },
+                { "Esc",     "Close" },
+            };
+            ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        }
+    } else {
+        app_settings_embed_update_hints();
+    }
+    s_in_ctx_hints = false;
+}
+
+static void switch_ctx_tab(bool to_settings)
+{
+    s_ctx_on_settings = to_settings;
+    if (s_ctx_tab_app && s_ctx_tab_app_lbl) {
+        lv_obj_set_style_bg_color(s_ctx_tab_app, !to_settings ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE_ALT, 0);
+        lv_obj_set_style_text_color(s_ctx_tab_app_lbl, !to_settings ? G3K_COL_FOCUS_FG : G3K_COL_TEXT_MUTED, 0);
+    }
+    if (s_ctx_tab_set && s_ctx_tab_set_lbl) {
+        lv_obj_set_style_bg_color(s_ctx_tab_set, to_settings ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE_ALT, 0);
+        lv_obj_set_style_text_color(s_ctx_tab_set_lbl, to_settings ? G3K_COL_FOCUS_FG : G3K_COL_TEXT_MUTED, 0);
+    }
+    if (s_ctx_app_pane) {
+        if (to_settings) lv_obj_add_flag(s_ctx_app_pane, LV_OBJ_FLAG_HIDDEN);
+        else             lv_obj_remove_flag(s_ctx_app_pane, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ctx_set_pane) {
+        if (to_settings) {
+            lv_obj_remove_flag(s_ctx_set_pane, LV_OBJ_FLAG_HIDDEN);
+            app_settings_embed_set_tab(s_ctx_set_cat);
+            app_settings_embed_set_focused(s_ctx_set_col == 1);
+            render_ctx_set_cats();
+        } else {
+            app_settings_embed_set_focused(false);
+            lv_obj_add_flag(s_ctx_set_pane, LV_OBJ_FLAG_HIDDEN);
+            render_ctx_rows();
+        }
+    }
+    update_ctx_hints();
+}
+
+static lv_obj_t *make_ctx_tab_btn(lv_obj_t *parent, const char *label, bool to_set, lv_obj_t **out_lbl)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *g = hal_input_get_group();
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, LV_SIZE_CONTENT, LV_PCT(100));
+    lv_obj_set_style_radius(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_bg_color(btn, G3K_COL_SURFACE_ALT, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(btn, LV_BORDER_SIDE_RIGHT, 0);
+    lv_obj_set_style_border_color(btn, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_pad_hor(btn, 22, 0);
+    lv_obj_set_style_pad_ver(btn, 0, 0);
+    lv_obj_add_event_cb(btn, on_ctx_tab_click, LV_EVENT_CLICKED, (void *)(intptr_t)(to_set ? 1 : 0));
+    if (g) lv_group_remove_obj(btn);
+
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, label ? label : "");
+    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_center(lbl);
+    if (out_lbl) *out_lbl = lbl;
+    return btn;
+}
+
+static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_item_t *items, size_t count)
 {
     ui_shell_close_ctx();
-    if (!items || count == 0) return;
+    if (mode != CTX_MODE_SETTINGS && (!items || count == 0)) return;
 
     ui_shell_blur_input();
     hal_audio_play(HAL_SFX_MENU);
 
+    s_ctx_mode        = mode;
+    s_ctx_on_settings = (mode == CTX_MODE_SETTINGS);
     snprintf(s_ctx_title, sizeof(s_ctx_title), "%s", title ? title : "MENU");
-    if (count > MAX_CTX_ITEMS) count = MAX_CTX_ITEMS;
-    s_ctx_count = count;
-    s_ctx_idx = 0;
-    for (size_t i = 0; i < count; i++) {
-        snprintf(s_ctx_labels[i], sizeof(s_ctx_labels[i]), "%s", items[i].label ? items[i].label : "");
-        snprintf(s_ctx_rights[i], sizeof(s_ctx_rights[i]), "%s", items[i].right ? items[i].right : "");
-        s_ctx_cbs[i]  = items[i].cb;
-        s_ctx_adjs[i] = items[i].adj_cb;
-        s_ctx_uds[i]  = items[i].user_data;
+
+    if (items && count > 0) {
+        if (count > MAX_CTX_ITEMS) count = MAX_CTX_ITEMS;
+        s_ctx_count = count;
+        s_ctx_idx   = 0;
+        for (size_t i = 0; i < count; i++) {
+            snprintf(s_ctx_labels[i], sizeof(s_ctx_labels[i]), "%s", items[i].label ? items[i].label : "");
+            snprintf(s_ctx_rights[i], sizeof(s_ctx_rights[i]), "%s", items[i].right ? items[i].right : "");
+            s_ctx_cbs[i]  = items[i].cb;
+            s_ctx_adjs[i] = items[i].adj_cb;
+            s_ctx_uds[i]  = items[i].user_data;
+        }
+    } else {
+        s_ctx_count = 0;
+        s_ctx_idx   = 0;
     }
 
     s_ctx_scrim = lv_obj_create(lv_layer_top());
@@ -433,16 +677,20 @@ void ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t co
     lv_obj_align(s_ctx_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_remove_flag(s_ctx_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_ctx_scrim, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_ctx_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(s_ctx_scrim, LV_OPA_70, 0);
     lv_obj_set_style_border_width(s_ctx_scrim, 0, 0);
     lv_obj_set_style_radius(s_ctx_scrim, 0, 0);
     lv_obj_set_style_pad_all(s_ctx_scrim, 0, 0);
     lv_obj_add_event_cb(s_ctx_scrim, on_ctx_scrim_click, LV_EVENT_CLICKED, NULL);
 
-    int32_t h = (int32_t)(40 + count * 46 + 2);
-    if (h > 520) h = 520;
     lv_obj_t *box = lv_obj_create(s_ctx_scrim);
-    lv_obj_set_size(box, 400, h);
+    if (mode == CTX_MODE_PICKER) {
+        int32_t h = (int32_t)(40 + s_ctx_count * 48 + 2);
+        if (h > 520) h = 520;
+        lv_obj_set_size(box, 420, h);
+    } else {
+        lv_obj_set_size(box, 900, 520);
+    }
     lv_obj_center(box);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
@@ -454,29 +702,133 @@ void ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t co
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(box, 0, 0);
 
-    g3k_ui_pane_hdr(box, s_ctx_title, "ESC", NULL);
+    if (mode == CTX_MODE_PICKER) {
+        g3k_ui_pane_hdr(box, s_ctx_title, "", NULL);
+        s_ctx_list = lv_obj_create(box);
+        lv_obj_set_size(s_ctx_list, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_flex_grow(s_ctx_list, 1);
+        lv_obj_set_style_bg_color(s_ctx_list, G3K_COL_CTX_BG, 0);
+        lv_obj_set_style_bg_opa(s_ctx_list, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_ctx_list, 0, 0);
+        lv_obj_set_style_radius(s_ctx_list, 0, 0);
+        lv_obj_set_style_pad_all(s_ctx_list, 0, 0);
+        lv_obj_set_flex_flow(s_ctx_list, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(s_ctx_list, 0, 0);
+        render_ctx_rows();
+        update_ctx_hints();
+        return;
+    }
 
-    s_ctx_list = lv_obj_create(box);
-    lv_obj_set_size(s_ctx_list, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_flex_grow(s_ctx_list, 1);
-    lv_obj_set_style_bg_color(s_ctx_list, G3K_COL_CTX_BG, 0);
-    lv_obj_set_style_bg_opa(s_ctx_list, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_ctx_list, 0, 0);
-    lv_obj_set_style_radius(s_ctx_list, 0, 0);
-    lv_obj_set_style_pad_all(s_ctx_list, 0, 0);
-    lv_obj_set_flex_flow(s_ctx_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_ctx_list, 0, 0);
+    /* Dual-Tab bar ONLY when both App & Settings exist (no redundant bar on Settings-only, no 'Esc Close' clutter) */
+    if (mode == CTX_MODE_DUAL) {
+        lv_obj_t *tbar = lv_obj_create(box);
+        lv_obj_remove_flag(tbar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(tbar, LV_PCT(100), 40);
+        lv_obj_set_style_bg_color(tbar, G3K_COL_SURFACE_ALT, 0);
+        lv_obj_set_style_bg_opa(tbar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_side(tbar, LV_BORDER_SIDE_BOTTOM, 0);
+        lv_obj_set_style_border_color(tbar, G3K_COL_BORDER_STRONG, 0);
+        lv_obj_set_style_border_width(tbar, 1, 0);
+        lv_obj_set_style_radius(tbar, 0, 0);
+        lv_obj_set_style_pad_all(tbar, 0, 0);
+        lv_obj_set_flex_flow(tbar, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(tbar, 0, 0);
 
-    render_ctx_rows();
+        s_ctx_tab_app = make_ctx_tab_btn(tbar, s_ctx_title, false, &s_ctx_tab_app_lbl);
+        s_ctx_tab_set = make_ctx_tab_btn(tbar, "SETTINGS",  true,  &s_ctx_tab_set_lbl);
+
+        s_ctx_app_pane = lv_obj_create(box);
+        lv_obj_set_size(s_ctx_app_pane, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_flex_grow(s_ctx_app_pane, 1);
+        lv_obj_set_style_bg_color(s_ctx_app_pane, G3K_COL_CTX_BG, 0);
+        lv_obj_set_style_bg_opa(s_ctx_app_pane, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_ctx_app_pane, 0, 0);
+        lv_obj_set_style_radius(s_ctx_app_pane, 0, 0);
+        lv_obj_set_style_pad_all(s_ctx_app_pane, 0, 0);
+        lv_obj_set_flex_flow(s_ctx_app_pane, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(s_ctx_app_pane, 0, 0);
+        s_ctx_list = s_ctx_app_pane;
+    }
+
+    /* 2-column Settings pane */
+    s_ctx_set_pane = lv_obj_create(box);
+    lv_obj_set_size(s_ctx_set_pane, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_grow(s_ctx_set_pane, 1);
+    lv_obj_remove_flag(s_ctx_set_pane, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_ctx_set_pane, G3K_COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_ctx_set_pane, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ctx_set_pane, 0, 0);
+    lv_obj_set_style_radius(s_ctx_set_pane, 0, 0);
+    lv_obj_set_style_pad_all(s_ctx_set_pane, 0, 0);
+    lv_obj_set_flex_flow(s_ctx_set_pane, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_ctx_set_pane, 0, 0);
+
+    s_ctx_set_cats = g3k_ui_pane(s_ctx_set_pane, G3K_COL_SURFACE);
+    lv_obj_set_size(s_ctx_set_cats, 230, LV_PCT(100));
+    lv_obj_set_style_border_side(s_ctx_set_cats, LV_BORDER_SIDE_RIGHT, 0);
+    lv_obj_set_style_border_color(s_ctx_set_cats, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(s_ctx_set_cats, 1, 0);
+    lv_obj_set_flex_flow(s_ctx_set_cats, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_ctx_set_cats, 0, 0);
+
+    s_ctx_set_body = g3k_ui_pane(s_ctx_set_pane, G3K_COL_BG);
+    lv_obj_set_height(s_ctx_set_body, LV_PCT(100));
+    lv_obj_set_flex_grow(s_ctx_set_body, 1);
+    lv_obj_remove_flag(s_ctx_set_body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(s_ctx_set_body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_ctx_set_body, 0, 0);
+
+    app_settings_embed_create(s_ctx_set_body, on_ctx_settings_focus, on_ctx_settings_leave);
+    switch_ctx_tab(mode == CTX_MODE_SETTINGS);
+}
+
+void ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t count)
+{
+    s_ctx_set_col = 0;
+    open_ctx_internal(CTX_MODE_DUAL, title, items, count);
+}
+
+void ui_shell_open_settings(void)
+{
+    open_ctx_internal(CTX_MODE_SETTINGS, NULL, NULL, 0);
+}
+
+void ui_shell_open_picker(const char *title, const g3k_ctx_item_t *items, size_t count)
+{
+    open_ctx_internal(CTX_MODE_PICKER, title, items, count);
 }
 
 void ui_shell_close_ctx(void)
 {
     if (s_ctx_scrim) {
+        if (s_ctx_mode != CTX_MODE_PICKER) {
+            app_settings_embed_destroy();
+        }
         lv_obj_delete(s_ctx_scrim);
-        s_ctx_scrim = NULL;
-        s_ctx_list = NULL;
-        s_ctx_count = 0;
+        s_ctx_scrim       = NULL;
+        s_ctx_tab_app     = NULL;
+        s_ctx_tab_app_lbl = NULL;
+        s_ctx_tab_set     = NULL;
+        s_ctx_tab_set_lbl = NULL;
+        s_ctx_app_pane    = NULL;
+        s_ctx_list        = NULL;
+        s_ctx_set_pane    = NULL;
+        s_ctx_set_cats    = NULL;
+        s_ctx_set_body    = NULL;
+        s_ctx_count       = 0;
+        if (!s_is_refreshing) {
+            s_ctx_set_col = 0;
+        }
+        if (s_has_saved_hints) {
+            g3k_hint_t rh[MAX_SAVED_HINTS];
+            for (size_t i = 0; i < s_saved_hint_cnt; i++) {
+                rh[i].key   = s_saved_hint_keys[i];
+                rh[i].label = s_saved_hint_lbls[i];
+            }
+            s_in_ctx_hints = true;
+            ui_shell_set_hints(rh, s_saved_hint_cnt);
+            s_in_ctx_hints = false;
+        }
     }
 }
 
@@ -489,6 +841,15 @@ bool ui_shell_is_ctx_open(void)
 void ui_shell_set_hints(const g3k_hint_t *hints, size_t count)
 {
     if (!s_key_hints) return;
+    if (!s_in_ctx_hints && !s_ctx_scrim) {
+        size_t n = count < MAX_SAVED_HINTS ? count : MAX_SAVED_HINTS;
+        for (size_t i = 0; i < n; i++) {
+            snprintf(s_saved_hint_keys[i], sizeof(s_saved_hint_keys[i]), "%s", hints[i].key ? hints[i].key : "");
+            snprintf(s_saved_hint_lbls[i], sizeof(s_saved_hint_lbls[i]), "%s", hints[i].label ? hints[i].label : "");
+        }
+        s_saved_hint_cnt  = n;
+        s_has_saved_hints = true;
+    }
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_clean(s_key_hints);
 
@@ -610,19 +971,80 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         }
     }
 
-    /* 1. Modal context menu intercepts all keys when open */
-    if (s_ctx_scrim) {
-        if (lv_key == LV_KEY_ESC || HAL_IS_MENU_KEY(lv_key, mod, hid)) {
+    /* 1. Modal Alt+Z panel intercepts keys when open (yields to Settings text-edit modal when open) */
+    if (s_ctx_scrim && !app_settings_embed_has_modal()) {
+        if (HAL_IS_MENU_KEY(lv_key, mod, hid)) {
+            hal_audio_play(HAL_SFX_BACK);
+            ui_shell_close_ctx();
+            return true;
+        }
+        if (s_ctx_mode == CTX_MODE_DUAL &&
+            (hid == 0x2B || lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV || lv_key == '\t')) {
+            hal_audio_play(HAL_SFX_NAV);
+            switch_ctx_tab(!s_ctx_on_settings);
+            return true;
+        }
+        if (s_ctx_on_settings && s_ctx_mode != CTX_MODE_PICKER) {
+            if (s_ctx_set_col == 1) {
+                return app_settings_embed_handle_key(lv_key, mod, hid);
+            }
+            /* Left column: 10 Settings categories */
+            if (lv_key == LV_KEY_ESC) {
+                hal_audio_play(HAL_SFX_BACK);
+                ui_shell_close_ctx();
+                return true;
+            }
+            if (lv_key == LV_KEY_DOWN) {
+                s_ctx_set_cat = (s_ctx_set_cat + 1) % 10;
+                hal_audio_play(HAL_SFX_NAV);
+                app_settings_embed_set_tab(s_ctx_set_cat);
+                render_ctx_set_cats();
+                return true;
+            }
+            if (lv_key == LV_KEY_UP) {
+                s_ctx_set_cat = (s_ctx_set_cat + 9) % 10;
+                hal_audio_play(HAL_SFX_NAV);
+                app_settings_embed_set_tab(s_ctx_set_cat);
+                render_ctx_set_cats();
+                return true;
+            }
+            if (lv_key == LV_KEY_RIGHT || lv_key == LV_KEY_ENTER) {
+                hal_audio_play(HAL_SFX_NAV);
+                s_ctx_set_col = 1;
+                app_settings_embed_set_tab(s_ctx_set_cat);
+                app_settings_embed_set_focused(true);
+                render_ctx_set_cats();
+                update_ctx_hints();
+                return true;
+            }
+            if (!ctrl && !alt && ((lv_key >= '1' && lv_key <= '9') || lv_key == '0')) {
+                int target = (lv_key == '0') ? 9 : (int)(lv_key - '1');
+                hal_audio_play(HAL_SFX_NAV);
+                s_ctx_set_cat = target;
+                s_ctx_set_col = 1;
+                app_settings_embed_set_tab(target);
+                app_settings_embed_set_focused(true);
+                render_ctx_set_cats();
+                update_ctx_hints();
+                return true;
+            }
+            return true;
+        }
+
+        /* App tab or Picker list */
+        if (lv_key == LV_KEY_ESC) {
             hal_audio_play(HAL_SFX_BACK);
             ui_shell_close_ctx();
         } else if (lv_key == LV_KEY_DOWN && s_ctx_count > 0) {
             s_ctx_idx = (s_ctx_idx + 1) % (int)s_ctx_count;
             hal_audio_play(HAL_SFX_NAV);
             render_ctx_rows();
+            update_ctx_hints();
         } else if (lv_key == LV_KEY_UP && s_ctx_count > 0) {
             s_ctx_idx = (s_ctx_idx - 1 + (int)s_ctx_count) % (int)s_ctx_count;
             hal_audio_play(HAL_SFX_NAV);
             render_ctx_rows();
+            update_ctx_hints();
         } else if ((lv_key == '[' || lv_key == ']') && s_ctx_count > 0 && s_ctx_adjs[s_ctx_idx]) {
             int delta = (lv_key == ']') ? 1 : -1;
             s_ctx_adjs[s_ctx_idx](delta, s_ctx_rights[s_ctx_idx], sizeof(s_ctx_rights[0]), s_ctx_uds[s_ctx_idx]);
@@ -771,8 +1193,9 @@ static void apply_shell_styles(void);
 static void open_app_now(g3k_app_id_t app_id, const char *md_path)
 {
     if (app_id == G3K_APP_SETTINGS) {
-        ui_launcher_focus_settings(-1);
-        app_id = G3K_APP_LAUNCHER;
+        s_ctx_set_col = 0;
+        ui_shell_open_settings();
+        return;
     }
     destroy_current_app();
     s_cur_app = app_id;
@@ -816,6 +1239,9 @@ static void nav_async_cb(void *arg)
     s_pending_has_md = false;
 
     if (ref_f || ref_t) {
+        bool reopen_set = (s_ctx_scrim != NULL && s_ctx_mode != CTX_MODE_PICKER && s_ctx_on_settings);
+        int  saved_cat  = s_ctx_set_cat;
+        int  saved_col  = s_ctx_set_col;
         s_is_refreshing = true;
         apply_shell_styles();
         open_app_now(s_cur_app, NULL);
@@ -823,6 +1249,11 @@ static void nav_async_cb(void *arg)
         if (ref_f) {
             /* Safe to destroy old TinyTTF instances now that every widget uses new fonts */
             g3k_fonts_release_old();
+        }
+        if (reopen_set) {
+            s_ctx_set_cat = saved_cat;
+            s_ctx_set_col = saved_col;
+            ui_shell_open_settings();
         }
         return;
     }

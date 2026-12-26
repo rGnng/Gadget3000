@@ -66,8 +66,10 @@ void         ui_shell_set_top_title(const char *primary, const char *secondary);
 /* Hide/show top status bar & bottom keybar for true 1280x720 fullscreen (auto-reset on app exit) */
 void         ui_shell_set_fullscreen(bool fullscreen);
 
-/* Centered square modal context menu (mpdtab5 'C' menu style) */
+/* Centered square Alt+Z modal (Dual-Tab App/Settings, Settings-only, or Picker) */
 void         ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t count);
+void         ui_shell_open_settings(void);
+void         ui_shell_open_picker(const char *title, const g3k_ctx_item_t *items, size_t count);
 void         ui_shell_close_ctx(void);
 bool         ui_shell_is_ctx_open(void);
 

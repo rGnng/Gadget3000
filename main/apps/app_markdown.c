@@ -1086,7 +1086,7 @@ static void open_file_picker_ctx(void *ud)
         closedir(d);
     }
     if (n == 0) { ui_shell_toast("No files in /Notes"); return; }
-    ui_shell_open_ctx("OPEN FILE", items, n);
+    ui_shell_open_picker("OPEN FILE", items, n);
 }
 
 static void ctx_toggle_render(void *ud)

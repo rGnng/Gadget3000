@@ -26,6 +26,7 @@ esp_err_t hal_power_update_battery(void);
 void            hal_power_note_activity(void);
 bool            hal_power_wake_if_asleep(void); /* Returns true if waking from SLEEP (consume wake event) */
 hal_pwr_state_t hal_power_get_state(void);
+void            hal_power_set_state(hal_pwr_state_t state);
 void            hal_power_set_state_cb(hal_pwr_state_cb_t cb);
 void            hal_power_shutdown(void);
 

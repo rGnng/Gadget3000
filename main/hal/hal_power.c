@@ -135,6 +135,12 @@ hal_pwr_state_t hal_power_get_state(void)
     return s_pwr_state;
 }
 
+void hal_power_set_state(hal_pwr_state_t state)
+{
+    if (state == HAL_PWR_AWAKE) s_last_act_us = esp_timer_get_time();
+    set_pwr_state(state);
+}
+
 void hal_power_note_activity(void)
 {
     s_last_act_us = esp_timer_get_time();

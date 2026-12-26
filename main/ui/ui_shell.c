@@ -37,6 +37,8 @@ static lv_obj_t *s_key_hints  = NULL;
 static lv_obj_t *s_key_right  = NULL;
 static lv_obj_t *s_ime_bar    = NULL;
 static lv_obj_t *s_sleep_overlay = NULL;
+static lv_display_flush_cb_t s_orig_flush_cb = NULL;
+static hal_pwr_state_t s_last_ui_pwr_state = HAL_PWR_AWAKE;
 static lv_obj_t *s_focus_sink = NULL;
 
 /* Status bar widgets */
@@ -1394,11 +1396,61 @@ static void nc_spin_set_active(bool active)
     }
 }
 
+static inline uint16_t rgb565_to_dim_mono(uint16_t p)
+{
+    uint32_t r  = (p >> 11) & 0x1FU;
+    uint32_t g  = (p >> 5)  & 0x3FU;
+    uint32_t b  =  p        & 0x1FU;
+    /* Rec.601 luma scaled to ~45% brightness pure neutral monochrome */
+    uint32_t y6 = (r * 36U + g * 36U + b * 7U) >> 7;
+    uint32_t y5 = y6 >> 1;
+    return (uint16_t)((y5 << 11) | (y6 << 5) | y5);
+}
+
+static void dim_mono_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    if (hal_power_get_state() == HAL_PWR_DIMMED && area && px_map) {
+        lv_display_render_mode_t mode = lv_display_get_render_mode(disp);
+        uint16_t *px = (uint16_t *)px_map;
+        if (mode == LV_DISPLAY_RENDER_MODE_DIRECT) {
+            int32_t stride = lv_display_get_horizontal_resolution(disp);
+            for (int32_t y = area->y1; y <= area->y2; y++) {
+                uint16_t *row = px + (size_t)y * (size_t)stride;
+                for (int32_t x = area->x1; x <= area->x2; x++) {
+                    row[x] = rgb565_to_dim_mono(row[x]);
+                }
+            }
+        } else {
+            size_t w = (size_t)(area->x2 - area->x1 + 1);
+            size_t h = (size_t)(area->y2 - area->y1 + 1);
+            size_t n = (mode == LV_DISPLAY_RENDER_MODE_FULL)
+                       ? (size_t)lv_display_get_horizontal_resolution(disp) *
+                         (size_t)lv_display_get_vertical_resolution(disp)
+                       : (w * h);
+            for (size_t i = 0; i < n; i++) {
+                px[i] = rgb565_to_dim_mono(px[i]);
+            }
+        }
+    }
+    if (s_orig_flush_cb) {
+        s_orig_flush_cb(disp, area, px_map);
+    }
+}
+
 static void sync_sleep_overlay(hal_pwr_state_t st)
 {
-    if (!s_sleep_overlay) return;
-    if (st == HAL_PWR_SLEEP) lv_obj_remove_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
-    else                     lv_obj_add_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+    if (s_sleep_overlay) {
+        if (st == HAL_PWR_SLEEP) lv_obj_remove_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+        else                     lv_obj_add_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (st != s_last_ui_pwr_state) {
+        bool mono_changed = (st == HAL_PWR_DIMMED) || (s_last_ui_pwr_state == HAL_PWR_DIMMED);
+        s_last_ui_pwr_state = st;
+        if (mono_changed) {
+            if (s_root) lv_obj_invalidate(s_root);
+            lv_obj_invalidate(lv_layer_top());
+        }
+    }
 }
 
 static void on_pwr_state_changed(hal_pwr_state_t st)
@@ -1830,6 +1882,15 @@ void ui_shell_init(void)
         }
         ind = lv_indev_get_next(ind);
     }
+    /* Wrap display flush callback so HAL_PWR_DIMMED renders darkened monochrome */
+    lv_display_t *disp = lv_display_get_default();
+    if (disp && !s_orig_flush_cb) {
+        s_orig_flush_cb = lv_display_get_flush_cb(disp);
+        if (s_orig_flush_cb) {
+            lv_display_set_flush_cb(disp, dim_mono_flush_cb);
+        }
+    }
+
     hal_power_set_state_cb(on_pwr_state_changed);
 
     ui_shell_open_app(G3K_APP_LAUNCHER);

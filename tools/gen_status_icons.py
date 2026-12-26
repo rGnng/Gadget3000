@@ -156,6 +156,55 @@ def make_ios5_spinner_svg(frame: int) -> str:
     )
 
 
+def make_ime_badge_alpha(ch: str, w: int = 26, h: int = 24, font_size: int = 17) -> bytes:
+    """Render a solid inverted w x h badge with the glyph mathematically centered by inked bbox."""
+    cw = ch_sz = 64
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{cw}" height="{ch_sz}" viewBox="0 0 {cw} {ch_sz}">'
+        f'<text x="32" y="42" text-anchor="middle" '
+        f'font-family="PingFang SC, Hiragino Sans GB, Helvetica Neue, sans-serif" '
+        f'font-size="{font_size}" font-weight="600" fill="#FFFFFF">{ch}</text>'
+        f'</svg>'
+    )
+    glyph = rasterize_svg(svg, cw, ch_sz)
+
+    # Measure exact inked bounding box (alpha >= 24)
+    min_x, min_y, max_x, max_y = cw, ch_sz, -1, -1
+    for y in range(ch_sz):
+        row_off = y * cw
+        for x in range(cw):
+            if glyph[row_off + x] >= 24:
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+                if y < min_y: min_y = y
+                if y > max_y: max_y = y
+
+    gw = max_x - min_x + 1
+    gh = max_y - min_y + 1
+    # Exact centered origin inside w x h
+    dst_x = (w - gw) // 2
+    dst_y = (h - gh) // 2
+
+    badge = bytearray([0xFF] * (w * h))
+    # Punch glyph out of the solid rectangle using full anti-aliased glyph alpha
+    for y in range(h):
+        sy = min_y + (y - dst_y)
+        if sy < 0 or sy >= ch_sz:
+            continue
+        for x in range(w):
+            sx = min_x + (x - dst_x)
+            if sx < 0 or sx >= cw:
+                continue
+            ga = glyph[sy * cw + sx]
+            if ga > 0:
+                badge[y * w + x] = max(0, 255 - ga)
+
+    ml, mr = dst_x, w - (dst_x + gw)
+    mt, mb = dst_y, h - (dst_y + gh)
+    print(f"  IME '{ch}': glyph={gw}x{gh} in {w}x{h} -> margins L={ml} R={mr} T={mt} B={mb}")
+    return bytes(badge)
+
+
 # V2 Solid Apple / modern iOS icon set (24-26px square + 36x20 proportional battery)
 ICONS = [
     # Solid Apple/SF Cloud (26x26)
@@ -308,6 +357,14 @@ def main():
         h_decls.append(f"extern const lv_image_dsc_t {sym};")
         c_arrays.append(format_map(sym, alpha, w, h))
         c_descs.append(format_dsc(sym, w, h))
+
+    # Pixel-centered 26x24 solid inverted IME badges (A / 拼 / 五)
+    for name, ch, fsz in [("ime_en", "A", 21), ("ime_py", "拼", 17), ("ime_wb", "五", 17)]:
+        alpha = make_ime_badge_alpha(ch, 26, 24, fsz)
+        sym = f"g3k_st_icon_{name}"
+        h_decls.append(f"extern const lv_image_dsc_t {sym};")
+        c_arrays.append(format_map(sym, alpha, 26, 24))
+        c_descs.append(format_dsc(sym, 26, 24))
 
     # iOS 5 12-frame radial activity spinner (24x24)
     h_decls.append(f"#define G3K_IOS_SPIN_FRAMES {SPIN_FRAMES}")

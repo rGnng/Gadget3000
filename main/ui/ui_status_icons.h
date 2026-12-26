@@ -25,6 +25,9 @@ extern const lv_image_dsc_t g3k_st_icon_bat_100;
 extern const lv_image_dsc_t g3k_st_icon_bat_chg_low;
 extern const lv_image_dsc_t g3k_st_icon_bat_chg_mid;
 extern const lv_image_dsc_t g3k_st_icon_bat_chg_full;
+extern const lv_image_dsc_t g3k_st_icon_ime_en;
+extern const lv_image_dsc_t g3k_st_icon_ime_py;
+extern const lv_image_dsc_t g3k_st_icon_ime_wb;
 #define G3K_IOS_SPIN_FRAMES 12
 extern const lv_image_dsc_t g3k_st_icon_ios_spin[12];
 

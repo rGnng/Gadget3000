@@ -47,7 +47,7 @@ static lv_obj_t   *s_img_nc        = NULL;
 static lv_timer_t *s_nc_spin_tmr   = NULL;
 static uint8_t     s_nc_spin_frame = 0;
 static lv_obj_t *s_btn_ime         = NULL;
-static lv_obj_t *s_lbl_ime         = NULL;
+static lv_obj_t *s_img_ime         = NULL;
 static lv_obj_t *s_periph_box      = NULL;
 static lv_obj_t *s_img_periph      = NULL;
 static lv_obj_t *s_lbl_periph_plus = NULL;
@@ -270,13 +270,13 @@ void ui_shell_refresh_ime_ui(void)
     const g3k_fonts_t *f = g3k_fonts_get();
     g3k_ime_mode_t mode = g3k_ime_get_mode();
 
-    if (s_lbl_ime && s_btn_ime) {
-        lv_label_set_text(s_lbl_ime, g3k_ime_mode_label());
-        lv_obj_set_style_bg_color(s_btn_ime, G3K_COL_BAR_TEXT, 0);
-        lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(s_btn_ime, 0, 0);
-        lv_obj_set_style_text_color(s_lbl_ime, G3K_COL_BAR, 0);
-        lv_obj_center(s_lbl_ime);
+    if (s_img_ime && s_btn_ime) {
+        const lv_image_dsc_t *icon = &g3k_st_icon_ime_en;
+        if (mode == G3K_IME_PY)        icon = &g3k_st_icon_ime_py;
+        else if (mode == G3K_IME_WB86) icon = &g3k_st_icon_ime_wb;
+        lv_image_set_src(s_img_ime, icon);
+        lv_obj_set_style_image_recolor(s_img_ime, G3K_COL_BAR_TEXT, 0);
+        lv_obj_center(s_img_ime);
     }
 
     if (!s_ime_bar || !s_key_hints) return;
@@ -1336,7 +1336,6 @@ static void apply_shell_styles(void)
         lv_obj_set_style_text_font(s_lbl_clock, f->ui_bold_md, 0);
         lv_obj_set_style_text_color(s_lbl_clock, G3K_COL_BAR_MUTED, 0);
     }
-    if (s_lbl_ime)    lv_obj_set_style_text_font(s_lbl_ime, f->ui_xs, 0);
     if (s_lbl_periph_plus) {
         lv_obj_set_style_text_font(s_lbl_periph_plus, f->mono_sm, 0);
         lv_obj_set_style_text_color(s_lbl_periph_plus, G3K_COL_BAR_TEXT, 0);
@@ -1636,12 +1635,11 @@ void ui_shell_init(void)
     lv_obj_set_style_image_recolor_opa(s_img_nc, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
 
-    /* Top-right IME mode indicator: A / 拼 / 五 (V2 solid inverted 26x25 block) */
+    /* Top-right IME mode indicator: A / 拼 / 五 (pixel-centered 26x24 solid inverted A8 badge) */
     s_btn_ime = lv_button_create(right);
-    lv_obj_set_size(s_btn_ime, 26, 25);
+    lv_obj_set_size(s_btn_ime, 26, 24);
     lv_obj_remove_flag(s_btn_ime, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(s_btn_ime, G3K_COL_BAR_TEXT, 0);
-    lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(s_btn_ime, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_btn_ime, 0, 0);
     lv_obj_set_style_radius(s_btn_ime, 0, 0);
     lv_obj_set_style_pad_all(s_btn_ime, 0, 0);
@@ -1649,10 +1647,11 @@ void ui_shell_init(void)
     lv_obj_add_event_cb(s_btn_ime, on_ime_badge_click, LV_EVENT_CLICKED, NULL);
     if (grp) lv_group_remove_obj(s_btn_ime);
 
-    s_lbl_ime = lv_label_create(s_btn_ime);
-    lv_label_set_text(s_lbl_ime, g3k_ime_mode_label());
-    lv_obj_set_style_text_align(s_lbl_ime, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_center(s_lbl_ime);
+    s_img_ime = lv_image_create(s_btn_ime);
+    lv_image_set_src(s_img_ime, &g3k_st_icon_ime_en);
+    lv_obj_set_style_image_recolor(s_img_ime, G3K_COL_BAR_TEXT, 0);
+    lv_obj_set_style_image_recolor_opa(s_img_ime, LV_OPA_COVER, 0);
+    lv_obj_center(s_img_ime);
 
     /* Peripherals icon + optional '+' */
     s_periph_box = lv_obj_create(right);

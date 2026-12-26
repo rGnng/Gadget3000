@@ -212,13 +212,36 @@ static void kbd_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 
 static void mouse_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
-    (void)indev;
     if (s_cursor_obj) {
         if (hal_input_is_mouse_active()) lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
         else                             lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
     }
-    data->point.x = s_mouse_x;
-    data->point.y = s_mouse_y;
+    int32_t lx = s_mouse_x;
+    int32_t ly = s_mouse_y;
+    lv_display_t *disp = lv_indev_get_display(indev);
+    lv_display_rotation_t rot = disp ? lv_display_get_rotation(disp) : LV_DISPLAY_ROTATION_0;
+    int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : G3K_SCREEN_W;
+    int32_t h = disp ? lv_display_get_vertical_resolution(disp) : G3K_SCREEN_H;
+
+    /* Pre-invert LVGL's automatic lv_display_rotate_point() so logical (lx, ly) matches screen */
+    switch (rot) {
+    case LV_DISPLAY_ROTATION_90:
+        data->point.x = ly;
+        data->point.y = w - 1 - lx;
+        break;
+    case LV_DISPLAY_ROTATION_180:
+        data->point.x = w - 1 - lx;
+        data->point.y = h - 1 - ly;
+        break;
+    case LV_DISPLAY_ROTATION_270:
+        data->point.x = h - 1 - ly;
+        data->point.y = lx;
+        break;
+    default:
+        data->point.x = lx;
+        data->point.y = ly;
+        break;
+    }
     data->state = s_mouse_left ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 

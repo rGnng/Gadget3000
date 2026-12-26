@@ -357,7 +357,7 @@ static void build_sub_items(g3k_app_id_t app_id)
             }
             snprintf(uvc_r, sizeof(uvc_r), "%ux%u", (unsigned)modes[best].width, (unsigned)modes[best].height);
         }
-        add_sub("CONNECTIONS", 'U', "UVC",                uvc_r,              SUB_ACT_UVC_START, 0, NULL);
+        add_sub("CONNECTIONS", 'U', "USB Video Class",    uvc_r,              SUB_ACT_UVC_START, 0, NULL);
         add_sub("MEDIA",       'N', "New Network Stream", "+",                SUB_ACT_VID_NEW,  -1, NULL);
         add_sub("MEDIA",       'O', "Open Photos",        "/Gadget3000/dcim", SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
         break;

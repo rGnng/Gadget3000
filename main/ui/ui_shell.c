@@ -139,7 +139,7 @@ static const char *app_title(g3k_app_id_t id)
     case G3K_APP_MARKDOWN: return "Markdown & Tables";
     case G3K_APP_SERIAL:   return "Serial Console";
     case G3K_APP_SSH:      return "Secure Shell";
-    case G3K_APP_UVC:      return "UVC Capture";
+    case G3K_APP_UVC:      return "USB Video Class";
     case G3K_APP_FILES:    return "File Manager";
     case G3K_APP_VIDEO:    return "Media Streaming";
     case G3K_APP_SETTINGS: return "Settings";

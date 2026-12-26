@@ -211,36 +211,6 @@ static lv_obj_t *make_info_row(lv_obj_t *parent, const char *k, const char *v,
     return row;
 }
 
-static lv_obj_t *make_meter_bar(lv_obj_t *parent, int min_v, int max_v, int cur_v, lv_event_cb_t cb)
-{
-    lv_obj_t *wrap = g3k_ui_pane(parent, G3K_COL_BG);
-    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(wrap, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_hor(wrap, 18, 0);
-    lv_obj_set_style_pad_ver(wrap, 16, 0);
-    lv_obj_set_style_border_side(wrap, LV_BORDER_SIDE_BOTTOM, 0);
-    lv_obj_set_style_border_color(wrap, G3K_COL_BORDER, 0);
-    lv_obj_set_style_border_width(wrap, 1, 0);
-
-    lv_obj_t *sl = lv_slider_create(wrap);
-    lv_obj_set_width(sl, LV_PCT(100));
-    lv_obj_set_height(sl, 8);
-    lv_obj_set_style_radius(sl, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(sl, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(sl, 0, LV_PART_KNOB);
-    lv_obj_set_style_pad_all(sl, cb ? 4 : -10, LV_PART_KNOB);
-    lv_obj_set_style_bg_color(sl, G3K_COL_SURFACE_ALT, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(sl, G3K_COL_FOCUS_BG, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(sl, G3K_COL_FOCUS_BG, LV_PART_KNOB);
-    lv_slider_set_range(sl, min_v, max_v);
-    lv_slider_set_value(sl, cur_v, LV_ANIM_OFF);
-    if (cb) lv_obj_add_event_cb(sl, cb, LV_EVENT_RELEASED, NULL);
-    else    lv_obj_remove_flag(sl, LV_OBJ_FLAG_CLICKABLE);
-    lv_group_t *g = hal_input_get_group();
-    if (g) lv_group_remove_obj(sl);
-    return sl;
-}
-
 static void fmt_short_val(const char *s, char *out, size_t sz, const char *empty_str)
 {
     if (!s || !s[0]) { snprintf(out, sz, "%s", empty_str); return; }
@@ -375,12 +345,6 @@ static void step_brightness(void)
     set_brightness_val(br >= 100 ? 20 : br + 10);
 }
 
-static void on_brightness_slider(lv_event_t *e)
-{
-    int br = (int)lv_slider_get_value(lv_event_get_target(e));
-    set_brightness_val(br);
-}
-
 static void toggle_sound_enabled(void)
 {
     g3k_state_lock();
@@ -414,12 +378,6 @@ static void adjust_sound_volume(int delta)
     int vol = g3k_state_get()->settings.sound_volume;
     g3k_state_unlock();
     set_sound_volume(vol + delta);
-}
-
-static void on_sound_vol_slider(lv_event_t *e)
-{
-    int vol = (int)lv_slider_get_value(lv_event_get_target(e));
-    set_sound_volume(vol);
 }
 
 static void toggle_usbc_mode(void)
@@ -1070,7 +1028,6 @@ static void render_panel(void)
         make_opt_row(s_body, "Theme",      g3k_theme_get() == G3K_THEME_GRAY ? "Gray" : "Aqua", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Font Size",  fdelta >= 9 ? "Large" : "Normal",                    foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_opt_row(s_body, "Brightness", br,                                                  foc && s_idx == 2, on_row_click, (void *)2, NULL);
-        make_meter_bar(s_body, 10, 100, bright, on_brightness_slider);
         break;
     }
 
@@ -1088,7 +1045,6 @@ static void render_panel(void)
         make_opt_row(s_body, "UI Sound", sen ? "On" : "Off", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Volume",   vol,                foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_opt_row(s_body, "Test",     "",                 foc && s_idx == 2, on_row_click, (void *)2, NULL);
-        make_meter_bar(s_body, 0, 100, svl, on_sound_vol_slider);
         make_info_row(s_body, "Output", hp ? "Headphones" : "Speaker", G3K_COL_TEXT_MUTED, NULL);
         break;
     }
@@ -1144,7 +1100,6 @@ static void render_panel(void)
             char cap[64];
             snprintf(cap, sizeof(cap), "%llu / %llu MB (%d%%)", (unsigned long long)used, (unsigned long long)sd.total_mb, pct);
             make_info_row(s_body, "Used", cap, G3K_COL_TEXT_MUTED, NULL);
-            make_meter_bar(s_body, 0, 100, pct, NULL);
         }
         break;
     }

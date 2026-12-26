@@ -40,9 +40,8 @@ static const launcher_item_t s_items[] = {
     { G3K_APP_MARKDOWN, "1", "Markdown & Tables", "MARKDOWN & TABLES" },
     { G3K_APP_SERIAL,   "2", "Serial Console",    "SERIAL CONSOLE" },
     { G3K_APP_SSH,      "3", "Secure Shell",      "SECURE SHELL" },
-    { G3K_APP_UVC,      "4", "UVC Capture",       "UVC CAPTURE" },
-    { G3K_APP_FILES,    "5", "File Manager",      "FILE MANAGER" },
-    { G3K_APP_VIDEO,    "6", "Media Streaming",   "MEDIA STREAMING" },
+    { G3K_APP_FILES,    "4", "File Manager",      "FILE MANAGER" },
+    { G3K_APP_VIDEO,    "5", "Media Streaming",   "MEDIA STREAMING" },
 };
 
 #define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
@@ -185,7 +184,6 @@ static size_t     s_sub_count        = 0;
 static sub_item_t s_sub_items[MAX_SUB_ITEMS];
 static bool       s_md_has_recent    = false;
 static bool       s_ssh_has_hosts    = false;
-static bool       s_vid_has_streams  = false;
 static int        s_last_hint_mode   = -1;
 
 static void update_launcher_hints(void);
@@ -222,7 +220,6 @@ static void build_sub_items(g3k_app_id_t app_id)
     s_sub_count = 0;
     s_md_has_recent   = false;
     s_ssh_has_hosts   = false;
-    s_vid_has_streams = false;
 
     switch (app_id) {
     case G3K_APP_MARKDOWN: {
@@ -328,22 +325,6 @@ static void build_sub_items(g3k_app_id_t app_id)
         break;
     }
 
-    case G3K_APP_UVC: {
-        char uvc_r[24] = "Auto";
-        hal_usb_uvc_mode_t modes[HAL_USB_UVC_MAX_MODES];
-        size_t mn = hal_usb_uvc_get_modes(modes, HAL_USB_UVC_MAX_MODES);
-        if (mn > 0) {
-            size_t best = 0;
-            for (size_t i = 0; i < mn; i++) {
-                if (modes[i].width <= G3K_SCREEN_W && modes[i].height <= G3K_SCREEN_H) best = i;
-            }
-            snprintf(uvc_r, sizeof(uvc_r), "%ux%u", (unsigned)modes[best].width, (unsigned)modes[best].height);
-        }
-        add_sub("CAPTURE", '1', "Start Capture", uvc_r,               SUB_ACT_UVC_START, 0, NULL);
-        add_sub("FILE",    '2', "Open Photos",   "/Gadget3000/dcim",  SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
-        break;
-    }
-
     case G3K_APP_FILES:
         add_sub("GADGET3000", '1', "Gadget3000", "/Gadget3000",       SUB_ACT_FILES_DIR, 0, G3K_DIR_ROOT);
         add_sub("GADGET3000", '2', "Notes",      "/Gadget3000/notes", SUB_ACT_FILES_DIR, 0, G3K_DIR_NOTES);
@@ -358,15 +339,27 @@ static void build_sub_items(g3k_app_id_t app_id)
         g3k_state_t *st = g3k_state_get();
         size_t n = st->stream_count;
         if (n > G3K_MAX_STREAMS) n = G3K_MAX_STREAMS;
-        for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 2; i++) {
+        for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 4; i++) {
             const char *nm = st->streams[i].name[0] ? st->streams[i].name : "Stream";
             const char *cn = cnames[st->streams[i].codec < 4 ? st->streams[i].codec : 0];
             char sc = (i < 9) ? s_hist_keys[i] : 0;
-            add_sub("STREAMS", sc, nm, cn, SUB_ACT_VID_STREAM, (int)i, NULL);
+            add_sub("CONNECTIONS", sc, nm, cn, SUB_ACT_VID_STREAM, (int)i, NULL);
         }
-        s_vid_has_streams = (n > 0);
         g3k_state_unlock();
-        add_sub("STREAM", 'N', "New Stream", "+", SUB_ACT_VID_NEW, -1, NULL);
+
+        char uvc_r[24] = "Auto";
+        hal_usb_uvc_mode_t modes[HAL_USB_UVC_MAX_MODES];
+        size_t mn = hal_usb_uvc_get_modes(modes, HAL_USB_UVC_MAX_MODES);
+        if (mn > 0) {
+            size_t best = 0;
+            for (size_t i = 0; i < mn; i++) {
+                if (modes[i].width <= G3K_SCREEN_W && modes[i].height <= G3K_SCREEN_H) best = i;
+            }
+            snprintf(uvc_r, sizeof(uvc_r), "%ux%u", (unsigned)modes[best].width, (unsigned)modes[best].height);
+        }
+        add_sub("CONNECTIONS", 'U', "UVC",                uvc_r,              SUB_ACT_UVC_START, 0, NULL);
+        add_sub("MEDIA",       'N', "New Network Stream", "+",                SUB_ACT_VID_NEW,  -1, NULL);
+        add_sub("MEDIA",       'O', "Open Photos",        "/Gadget3000/dcim", SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
         break;
     }
 
@@ -2007,9 +2000,6 @@ static void render_right_pane(void)
     } else if (s_items[s_sel].id == G3K_APP_SSH && !s_ssh_has_hosts) {
         add_section_hdr(s_right_list, "HOSTS");
         add_empty_hint(s_right_list, "No saved hosts");
-    } else if (s_items[s_sel].id == G3K_APP_VIDEO && !s_vid_has_streams) {
-        add_section_hdr(s_right_list, "STREAMS");
-        add_empty_hint(s_right_list, "No saved streams");
     }
 
     const char *prev_sec = NULL;
@@ -2254,7 +2244,7 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     }
 
     if (!s_right_focused) {
-        /* Left pane: numeric 1..6 selects app & hands focus to right pane */
+        /* Left pane: numeric 1..5 selects app & hands focus to right pane */
         int target = -1;
         switch (lv_key) {
         case '1': target = 0; break;
@@ -2262,7 +2252,6 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         case '3': target = 2; break;
         case '4': target = 3; break;
         case '5': target = 4; break;
-        case '6': target = 5; break;
         default: break;
         }
         if (target >= 0 && (size_t)target < LAUNCHER_COUNT) {

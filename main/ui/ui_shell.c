@@ -43,7 +43,9 @@ static lv_obj_t *s_lbl_brand  = NULL;
 static lv_obj_t *s_lbl_sep    = NULL;
 static lv_obj_t *s_lbl_app    = NULL;
 static lv_obj_t *s_lbl_clock       = NULL;
-static lv_obj_t *s_img_nc          = NULL;
+static lv_obj_t   *s_img_nc        = NULL;
+static lv_timer_t *s_nc_spin_tmr   = NULL;
+static uint8_t     s_nc_spin_frame = 0;
 static lv_obj_t *s_btn_ime         = NULL;
 static lv_obj_t *s_lbl_ime         = NULL;
 static lv_obj_t *s_periph_box      = NULL;
@@ -1370,6 +1372,26 @@ void ui_shell_refresh_theme(void)
     }
 }
 
+static void nc_spin_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_img_nc) return;
+    s_nc_spin_frame = (uint8_t)((s_nc_spin_frame + 1) % G3K_IOS_SPIN_FRAMES);
+    lv_image_set_src(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame]);
+}
+
+static void nc_spin_set_active(bool active)
+{
+    if (active) {
+        if (!s_nc_spin_tmr) {
+            s_nc_spin_tmr = lv_timer_create(nc_spin_timer_cb, 85, NULL);
+        }
+    } else if (s_nc_spin_tmr) {
+        lv_timer_delete(s_nc_spin_tmr);
+        s_nc_spin_tmr = NULL;
+    }
+}
+
 /* ==================== STATUS BAR LIVE UPDATE ==================== */
 static void status_timer_cb(lv_timer_t *t)
 {
@@ -1400,29 +1422,29 @@ static void status_timer_cb(lv_timer_t *t)
     }
     lv_label_set_text(s_lbl_clock, clk);
 
-    /* Nextcloud sync status (Bootstrap SVG icon) */
+    /* Nextcloud sync status: idle/synced = cloud (normal), syncing = iOS 5 spinner, error = cloud+X */
     switch (nc_stat) {
     case G3K_NC_SYNCING:
-        lv_image_set_src(s_img_nc, &g3k_st_icon_sync);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_WARN, 0);
+        lv_image_set_src(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame]);
+        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_TEXT, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
+        nc_spin_set_active(true);
         break;
     case G3K_NC_SYNCED:
-        lv_image_set_src(s_img_nc, &g3k_st_icon_cloud_up);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_SUCCESS, 0);
+    case G3K_NC_IDLE:
+        nc_spin_set_active(false);
+        lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
+        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_TEXT, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         break;
     case G3K_NC_ERROR:
-        lv_image_set_src(s_img_nc, &g3k_st_icon_warn);
+        nc_spin_set_active(false);
+        lv_image_set_src(s_img_nc, &g3k_st_icon_cloud_x);
         lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_DANGER, 0);
         lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         break;
-    case G3K_NC_IDLE:
-        lv_image_set_src(s_img_nc, &g3k_st_icon_cloud_up);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
-        lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
-        break;
     default:
+        nc_spin_set_active(false);
         lv_obj_add_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
         break;
     }
@@ -1608,8 +1630,8 @@ void ui_shell_init(void)
     lv_obj_set_style_pad_column(right, 14, 0);
 
     s_img_nc = lv_image_create(right);
-    lv_image_set_src(s_img_nc, &g3k_st_icon_cloud_up);
-    lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
+    lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
+    lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_TEXT, 0);
     lv_obj_set_style_image_recolor_opa(s_img_nc, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
 

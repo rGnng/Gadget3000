@@ -387,6 +387,42 @@ static bool should_skip_name(const char *name)
     return false;
 }
 
+static bool dir_has_local_changes(const nc_sync_ctx_t *ctx,
+                                  const char *local_dir, const char *rel_dir, int depth)
+{
+    if (depth > NC_MAX_DEPTH) return false;
+    DIR *d = opendir(local_dir);
+    if (!d) return false;
+
+    char *full = nc_alloc(NC_PATH_MAX);
+    char *rel  = nc_alloc(256);
+    bool changed = false;
+
+    if (full && rel) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && !changed) {
+            if (should_skip_name(ent->d_name)) continue;
+            snprintf(full, NC_PATH_MAX, "%.360s/%.127s", local_dir, ent->d_name);
+            if (rel_dir && rel_dir[0]) snprintf(rel, 256, "%.120s/%.127s", rel_dir, ent->d_name);
+            else                       snprintf(rel, 256, "%.250s", ent->d_name);
+
+            struct stat st;
+            if (stat(full, &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                if (dir_has_local_changes(ctx, full, rel, depth + 1)) changed = true;
+            } else if (S_ISREG(st.st_mode)) {
+                if (!cache_is_unchanged(ctx, rel, (uint32_t)st.st_size, (int64_t)st.st_mtime)) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    free(rel);
+    free(full);
+    closedir(d);
+    return changed;
+}
+
 static void sync_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ctx,
                                const char *local_dir, const char *rel_dir,
                                bool force, int depth,
@@ -471,6 +507,22 @@ static void nc_worker_task(void *arg)
     if (!wifi_ok) {
         if (job->mode != 3) nc_set_status(G3K_NC_ERROR, "No Wi-Fi");
         goto done;
+    }
+
+    /* For automatic background sync, check local changes first to avoid idle network/icon flicker */
+    if (job->mode == 3) {
+        if (!sd_ok) goto done;
+        nc_sync_ctx_t pre = { .items = nc_alloc(sizeof(nc_cache_entry_t) * NC_CACHE_MAX) };
+        bool need = true;
+        if (pre.items) {
+            cache_load(&pre);
+            need = dir_has_local_changes(&pre, G3K_DIR_ROOT, "", 0);
+            free(pre.items);
+        }
+        if (!need) {
+            if (nc.status != G3K_NC_SYNCED) nc_set_status(G3K_NC_SYNCED, "Up to date");
+            goto done;
+        }
     }
 
     nc_set_status(G3K_NC_SYNCING, job->mode == 0 ? "Testing..." : "Syncing...");

@@ -122,6 +122,7 @@ static uint16_t     s_hid_ver_ntf_h     = 0;
 static uint16_t     s_hid_ver_ntf_end   = 0;
 static uint16_t     s_hid_ver_cccd_h    = 0;
 static uint16_t     s_hid_ver_wr_h      = 0;
+static uint8_t      s_hid_ver_wr_props  = 0;
 static volatile uint32_t s_hid_fw_ver   = 0;
 static char         s_hid_ver_raw_hex[64] = "";
 static hid_report_t s_hid_reports[MAX_HID_REPORTS];
@@ -523,13 +524,26 @@ static void hid_disc_next_dsc(uint16_t conn_handle);
 
 static void hid_start_ver_query(uint16_t conn_handle);
 
+static int on_hid_ver_wr_rsp(uint16_t conn_handle, const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg)
+{
+    (void)conn_handle; (void)arg;
+    ESP_LOGI(TAG, "UR02 ver write rsp handle=0x%04X status=%d",
+             attr ? attr->handle : 0, error ? error->status : -1);
+    return 0;
+}
+
 static int on_hid_ver_cccd_wr(uint16_t conn_handle, const struct ble_gatt_error *error,
                               struct ble_gatt_attr *attr, void *arg)
 {
     (void)attr; (void)arg;
+    ESP_LOGI(TAG, "UR02 ver CCCD wr status=%d wr_h=0x%04X props=0x%02X",
+             error ? error->status : -1, s_hid_ver_wr_h, s_hid_ver_wr_props);
     if (error && error->status == 0 && s_hid_ver_wr_h != 0) {
         uint8_t cmd[2] = { 0x0F, 0x02 };
-        int rc = ble_gattc_write_flat(conn_handle, s_hid_ver_wr_h, cmd, sizeof(cmd), NULL, NULL);
+        int rc = (s_hid_ver_wr_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP)
+                 ? ble_gattc_write_no_rsp_flat(conn_handle, s_hid_ver_wr_h, cmd, sizeof(cmd))
+                 : ble_gattc_write_flat(conn_handle, s_hid_ver_wr_h, cmd, sizeof(cmd), on_hid_ver_wr_rsp, NULL);
         ESP_LOGI(TAG, "UR02 version query sent (0x%04X <- 0F 02) rc=%d", s_hid_ver_wr_h, rc);
     }
     return 0;
@@ -545,6 +559,8 @@ static int on_hid_ver_dsc_disc(uint16_t conn_handle, const struct ble_gatt_error
         }
         return 0;
     }
+    ESP_LOGI(TAG, "UR02 ver dsc done: ntf=0x%04X cccd=0x%04X wr=0x%04X",
+             s_hid_ver_ntf_h, s_hid_ver_cccd_h, s_hid_ver_wr_h);
     if (s_hid_ver_cccd_h != 0) {
         uint8_t en[2] = { 0x01, 0x00 };
         ble_gattc_write_flat(conn_handle, s_hid_ver_cccd_h, en, sizeof(en), on_hid_ver_cccd_wr, NULL);
@@ -562,11 +578,14 @@ static int on_hid_ver_chr_disc(uint16_t conn_handle, const struct ble_gatt_error
             s_hid_ver_ntf_end = chr->def_handle - 1;
         }
         uint16_t u16 = ble_uuid_u16(&chr->uuid.u);
+        ESP_LOGI(TAG, "UR02 ver chr uuid=0x%04X def=0x%04X val=0x%04X props=0x%02X",
+                 u16, chr->def_handle, chr->val_handle, chr->properties);
         if (u16 == 0x2B00) {
             s_hid_ver_ntf_h   = chr->val_handle;
             s_hid_ver_ntf_end = s_hid_ver_svc_end;
         } else if (u16 == 0x2B01) {
-            s_hid_ver_wr_h = chr->val_handle;
+            s_hid_ver_wr_h     = chr->val_handle;
+            s_hid_ver_wr_props = chr->properties;
         }
         return 0;
     }
@@ -812,11 +831,13 @@ static int on_hid_svc_disc(uint16_t conn_handle, const struct ble_gatt_error *er
 {
     (void)arg;
     if (error->status == 0 && svc) {
+        char ustr[BLE_UUID_STR_LEN];
+        ble_uuid_to_str(&svc->uuid.u, ustr);
+        ESP_LOGI(TAG, "HID peer SVC %s [0x%04X..0x%04X]", ustr, svc->start_handle, svc->end_handle);
         uint16_t u16 = ble_uuid_u16(&svc->uuid.u);
         if (u16 == 0x1812) {
             s_hid_svc_start = svc->start_handle;
             s_hid_svc_end   = svc->end_handle;
-            ESP_LOGI(TAG, "HID SVC 0x1812 [0x%04X..0x%04X]", s_hid_svc_start, s_hid_svc_end);
         } else if (u16 == 0x180F) {
             s_hid_bat_svc_start = svc->start_handle;
             s_hid_bat_svc_end   = svc->end_handle;
@@ -1656,6 +1677,29 @@ uint32_t hal_bt_hid_fw_version(void)
     return s_hid_fw_ver;
 #else
     return 0;
+#endif
+}
+
+const char *hal_bt_hid_ver_raw(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    return s_hid_ver_raw_hex;
+#else
+    return "";
+#endif
+}
+
+void hal_bt_hid_requery_ver(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    if (s_hid_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    if (s_hid_ver_wr_h != 0 && s_hid_ver_cccd_h != 0) {
+        uint8_t cmd[2] = { 0x0F, 0x02 };
+        int rc = ble_gattc_write_no_rsp_flat(s_hid_conn_handle, s_hid_ver_wr_h, cmd, sizeof(cmd));
+        ESP_LOGI(TAG, "UR02 requery (no_rsp 0x%04X <- 0F 02) rc=%d", s_hid_ver_wr_h, rc);
+    } else if (s_hid_ver_svc_start != 0) {
+        hid_start_ver_query(s_hid_conn_handle);
+    }
 #endif
 }
 

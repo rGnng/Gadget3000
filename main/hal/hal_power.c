@@ -1,4 +1,5 @@
 #include "hal/hal_power.h"
+#include "hal/hal_wifi.h"
 #include "core/sys_state.h"
 #include "app_config.h"
 
@@ -114,11 +115,13 @@ static void set_pwr_state(hal_pwr_state_t next)
 
     if (next == HAL_PWR_AWAKE) {
         bsp_display_brightness_set(user_br);
+        hal_wifi_set_power_save(false);
     } else if (next == HAL_PWR_DIMMED) {
         int dim_br = (user_br > 10) ? 10 : (user_br > 4 ? user_br / 2 : 4);
         bsp_display_brightness_set(dim_br);
     } else if (next == HAL_PWR_SLEEP) {
         bsp_display_brightness_set(0);
+        hal_wifi_set_power_save(true);
     }
 
     if (s_pwr_state_cb) {

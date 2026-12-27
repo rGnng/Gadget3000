@@ -1,0 +1,419 @@
+#include "apps/app_calendar.h"
+#include "core/caldav.h"
+#include "core/fonts.h"
+#include "core/theme.h"
+#include "ui/ui_shell.h"
+#include "hal/hal_audio.h"
+#include "hal/hal_input.h"
+#include "app_config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "esp_heap_caps.h"
+
+static lv_obj_t   *s_root        = NULL;
+static lv_obj_t   *s_lbl_month   = NULL;
+static lv_obj_t   *s_grid        = NULL;
+static lv_obj_t   *s_agenda_hdr  = NULL;
+static lv_obj_t   *s_agenda_list = NULL;
+static lv_timer_t *s_poll_tmr    = NULL;
+
+static int s_year  = 2026;
+static int s_month = 12;
+static int s_day   = 27;
+static int s_today_y = 2026, s_today_m = 12, s_today_d = 27;
+
+static g3k_caldav_event_t *s_events   = NULL;
+static size_t              s_event_n  = 0;
+static int                 s_ev_y     = 0;
+static int                 s_ev_m     = 0;
+static uint32_t            s_last_gen = 0;
+
+static const char *k_months[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
+static const char *k_wdays[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+
+static bool is_leap(int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
+
+static int days_in_month(int y, int m)
+{
+    static const int d[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2 && is_leap(y)) return 29;
+    return d[(m - 1) % 12];
+}
+
+/* Monday = 0 .. Sunday = 6 (Sakamoto's algorithm) */
+static int weekday_mon0(int y, int m, int d)
+{
+    static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    int yy = (m < 3) ? (y - 1) : y;
+    int sun0 = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7;
+    return (sun0 + 6) % 7;
+}
+
+static bool day_has_event(int y, int m, int d)
+{
+    if (!s_events || s_ev_y != y || s_ev_m != m) return false;
+    for (size_t i = 0; i < s_event_n; i++) {
+        if (s_events[i].day == (uint8_t)d) return true;
+    }
+    return false;
+}
+
+static void refresh_events_snapshot(void)
+{
+    if (!s_events) {
+        s_events = heap_caps_calloc(G3K_CALDAV_MAX_EVENTS, sizeof(g3k_caldav_event_t),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_events) s_events = calloc(G3K_CALDAV_MAX_EVENTS, sizeof(g3k_caldav_event_t));
+    }
+    if (!s_events) { s_event_n = 0; return; }
+    s_event_n = g3k_caldav_get_events(s_events, G3K_CALDAV_MAX_EVENTS, &s_ev_y, &s_ev_m);
+}
+
+static void render_calendar(void);
+
+static void change_month(int delta)
+{
+    s_month += delta;
+    while (s_month < 1)  { s_month += 12; s_year--; }
+    while (s_month > 12) { s_month -= 12; s_year++; }
+    int dim = days_in_month(s_year, s_month);
+    if (s_day > dim) s_day = dim;
+    render_calendar();
+    g3k_caldav_sync_events_if_stale_async(s_year, s_month);
+}
+
+static void move_day(int delta)
+{
+    int nd = s_day + delta;
+    if (nd < 1) {
+        s_month--;
+        if (s_month < 1) { s_month = 12; s_year--; }
+        s_day = days_in_month(s_year, s_month) + nd;
+        if (s_day < 1) s_day = 1;
+        g3k_caldav_sync_events_if_stale_async(s_year, s_month);
+    } else {
+        int dim = days_in_month(s_year, s_month);
+        if (nd > dim) {
+            s_month++;
+            if (s_month > 12) { s_month = 1; s_year++; }
+            s_day = nd - dim;
+            g3k_caldav_sync_events_if_stale_async(s_year, s_month);
+        } else {
+            s_day = nd;
+        }
+    }
+    render_calendar();
+}
+
+static void jump_today(void)
+{
+    bool month_changed = (s_year != s_today_y || s_month != s_today_m);
+    s_year  = s_today_y;
+    s_month = s_today_m;
+    s_day   = s_today_d;
+    render_calendar();
+    if (month_changed) g3k_caldav_sync_events_async(s_year, s_month);
+}
+
+static void on_day_click(lv_event_t *e)
+{
+    int d = (int)(intptr_t)lv_event_get_user_data(e);
+    if (d >= 1 && d <= days_in_month(s_year, s_month)) {
+        s_day = d;
+        hal_audio_play(HAL_SFX_NAV);
+        render_calendar();
+    }
+}
+
+static void on_prev_m(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_NAV); change_month(-1); }
+static void on_next_m(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_NAV); change_month(1); }
+static void on_today_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_CONFIRM); jump_today(); }
+
+static void render_agenda(void)
+{
+    if (!s_agenda_list || !s_agenda_hdr) return;
+    lv_obj_clean(s_agenda_list);
+    const g3k_fonts_t *f = g3k_fonts_get();
+
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "%04d-%02d-%02d (%s)", s_year, s_month, s_day, k_wdays[weekday_mon0(s_year, s_month, s_day)]);
+    lv_label_set_text(s_agenda_hdr, hdr);
+
+    int shown = 0;
+    if (s_events && s_ev_y == s_year && s_ev_m == s_month) {
+        for (size_t i = 0; i < s_event_n; i++) {
+            if (s_events[i].day != (uint8_t)s_day) continue;
+            char tstr[32];
+            if (s_events[i].all_day) snprintf(tstr, sizeof(tstr), "All day");
+            else snprintf(tstr, sizeof(tstr), "%02u:%02u-%02u:%02u",
+                          s_events[i].start_hour, s_events[i].start_min,
+                          s_events[i].end_hour, s_events[i].end_min);
+            g3k_ui_menu_row(s_agenda_list, s_events[i].summary, tstr, false, false, 52, NULL, NULL);
+            if (s_events[i].location[0]) {
+                lv_obj_t *loc = lv_label_create(s_agenda_list);
+                lv_label_set_text_fmt(loc, "  @ %s", s_events[i].location);
+                lv_obj_set_style_text_font(loc, f->mono_sm, 0);
+                lv_obj_set_style_text_color(loc, G3K_COL_TEXT_MUTED, 0);
+                lv_obj_set_style_pad_bottom(loc, 6, 0);
+            }
+            shown++;
+        }
+    }
+
+    if (shown == 0) {
+        lv_obj_t *e = lv_label_create(s_agenda_list);
+        lv_label_set_text(e, g3k_caldav_is_busy() ? "Syncing Nextcloud calendar..." : "No events on this day.");
+        lv_obj_set_style_text_font(e, f->ui_md, 0);
+        lv_obj_set_style_text_color(e, G3K_COL_TEXT_MUTED, 0);
+        lv_obj_set_style_pad_all(e, 18, 0);
+    }
+
+    /* Also show month upcoming summary below if there are other events this month */
+    if (s_events && s_ev_y == s_year && s_ev_m == s_month && s_event_n > (size_t)shown) {
+        g3k_ui_section_title(s_agenda_list, "THIS MONTH");
+        for (size_t i = 0; i < s_event_n; i++) {
+            char rstr[32];
+            snprintf(rstr, sizeof(rstr), "%02u-%02u %s", s_events[i].month, s_events[i].day,
+                     s_events[i].all_day ? "All day" : "");
+            if (!s_events[i].all_day) {
+                snprintf(rstr, sizeof(rstr), "%02u-%02u %02u:%02u",
+                         s_events[i].month, s_events[i].day, s_events[i].start_hour, s_events[i].start_min);
+            }
+            g3k_ui_menu_row(s_agenda_list, s_events[i].summary, rstr, false, false, 44, NULL, NULL);
+        }
+    }
+}
+
+static void render_calendar(void)
+{
+    if (!s_grid || !s_lbl_month) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+
+    char mstr[48];
+    snprintf(mstr, sizeof(mstr), "%s %d", k_months[s_month - 1], s_year);
+    lv_label_set_text(s_lbl_month, mstr);
+
+    lv_obj_clean(s_grid);
+
+    /* Weekday header row */
+    lv_obj_t *whdr = lv_obj_create(s_grid);
+    lv_obj_set_size(whdr, LV_PCT(100), 34);
+    lv_obj_set_style_bg_opa(whdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(whdr, 0, 0);
+    lv_obj_set_style_pad_all(whdr, 0, 0);
+    lv_obj_set_flex_flow(whdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(whdr, 4, 0);
+    for (int c = 0; c < 7; c++) {
+        lv_obj_t *cell = lv_obj_create(whdr);
+        lv_obj_set_flex_grow(cell, 1);
+        lv_obj_set_height(cell, LV_PCT(100));
+        lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(cell, 0, 0);
+        lv_obj_set_style_pad_all(cell, 0, 0);
+        lv_obj_t *wl = lv_label_create(cell);
+        lv_label_set_text(wl, k_wdays[c]);
+        lv_obj_center(wl);
+        lv_obj_set_style_text_font(wl, f->mono_sm, 0);
+        lv_obj_set_style_text_color(wl, c >= 5 ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED, 0);
+    }
+
+    int first_w  = weekday_mon0(s_year, s_month, 1);
+    int dim      = days_in_month(s_year, s_month);
+    int prev_y   = (s_month == 1) ? (s_year - 1) : s_year;
+    int prev_m   = (s_month == 1) ? 12 : (s_month - 1);
+    int prev_dim = days_in_month(prev_y, prev_m);
+    int cur_d    = 1 - first_w;
+
+    for (int r = 0; r < 6; r++) {
+        lv_obj_t *row = lv_obj_create(s_grid);
+        lv_obj_set_width(row, LV_PCT(100));
+        lv_obj_set_flex_grow(row, 1);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(row, 4, 0);
+
+        for (int c = 0; c < 7; c++, cur_d++) {
+            lv_obj_t *cell = lv_button_create(row);
+            lv_group_t *grp = hal_input_get_group();
+            if (grp) lv_group_remove_obj(cell);
+            lv_obj_set_flex_grow(cell, 1);
+            lv_obj_set_height(cell, LV_PCT(100));
+            lv_obj_set_style_radius(cell, 0, 0);
+            lv_obj_set_style_shadow_width(cell, 0, 0);
+            lv_obj_set_style_pad_all(cell, 4, 0);
+
+            if (cur_d < 1 || cur_d > dim) {
+                int adj_d = (cur_d < 1) ? (prev_dim + cur_d) : (cur_d - dim);
+                lv_obj_set_style_bg_color(cell, G3K_COL_BG, 0);
+                lv_obj_set_style_border_color(cell, G3K_COL_BORDER, 0);
+                lv_obj_set_style_border_width(cell, 1, 0);
+                lv_obj_remove_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+
+                char atxt[8];
+                snprintf(atxt, sizeof(atxt), "%d", adj_d);
+                lv_obj_t *al = lv_label_create(cell);
+                lv_label_set_text(al, atxt);
+                lv_obj_center(al);
+                lv_obj_set_style_text_font(al, f->ui_md, 0);
+                lv_obj_set_style_text_color(al, G3K_COL_TEXT_DIM, 0);
+                continue;
+            }
+
+            bool is_sel   = (cur_d == s_day);
+            bool is_today = (s_year == s_today_y && s_month == s_today_m && cur_d == s_today_d);
+            bool has_ev   = day_has_event(s_year, s_month, cur_d);
+
+            lv_obj_set_style_bg_color(cell, is_sel ? G3K_COL_FOCUS_BG : (is_today ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
+            lv_obj_set_style_border_color(cell, is_today ? G3K_COL_ACCENT : G3K_COL_BORDER, 0);
+            lv_obj_set_style_border_width(cell, is_today ? 2 : 1, 0);
+            lv_obj_add_event_cb(cell, on_day_click, LV_EVENT_CLICKED, (void *)(intptr_t)cur_d);
+
+            char dtxt[16];
+            snprintf(dtxt, sizeof(dtxt), has_ev ? "%d\n*" : "%d", cur_d);
+            lv_obj_t *dl = lv_label_create(cell);
+            lv_label_set_text(dl, dtxt);
+            lv_obj_center(dl);
+            lv_obj_set_style_text_font(dl, (is_sel || is_today) ? f->ui_bold_md : f->ui_md, 0);
+            lv_obj_set_style_text_color(dl, is_sel ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+            lv_obj_set_style_text_align(dl, LV_TEXT_ALIGN_CENTER, 0);
+        }
+    }
+
+    render_agenda();
+}
+
+static void ctx_today(void *ud) { (void)ud; jump_today(); }
+static void ctx_sync(void *ud)  { (void)ud; g3k_caldav_sync_events_async(s_year, s_month); ui_shell_toast("Syncing calendar..."); }
+
+static void open_cal_ctx(void)
+{
+    const g3k_ctx_item_t items[] = {
+        { "Jump to Today",       "T", ctx_today, NULL, NULL },
+        { "Sync Nextcloud Cal",  "R", ctx_sync,  NULL, NULL },
+    };
+    ui_shell_open_ctx("CALENDAR", items, 2);
+}
+
+static bool cal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)ctx;
+    if (HAL_IS_MENU_KEY(lv_key, mod, hid)) { open_cal_ctx(); return true; }
+    if (lv_key == LV_KEY_LEFT)  { hal_audio_play(HAL_SFX_NAV); move_day(-1); return true; }
+    if (lv_key == LV_KEY_RIGHT) { hal_audio_play(HAL_SFX_NAV); move_day(1);  return true; }
+    if (lv_key == LV_KEY_UP)    { hal_audio_play(HAL_SFX_NAV); move_day(-7); return true; }
+    if (lv_key == LV_KEY_DOWN)  { hal_audio_play(HAL_SFX_NAV); move_day(7);  return true; }
+    if (lv_key == '[' || hid == 0x4B) { hal_audio_play(HAL_SFX_NAV); change_month(-1); return true; }
+    if (lv_key == ']' || hid == 0x4E) { hal_audio_play(HAL_SFX_NAV); change_month(1);  return true; }
+    if (lv_key == 't' || lv_key == 'T') { hal_audio_play(HAL_SFX_CONFIRM); jump_today(); return true; }
+    if (lv_key == 'r' || lv_key == 'R') { g3k_caldav_sync_events_async(s_year, s_month); ui_shell_toast("Syncing..."); return true; }
+    if (lv_key == '\t' || lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV) return true;
+    return false;
+}
+
+static void cal_poll_cb(lv_timer_t *t)
+{
+    (void)t;
+    uint32_t g = g3k_caldav_generation();
+    if (g != s_last_gen) {
+        s_last_gen = g;
+        refresh_events_snapshot();
+        render_calendar();
+    }
+}
+
+void app_calendar_create(lv_obj_t *parent)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    time_t now = time(NULL);
+    struct tm tm_now = {0};
+    localtime_r(&now, &tm_now);
+    s_today_y = s_year  = tm_now.tm_year + 1900;
+    s_today_m = s_month = tm_now.tm_mon + 1;
+    s_today_d = s_day   = tm_now.tm_mday;
+
+    s_root = g3k_ui_pane(parent, G3K_COL_BG);
+    lv_obj_set_size(s_root, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_flow(s_root, LV_FLEX_FLOW_ROW);
+
+    /* Left: Gregorian month grid */
+    lv_obj_t *left = g3k_ui_pane(s_root, G3K_COL_SURFACE);
+    lv_obj_set_size(left, 760, LV_PCT(100));
+    lv_obj_set_style_border_side(left, LV_BORDER_SIDE_RIGHT, 0);
+    lv_obj_set_style_border_width(left, 1, 0);
+    lv_obj_set_style_border_color(left, G3K_COL_BORDER, 0);
+    lv_obj_set_flex_flow(left, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *mbar = g3k_ui_subbar(left);
+    g3k_ui_tab_btn(mbar, "< Prev", false, on_prev_m, NULL);
+    g3k_ui_tab_btn(mbar, "Next >", false, on_next_m, NULL);
+
+    lv_obj_t *sp = lv_obj_create(mbar);
+    lv_obj_set_flex_grow(sp, 1);
+    lv_obj_set_height(sp, 1);
+    lv_obj_set_style_bg_opa(sp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(sp, 0, 0);
+
+    s_lbl_month = lv_label_create(mbar);
+    lv_obj_set_style_text_font(s_lbl_month, f->ui_bold_md, 0);
+    lv_obj_set_style_text_color(s_lbl_month, G3K_COL_TEXT, 0);
+    lv_obj_set_style_pad_right(mbar, 14, 0);
+
+    g3k_ui_tab_btn(mbar, "Today", false, on_today_btn, NULL);
+
+    s_grid = g3k_ui_pane(left, G3K_COL_SURFACE);
+    lv_obj_set_width(s_grid, LV_PCT(100));
+    lv_obj_set_flex_grow(s_grid, 1);
+    lv_obj_set_style_pad_all(s_grid, 10, 0);
+    lv_obj_set_flex_flow(s_grid, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_grid, 4, 0);
+
+    /* Right: Selected day agenda (Nextcloud CalDAV VEVENT) */
+    lv_obj_t *right = g3k_ui_pane(s_root, G3K_COL_BG);
+    lv_obj_set_flex_grow(right, 1);
+    lv_obj_set_height(right, LV_PCT(100));
+    lv_obj_set_flex_flow(right, LV_FLEX_FLOW_COLUMN);
+
+    g3k_ui_pane_hdr(right, "AGENDA", "", &s_agenda_hdr);
+
+    s_agenda_list = g3k_ui_pane(right, G3K_COL_BG);
+    lv_obj_set_width(s_agenda_list, LV_PCT(100));
+    lv_obj_set_flex_grow(s_agenda_list, 1);
+    lv_obj_set_flex_flow(s_agenda_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_agenda_list, LV_DIR_VER);
+
+    const g3k_hint_t hints[] = {
+        { "Arrows", "Day" },
+        { "[/]",    "Month" },
+        { "T",      "Today" },
+        { "Alt+Z",  "Menu" },
+        { "Esc",    "Home" },
+    };
+    ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+
+    g3k_caldav_load_cache();
+    s_last_gen = g3k_caldav_generation();
+    refresh_events_snapshot();
+    render_calendar();
+
+    ui_shell_set_app_key_cb(cal_key_cb, NULL);
+    s_poll_tmr = lv_timer_create(cal_poll_cb, 250, NULL);
+    g3k_caldav_sync_events_if_stale_async(s_year, s_month);
+}
+
+void app_calendar_destroy(void)
+{
+    ui_shell_set_app_key_cb(NULL, NULL);
+    if (s_poll_tmr) { lv_timer_delete(s_poll_tmr); s_poll_tmr = NULL; }
+    s_root = s_lbl_month = s_grid = s_agenda_hdr = s_agenda_list = NULL;
+    free(s_events);
+    s_events  = NULL;
+    s_event_n = 0;
+}

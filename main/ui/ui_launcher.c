@@ -8,6 +8,7 @@
 #include "apps/app_video.h"
 #include "apps/app_kvm.h"
 #include "apps/app_settings.h"
+#include "core/caldav.h"
 #include "core/fonts.h"
 #include "core/ime.h"
 #include "core/ssh_key.h"
@@ -28,6 +29,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include "esp_heap_caps.h"
 #include "esp_system.h"
 
 typedef struct {
@@ -44,6 +46,8 @@ static const launcher_item_t s_items[] = {
     { G3K_APP_FILES,    "4", "File Manager",      "FILE MANAGER" },
     { G3K_APP_VIDEO,    "5", "Media Streaming",   "MEDIA STREAMING" },
     { G3K_APP_KVM,      "6", "KVM",               "KVM" },
+    { G3K_APP_TODO,     "7", "ToDo",              "TODO" },
+    { G3K_APP_UTILITY,  "8", "Utility",           "UTILITY" },
 };
 
 #define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
@@ -90,6 +94,13 @@ typedef enum {
     SUB_ACT_KVM_START,
     SUB_ACT_KVM_SET_MOUSE,
     SUB_ACT_KVM_SET_BAUD,
+    SUB_ACT_TODO_ITEM,
+    SUB_ACT_TODO_OPEN,
+    SUB_ACT_TODO_SYNC,
+    SUB_ACT_UTIL_DICT,
+    SUB_ACT_UTIL_CALC,
+    SUB_ACT_UTIL_WEATHER,
+    SUB_ACT_UTIL_CALENDAR,
 } sub_act_t;
 
 typedef enum {
@@ -193,6 +204,10 @@ static size_t     s_sub_count        = 0;
 static sub_item_t s_sub_items[MAX_SUB_ITEMS];
 static bool       s_md_has_recent    = false;
 static bool       s_ssh_has_hosts    = false;
+static bool       s_todo_has_items   = false;
+static char       s_todo_sec_hdr[48] = "TODO";
+static uint32_t   s_todo_gen         = 0;
+static lv_timer_t *s_todo_tmr        = NULL;
 static int        s_last_hint_mode   = -1;
 
 static void update_launcher_hints(void);
@@ -229,6 +244,7 @@ static void build_sub_items(g3k_app_id_t app_id)
     s_sub_count = 0;
     s_md_has_recent   = false;
     s_ssh_has_hosts   = false;
+    s_todo_has_items  = false;
 
     switch (app_id) {
     case G3K_APP_MARKDOWN: {
@@ -391,6 +407,56 @@ static void build_sub_items(g3k_app_id_t app_id)
         add_sub("SETTINGS",     0,  "Baud Rate",     baud_r,                                        SUB_ACT_KVM_SET_BAUD,  0, NULL);
         break;
     }
+
+    case G3K_APP_TODO: {
+        g3k_caldav_load_cache();
+        g3k_caldav_sync_tasks_if_stale_async();
+
+        char cal_name[48] = {0};
+        g3k_state_lock();
+        snprintf(cal_name, sizeof(cal_name), "%s", g3k_state_get()->settings.todo_cal_name);
+        g3k_state_unlock();
+
+        if (cal_name[0]) {
+            size_t j = 0;
+            for (; cal_name[j] && j + 1 < sizeof(s_todo_sec_hdr); j++) {
+                s_todo_sec_hdr[j] = (char)toupper((unsigned char)cal_name[j]);
+            }
+            s_todo_sec_hdr[j] = '\0';
+        } else {
+            snprintf(s_todo_sec_hdr, sizeof(s_todo_sec_hdr), "TODO");
+        }
+
+        g3k_caldav_task_t *tasks = heap_caps_calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t),
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!tasks) tasks = calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t));
+        size_t shown = 0;
+        if (tasks) {
+            size_t tcnt = g3k_caldav_get_tasks(tasks, G3K_CALDAV_MAX_TASKS);
+            for (size_t i = 0; i < tcnt && shown < 16 && s_sub_count < MAX_SUB_ITEMS - 2; i++) {
+                if (tasks[i].completed) continue;
+                char sc = (shown < 9) ? s_hist_keys[shown] : 0;
+                add_sub(s_todo_sec_hdr, sc,
+                        tasks[i].summary[0] ? tasks[i].summary : "(Untitled)",
+                        tasks[i].due, SUB_ACT_TODO_ITEM, (int)i, tasks[i].uid);
+                shown++;
+            }
+            free(tasks);
+        }
+        s_todo_has_items = (shown > 0);
+        s_todo_gen = g3k_caldav_generation();
+
+        add_sub("ACTIONS", 'O', "Open ToDo", cal_name, SUB_ACT_TODO_OPEN, 0, NULL);
+        add_sub("ACTIONS", 'R', "Sync",      "",       SUB_ACT_TODO_SYNC, 0, NULL);
+        break;
+    }
+
+    case G3K_APP_UTILITY:
+        add_sub("UTILITY", '1', "Dictionary", "", SUB_ACT_UTIL_DICT,     0, NULL);
+        add_sub("UTILITY", '2', "Calculator", "", SUB_ACT_UTIL_CALC,     0, NULL);
+        add_sub("UTILITY", '3', "Weather",    "", SUB_ACT_UTIL_WEATHER,  0, NULL);
+        add_sub("UTILITY", '4', "Calendar",   "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
+        break;
 
     default:
         break;
@@ -1784,6 +1850,7 @@ static void update_launcher_hints(void)
         sub_act_t act = s_sub_items[s_sub_idx].act;
         if (act == SUB_ACT_SSH_HOST)        mode = 2;
         else if (act == SUB_ACT_VID_STREAM) mode = 7;
+        else if (act == SUB_ACT_TODO_ITEM)  mode = 8;
         else if (is_adjustable_act(act))    mode = 3;
         else                                mode = 1;
     }
@@ -1818,6 +1885,15 @@ static void update_launcher_hints(void)
             { "Del",      "Delete" },
             { "Ctrl+[/]", "Move" },
             { "Alt+Z",    "Menu" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    } else if (mode == 8) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Left",    "Back" },
+            { "Space",   "Done" },
+            { "Enter",   "Open" },
+            { "Alt+Z",   "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 3) {
@@ -2050,6 +2126,26 @@ static void execute_sub_item(int idx)
     case SUB_ACT_KVM_START:
         ui_shell_open_app(G3K_APP_KVM);
         break;
+    case SUB_ACT_TODO_ITEM:
+    case SUB_ACT_TODO_OPEN:
+        ui_shell_open_app(G3K_APP_TODO);
+        break;
+    case SUB_ACT_TODO_SYNC:
+        g3k_caldav_sync_tasks_async();
+        ui_shell_toast("Syncing tasks...");
+        break;
+    case SUB_ACT_UTIL_DICT:
+        ui_shell_open_app(G3K_APP_DICT);
+        break;
+    case SUB_ACT_UTIL_CALC:
+        ui_shell_open_app(G3K_APP_CALC);
+        break;
+    case SUB_ACT_UTIL_WEATHER:
+        ui_shell_open_app(G3K_APP_WEATHER);
+        break;
+    case SUB_ACT_UTIL_CALENDAR:
+        ui_shell_open_app(G3K_APP_CALENDAR);
+        break;
     default:
         break;
     }
@@ -2125,6 +2221,9 @@ static void render_right_pane(void)
     } else if (s_items[s_sel].id == G3K_APP_SSH && !s_ssh_has_hosts) {
         add_section_hdr(s_right_list, "HOSTS");
         add_empty_hint(s_right_list, "No saved hosts");
+    } else if (s_items[s_sel].id == G3K_APP_TODO && !s_todo_has_items) {
+        add_section_hdr(s_right_list, s_todo_sec_hdr);
+        add_empty_hint(s_right_list, g3k_caldav_is_busy() ? "Syncing..." : "No active tasks");
     }
 
     const char *prev_sec = NULL;
@@ -2369,7 +2468,7 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     }
 
     if (!s_right_focused) {
-        /* Left pane: numeric 1..5 selects app & hands focus to right pane */
+        /* Left pane: numeric 1..8 selects app & hands focus to right pane */
         int target = -1;
         switch (lv_key) {
         case '1': target = 0; break;
@@ -2378,6 +2477,8 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         case '4': target = 3; break;
         case '5': target = 4; break;
         case '6': target = 5; break;
+        case '7': target = 6; break;
+        case '8': target = 7; break;
         default: break;
         }
         if (target >= 0 && (size_t)target < LAUNCHER_COUNT) {
@@ -2467,6 +2568,16 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
                 if (ctrl && (lv_key == ']' || hid == 0x30)) { move_vid_stream(param, +1); return true; }
                 if (lv_key == LV_KEY_DEL) { open_vid_del_modal(param); return true; }
                 if (lv_key == ' ' || lv_key == 0x05) { open_vid_stream_modal(param); return true; }
+            } else if (act == SUB_ACT_TODO_ITEM) {
+                if (lv_key == ' ' && s_sub_items[s_sub_idx].path[0]) {
+                    hal_audio_play(HAL_SFX_CONFIRM);
+                    if (g3k_caldav_toggle_task_async(s_sub_items[s_sub_idx].path) == ESP_OK) {
+                        ui_shell_toast("Marked done");
+                    } else {
+                        ui_shell_toast("Sync busy...");
+                    }
+                    return true;
+                }
             }
         }
         if (!ctrl && lv_key == '[') {
@@ -2493,6 +2604,19 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         }
     }
     return false;
+}
+
+static void launcher_todo_poll_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_right_list || s_sel < 0 || (size_t)s_sel >= LAUNCHER_COUNT) return;
+    if (s_items[s_sel].id != G3K_APP_TODO) return;
+    uint32_t g = g3k_caldav_generation();
+    if (g != s_todo_gen) {
+        s_todo_gen = g;
+        build_sub_items(G3K_APP_TODO);
+        render_right_pane();
+    }
 }
 
 void ui_launcher_create(lv_obj_t *parent)
@@ -2601,10 +2725,14 @@ void ui_launcher_create(lv_obj_t *parent)
     render_right_pane();
 
     ui_shell_set_app_key_cb(launcher_key_cb, NULL);
+    if (!s_todo_tmr) {
+        s_todo_tmr = lv_timer_create(launcher_todo_poll_cb, 500, NULL);
+    }
 }
 
 void ui_launcher_destroy(void)
 {
+    if (s_todo_tmr) { lv_timer_delete(s_todo_tmr); s_todo_tmr = NULL; }
     close_edit_modal();
     close_ssh_host_modal();
     close_ssh_del_modal();

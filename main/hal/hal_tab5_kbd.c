@@ -2,8 +2,11 @@
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
 #include "core/sys_state.h"
+#include "core/nextcloud.h"
+#include "core/caldav.h"
 #include "app_config.h"
 
+#include <math.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -30,18 +33,37 @@ static const char *TAG = "hal_tab5_kbd";
 #define KBD_REG_RGB2_G     0x65
 #define KBD_REG_RGB2_R     0x66
 
-/* Hardcoded constant brightness for the keyboard indicator LED (0..100) */
-#define KBD_LED_BRIGHTNESS_CONST  2
-/* Blink cadence in DIM / SLEEP states (ms) */
-#define KBD_LED_BLINK_ON_MS       500
-#define KBD_LED_BLINK_PERIOD_MS   1500
+/* Use full brightness scale in Custom RGB mode so r/g/b control exact 8-bit WS2812E
+ * PWM levels (0..12) for smooth low-glare breathing instead of coarse 0..5 quantization. */
+#define KBD_LED_BRIGHTNESS_CUSTOM 100
+#define KBD_LED_SLEEP_PEAK        8     /* Calm green breath peak while screen is off */
+#define KBD_LED_SYNC_PEAK         10    /* Gentle blue breath peak during Nextcloud sync */
+#define KBD_LED_ERR_LEVEL         12    /* Crisp red error flash level */
+#define KBD_LED_SLEEP_PERIOD_MS   2400
+#define KBD_LED_SYNC_PERIOD_MS    1400
+#define KBD_LED_ERR_ON_MS         180
+#define KBD_LED_ERR_PERIOD_MS     360
+#define KBD_LED_ERR_FLASHES       3
+
+typedef enum {
+    LED_MODE_OFF = 0,
+    LED_MODE_SLEEP_BREATH,
+    LED_MODE_SYNC_BREATH,
+    LED_MODE_ERR_FLASH,
+} kbd_led_mode_t;
 
 static i2c_master_bus_handle_t s_ext_bus = NULL;
 static i2c_master_dev_handle_t s_kbd_dev = NULL;
-static volatile bool s_attached   = false;
-static bool          s_led_on     = false;
-static bool          s_led_synced = false;
-static int64_t       s_blink_start_us = 0;
+static volatile bool     s_attached      = false;
+static volatile uint32_t s_sync_err_seq  = 0;
+static uint32_t          s_seen_err_seq  = 0;
+static bool              s_err_pending   = false;
+static kbd_led_mode_t    s_led_mode      = LED_MODE_OFF;
+static int64_t           s_mode_start_us = 0;
+static uint8_t           s_led_r         = 0;
+static uint8_t           s_led_g         = 0;
+static uint8_t           s_led_b         = 0;
+static bool              s_led_synced    = false;
 
 static esp_err_t kbd_write_u8(uint8_t reg, uint8_t val)
 {
@@ -62,26 +84,118 @@ static void kbd_set_rgb(uint8_t idx, uint8_t r, uint8_t g, uint8_t b)
     kbd_write_u8(base + 2, r);
 }
 
+static uint8_t breath_level(int64_t elapsed_ms, int period_ms, uint8_t peak, bool deep_rest)
+{
+    if (elapsed_ms <= 0 || elapsed_ms >= period_ms) return 0;
+    float phase = (float)elapsed_ms / (float)period_ms;
+    float u = 0.5f * (1.0f - cosf(2.0f * 3.14159265f * phase));
+    float shaped = deep_rest ? (u * u) : (u * sqrtf(u));
+    int val = (int)lroundf(shaped * (float)peak);
+    if (val < 0) val = 0;
+    if (val > peak) val = peak;
+    return (uint8_t)val;
+}
+
 static void update_kbd_led(void)
 {
-    hal_pwr_state_t pwr = hal_power_get_state();
-    bool want_on = false;
+    int64_t now_us = esp_timer_get_time();
+    bool nc_syncing = g3k_nextcloud_is_busy() || g3k_caldav_is_syncing();
+    bool pwr_sleep  = (hal_power_get_state() == HAL_PWR_SLEEP);
 
-    if (pwr == HAL_PWR_DIMMED || pwr == HAL_PWR_SLEEP) {
-        if (s_blink_start_us == 0) {
-            s_blink_start_us = esp_timer_get_time();
-        }
-        int64_t elapsed_ms = (esp_timer_get_time() - s_blink_start_us) / 1000LL;
-        if (elapsed_ms < 0) elapsed_ms = 0;
-        want_on = ((elapsed_ms % KBD_LED_BLINK_PERIOD_MS) < KBD_LED_BLINK_ON_MS);
-    } else {
-        s_blink_start_us = 0;
-        want_on = false;
+    uint32_t err_seq = s_sync_err_seq;
+    if (err_seq != s_seen_err_seq) {
+        s_seen_err_seq = err_seq;
+        s_err_pending  = true;
     }
 
-    if (!s_led_synced || want_on != s_led_on) {
-        kbd_set_rgb(1, 0, want_on ? 255 : 0, 0);
-        s_led_on     = want_on;
+    uint8_t r = 0, g = 0, b = 0;
+
+    if (s_led_mode == LED_MODE_SYNC_BREATH) {
+        int64_t elapsed_ms = (now_us - s_mode_start_us) / 1000LL;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+
+        if (elapsed_ms < KBD_LED_SYNC_PERIOD_MS) {
+            /* Always finish the active blue breathing cycle smoothly to 0 */
+            b = breath_level(elapsed_ms, KBD_LED_SYNC_PERIOD_MS, KBD_LED_SYNC_PEAK, false);
+        } else if (nc_syncing) {
+            /* Sync still running: begin next cycle seamlessly */
+            s_mode_start_us = now_us;
+            b = 0;
+        } else if (s_err_pending) {
+            s_err_pending   = false;
+            s_led_mode      = LED_MODE_ERR_FLASH;
+            s_mode_start_us = now_us;
+            r = KBD_LED_ERR_LEVEL;
+        } else if (pwr_sleep) {
+            s_led_mode      = LED_MODE_SLEEP_BREATH;
+            s_mode_start_us = now_us;
+        } else {
+            s_led_mode      = LED_MODE_OFF;
+            s_mode_start_us = now_us;
+        }
+    } else if (s_led_mode == LED_MODE_ERR_FLASH) {
+        int64_t elapsed_ms = (now_us - s_mode_start_us) / 1000LL;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        int total_ms = KBD_LED_ERR_PERIOD_MS * KBD_LED_ERR_FLASHES;
+
+        if (elapsed_ms < total_ms) {
+            int phase_ms = (int)(elapsed_ms % KBD_LED_ERR_PERIOD_MS);
+            if (phase_ms < KBD_LED_ERR_ON_MS) {
+                r = KBD_LED_ERR_LEVEL;
+            }
+        } else if (s_err_pending) {
+            s_err_pending   = false;
+            s_mode_start_us = now_us;
+            r = KBD_LED_ERR_LEVEL;
+        } else if (nc_syncing) {
+            s_led_mode      = LED_MODE_SYNC_BREATH;
+            s_mode_start_us = now_us;
+        } else if (pwr_sleep) {
+            s_led_mode      = LED_MODE_SLEEP_BREATH;
+            s_mode_start_us = now_us;
+        } else {
+            s_led_mode      = LED_MODE_OFF;
+            s_mode_start_us = now_us;
+        }
+    } else if (s_led_mode == LED_MODE_SLEEP_BREATH) {
+        if (nc_syncing) {
+            s_led_mode      = LED_MODE_SYNC_BREATH;
+            s_mode_start_us = now_us;
+        } else if (s_err_pending) {
+            s_err_pending   = false;
+            s_led_mode      = LED_MODE_ERR_FLASH;
+            s_mode_start_us = now_us;
+            r = KBD_LED_ERR_LEVEL;
+        } else if (!pwr_sleep) {
+            s_led_mode      = LED_MODE_OFF;
+            s_mode_start_us = now_us;
+        } else {
+            int64_t elapsed_ms = (now_us - s_mode_start_us) / 1000LL;
+            if (elapsed_ms < 0) elapsed_ms = 0;
+            g = breath_level(elapsed_ms % KBD_LED_SLEEP_PERIOD_MS,
+                             KBD_LED_SLEEP_PERIOD_MS, KBD_LED_SLEEP_PEAK, true);
+        }
+    } else {
+        /* LED_MODE_OFF */
+        if (nc_syncing) {
+            s_led_mode      = LED_MODE_SYNC_BREATH;
+            s_mode_start_us = now_us;
+        } else if (s_err_pending) {
+            s_err_pending   = false;
+            s_led_mode      = LED_MODE_ERR_FLASH;
+            s_mode_start_us = now_us;
+            r = KBD_LED_ERR_LEVEL;
+        } else if (pwr_sleep) {
+            s_led_mode      = LED_MODE_SLEEP_BREATH;
+            s_mode_start_us = now_us;
+        }
+    }
+
+    if (!s_led_synced || r != s_led_r || g != s_led_g || b != s_led_b) {
+        kbd_set_rgb(1, r, g, b);
+        s_led_r      = r;
+        s_led_g      = g;
+        s_led_b      = b;
         s_led_synced = true;
     }
 }
@@ -116,14 +230,15 @@ static bool configure_keyboard(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     if (kbd_write_u8(KBD_REG_MODE, 0x01) != ESP_OK) return false;
     if (kbd_write_u8(KBD_REG_INT_CFG, 0x02) != ESP_OK) return false;
-    kbd_write_u8(KBD_REG_BRIGHTNESS, KBD_LED_BRIGHTNESS_CONST);
-    /* Custom RGB mode: off while screen is awake, blink green on DIM/SLEEP */
+    kbd_write_u8(KBD_REG_BRIGHTNESS, KBD_LED_BRIGHTNESS_CUSTOM);
+    /* Custom RGB mode: blue breath on sync, red 3x flash on error, green breath on SLEEP */
     kbd_write_u8(KBD_REG_RGB_MODE, 0x01);
     kbd_set_rgb(0, 0, 0, 0);
     kbd_set_rgb(1, 0, 0, 0);
-    s_led_on         = false;
+    s_led_r = s_led_g = s_led_b = 0;
     s_led_synced     = false;
-    s_blink_start_us = 0;
+    s_led_mode       = LED_MODE_OFF;
+    s_mode_start_us  = 0;
     kbd_write_u8(KBD_REG_EVENT_NUM, 0x00);
     kbd_write_u8(KBD_REG_INT_STA, 0x00);
     return true;
@@ -144,7 +259,7 @@ static void tab5_kbd_task(void *arg)
             }
         }
 
-        /* Keep keyboard green LED synced with awake / dim / sleep state */
+        /* Keep keyboard green LED synced: off while screen is on, blink on SLEEP */
         update_kbd_led();
 
         /* Poll when INT is low (active-low) or periodically to detect detach */
@@ -220,4 +335,9 @@ esp_err_t hal_tab5_kbd_init(void)
 bool hal_tab5_kbd_is_attached(void)
 {
     return s_attached;
+}
+
+void hal_tab5_kbd_notify_sync_error(void)
+{
+    s_sync_err_seq++;
 }

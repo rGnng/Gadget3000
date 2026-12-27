@@ -113,6 +113,9 @@ esp_err_t g3k_state_init(void)
     s_state.settings.ssh_keepalive    = 30;
     s_state.settings.ssh_timeout      = 10;
     s_state.settings.ssh_live         = true; /* Real-time PTY default */
+    strcpy(s_state.settings.weather_city, "Shanghai");
+    s_state.settings.weather_lat      = 31.2304f;
+    s_state.settings.weather_lon      = 121.4737f;
     strcpy(s_state.nextcloud.remote_dir, "/Gadget3000");
     s_state.nextcloud.auto_sync = true;
     s_state.nextcloud.status = G3K_NC_UNCONFIGURED;
@@ -132,6 +135,9 @@ esp_err_t g3k_state_init(void)
         nvs_load_str(h, "wifi_ssid", s_state.wifi.ssid, sizeof(s_state.wifi.ssid), "");
         nvs_load_str(h, "wifi_pwd",  s_state.wifi.password, sizeof(s_state.wifi.password), "");
         nvs_close(h);
+    }
+    if (s_state.wifi.ssid[0] != '\0') {
+        g3k_state_wifi_remember(s_state.wifi.ssid, s_state.wifi.password);
     }
 
     ESP_LOGI(TAG, "State initialized (WiFi SSID='%s', config primary=%s)",
@@ -399,6 +405,92 @@ esp_err_t g3k_state_load_sd(void)
 esp_err_t g3k_state_save_settings(void)
 {
     return g3k_sd_config_save();
+}
+
+void g3k_state_wifi_remember(const char *ssid, const char *password)
+{
+    if (!ssid || !ssid[0]) return;
+    if (!password) password = "";
+
+    g3k_state_lock();
+    g3k_wifi_state_t *w = &s_state.wifi;
+    char s_copy[sizeof(w->ssid)];
+    char p_copy[sizeof(w->password)];
+    snprintf(s_copy, sizeof(s_copy), "%s", ssid);
+    snprintf(p_copy, sizeof(p_copy), "%s", password);
+
+    snprintf(w->ssid, sizeof(w->ssid), "%s", s_copy);
+    snprintf(w->password, sizeof(w->password), "%s", p_copy);
+
+    size_t pos = w->saved_count;
+    for (size_t i = 0; i < w->saved_count; i++) {
+        if (strcmp(w->saved[i].ssid, s_copy) == 0) {
+            pos = i;
+            break;
+        }
+    }
+
+    if (pos < w->saved_count) {
+        if (pos > 0) {
+            memmove(&w->saved[1], &w->saved[0], pos * sizeof(g3k_wifi_cred_t));
+        }
+    } else {
+        size_t keep = w->saved_count < (G3K_MAX_SAVED_WIFI - 1)
+                      ? w->saved_count : (G3K_MAX_SAVED_WIFI - 1);
+        if (keep > 0) {
+            memmove(&w->saved[1], &w->saved[0], keep * sizeof(g3k_wifi_cred_t));
+        }
+        w->saved_count = keep + 1;
+    }
+
+    snprintf(w->saved[0].ssid, sizeof(w->saved[0].ssid), "%s", s_copy);
+    snprintf(w->saved[0].password, sizeof(w->saved[0].password), "%s", p_copy);
+    g3k_state_unlock();
+}
+
+bool g3k_state_wifi_find_saved(const char *ssid, char *pass_out, size_t pass_sz)
+{
+    if (!ssid || !ssid[0]) return false;
+    bool found = false;
+    g3k_state_lock();
+    const g3k_wifi_state_t *w = &s_state.wifi;
+    for (size_t i = 0; i < w->saved_count; i++) {
+        if (strcmp(w->saved[i].ssid, ssid) == 0) {
+            if (pass_out && pass_sz > 0) {
+                snprintf(pass_out, pass_sz, "%s", w->saved[i].password);
+            }
+            found = true;
+            break;
+        }
+    }
+    g3k_state_unlock();
+    return found;
+}
+
+bool g3k_state_wifi_forget(const char *ssid)
+{
+    if (!ssid || !ssid[0]) return false;
+    bool removed = false;
+    g3k_state_lock();
+    g3k_wifi_state_t *w = &s_state.wifi;
+    for (size_t i = 0; i < w->saved_count; i++) {
+        if (strcmp(w->saved[i].ssid, ssid) == 0) {
+            if (i + 1 < w->saved_count) {
+                memmove(&w->saved[i], &w->saved[i + 1],
+                        (w->saved_count - i - 1) * sizeof(g3k_wifi_cred_t));
+            }
+            w->saved_count--;
+            memset(&w->saved[w->saved_count], 0, sizeof(g3k_wifi_cred_t));
+            removed = true;
+            break;
+        }
+    }
+    if (removed && strcmp(w->ssid, ssid) == 0) {
+        w->ssid[0]     = '\0';
+        w->password[0] = '\0';
+    }
+    g3k_state_unlock();
+    return removed;
 }
 
 esp_err_t g3k_state_save_wifi(void)

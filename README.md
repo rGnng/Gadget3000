@@ -10,8 +10,22 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
 - **UVC Capture**: USB Video Class camera viewer with fullscreen and JPEG snapshot capture to `/sdcard/Gadget3000/dcim`.
 - **File Manager**: 2-column browser defaulting to `/sdcard/Gadget3000` (with `/` toggle to SD root), text/image preview, file ops.
 - **Media Streaming**: Low-latency MJPEG / JPEG / H.264 stream viewer with PPA acceleration, fullscreen, snapshot, and reorderable streams (`Ctrl+[/]`).
-- **Nextcloud Sync**: Background automatic WebDAV sync for `/sdcard/Gadget3000` (with manual sync and status indicator).
+- **ToDo (Nextcloud Tasks)**: CalDAV (`VTODO`) task manager with selectable task list (auto-selects the 1st list if multiple exist), direct home-screen preview, offline SD cache, and CTag delta sync.
+- **Utility**:
+  - **Dictionary**: Offline multi-dictionary lookup (English, Simplified Chinese, Idioms, Thesaurus, Chinese-Japanese / Japanese-Chinese) from `/sdcard/Gadget3000/dict/*.g3kdict` using ROM zlib block decompression.
+  - **Calculator**: Scientific expression evaluator (DEG/RAD, trig/log/factorial, memory, history, HEX/BIN16 preview).
+  - **Weather**: Open-Meteo current + 24h hourly + 7-day forecast with city search & local cache.
+  - **Calendar**: Gregorian month grid with Nextcloud CalDAV (`VEVENT`) agenda.
+- **Nextcloud Sync**: Power-aware automatic WebDAV sync for `/sdcard/Gadget3000` (TLS keep-alive session reuse, sleep-paused, exponential backoff, skips `/dict`).
 - **Peripherals & Power**: USB HID keyboard/mouse, Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding + Air Mouse), auto-dim (monochrome darkened), auto-sleep, and auto turn-off.
+
+## Converting macOS Apple Dictionaries
+
+Generate offline `.g3kdict` files on macOS from Apple Dictionaries (via LookItUp indexes or raw `Body.data` bundles), then copy the generated `build/dict_sd/*.g3kdict` files to `/sdcard/Gadget3000/dict/`:
+
+```bash
+python3 tools/convert_apple_dict.py
+```
 
 ## Roadmap / Planned Features
 

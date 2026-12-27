@@ -10,6 +10,7 @@ idf_component_register(
         "core/ime.c"
         "core/theme.c"
         "core/nextcloud.c"
+        "core/caldav.c"
         "hal/hal_power.c"
         "hal/hal_audio.c"
         "hal/hal_sdcard.c"
@@ -35,6 +36,11 @@ idf_component_register(
         "apps/app_files.c"
         "apps/app_video.c"
         "apps/app_kvm.c"
+        "apps/app_todo.c"
+        "apps/app_dict.c"
+        "apps/app_calc.c"
+        "apps/app_weather.c"
+        "apps/app_calendar.c"
     INCLUDE_DIRS
         "."
     EMBED_FILES

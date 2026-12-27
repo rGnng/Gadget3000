@@ -20,9 +20,12 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "esp_system.h"
 #include "esp_log.h"
 #include "bsp/esp-bsp.h"
+#include <sys/stat.h>
+#include <dirent.h>
 
 static const char *TAG = "hal_launcher";
 
@@ -133,6 +136,105 @@ static int cmd_rng_cb(void *ctx, unsigned char *buf, size_t len)
     return 0;
 }
 
+typedef struct {
+    char url[256];
+    char dst[256];
+} sd_fetch_job_t;
+
+static void sd_fetch_task(void *pv)
+{
+    sd_fetch_job_t *j = (sd_fetch_job_t *)pv;
+    size_t bsz = 32768;
+    uint8_t *buf = heap_caps_malloc(bsz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        bsz = 8192;
+        buf = malloc(bsz);
+    }
+
+    esp_http_client_config_t cfg = {
+        .url            = j->url,
+        .timeout_ms     = 30000,
+        .buffer_size    = 8192,
+    };
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    if (!cli || !buf) {
+        printf("@FETCH_ERR mem\n");
+        fflush(stdout);
+        if (cli) esp_http_client_cleanup(cli);
+        free(buf);
+        free(j);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    esp_err_t err = esp_http_client_open(cli, 0);
+    if (err != ESP_OK) {
+        printf("@FETCH_ERR open=%d\n", (int)err);
+        fflush(stdout);
+        esp_http_client_cleanup(cli);
+        free(buf);
+        free(j);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int64_t clen = esp_http_client_fetch_headers(cli);
+    int st = esp_http_client_get_status_code(cli);
+    if (st != 200) {
+        printf("@FETCH_ERR http=%d\n", st);
+        fflush(stdout);
+        esp_http_client_close(cli);
+        esp_http_client_cleanup(cli);
+        free(buf);
+        free(j);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    char tmp[280];
+    snprintf(tmp, sizeof(tmp), "%.250s.part", j->dst);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) {
+        printf("@FETCH_ERR fopen=%s\n", tmp);
+        fflush(stdout);
+        esp_http_client_close(cli);
+        esp_http_client_cleanup(cli);
+        free(buf);
+        free(j);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    size_t total = 0;
+    bool ok = true;
+    while (1) {
+        int r = esp_http_client_read(cli, (char *)buf, (int)bsz);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        if (fwrite(buf, 1, (size_t)r, fp) != (size_t)r) { ok = false; break; }
+        total += (size_t)r;
+    }
+    fclose(fp);
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    free(buf);
+
+    if (ok && (clen <= 0 || (int64_t)total == clen)) {
+        remove(j->dst);
+        if (rename(tmp, j->dst) == 0) {
+            printf("@FETCH_OK dst=%s bytes=%u\n", j->dst, (unsigned)total);
+        } else {
+            printf("@FETCH_ERR rename\n");
+        }
+    } else {
+        remove(tmp);
+        printf("@FETCH_ERR trunc=%u/%lld\n", (unsigned)total, (long long)clen);
+    }
+    fflush(stdout);
+    free(j);
+    vTaskDelete(NULL);
+}
+
 static void handle_serial_cmd(const char *line)
 {
     while (*line == ' ' || *line == '\t') line++;
@@ -237,12 +339,57 @@ static void handle_serial_cmd(const char *line)
         }
     } else if (strncasecmp(line, "app ", 4) == 0) {
         int id = atoi(line + 4);
-        if (((id >= 0 && id <= 6) || id == G3K_APP_SETTINGS) && bsp_display_lock(1000)) {
+        if (((id >= 0 && id <= G3K_APP_CALENDAR) || id == G3K_APP_SETTINGS) && bsp_display_lock(1000)) {
             ui_shell_open_app((g3k_app_id_t)id);
             bsp_display_unlock();
             printf("@OK app=%d\n", id);
         } else {
             printf("@ERR app\n");
+        }
+    } else if (strncasecmp(line, "fetch ", 6) == 0) {
+        const char *p = line + 6;
+        while (*p == ' ') p++;
+        const char *sp = strchr(p, ' ');
+        if (!sp) {
+            printf("@ERR usage=fetch <url> <dst>\n");
+        } else {
+            sd_fetch_job_t *j = calloc(1, sizeof(sd_fetch_job_t));
+            if (!j) {
+                printf("@ERR nomem\n");
+            } else {
+                size_t ulen = (size_t)(sp - p);
+                if (ulen >= sizeof(j->url)) ulen = sizeof(j->url) - 1;
+                memcpy(j->url, p, ulen);
+                const char *dst = sp + 1;
+                while (*dst == ' ') dst++;
+                snprintf(j->dst, sizeof(j->dst), "%s", dst);
+                if (xTaskCreatePinnedToCoreWithCaps(sd_fetch_task, "g3k_fetch", 8192, j, 3, NULL, 1,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+                    printf("@OK fetching %s -> %s\n", j->url, j->dst);
+                } else {
+                    free(j);
+                    printf("@ERR spawn\n");
+                }
+            }
+        }
+    } else if (strncasecmp(line, "ls ", 3) == 0) {
+        const char *dir = line + 3;
+        while (*dir == ' ') dir++;
+        DIR *d = opendir(dir);
+        if (!d) {
+            printf("@ERR opendir=%s\n", dir);
+        } else {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (ent->d_name[0] == '.') continue;
+                char fp[320];
+                snprintf(fp, sizeof(fp), "%.150s/%.150s", dir, ent->d_name);
+                struct stat st;
+                long sz = (stat(fp, &st) == 0) ? (long)st.st_size : -1;
+                printf("@LS %s %ld\n", ent->d_name, sz);
+            }
+            closedir(d);
+            printf("@LS_END\n");
         }
     } else if (strncasecmp(line, "key ", 4) == 0) {
         const char *spec = line + 4;
@@ -348,7 +495,7 @@ static void handle_serial_cmd(const char *line)
 static void launcher_cmd_task(void *arg)
 {
     (void)arg;
-    char line[128];
+    char line[384];
     size_t pos = 0;
 
     while (1) {

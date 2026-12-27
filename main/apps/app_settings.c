@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <time.h>
 #include "bsp/esp-bsp.h"
@@ -39,8 +40,7 @@ typedef enum {
 
 typedef enum {
     EDIT_NONE = 0,
-    EDIT_WIFI_SSID,
-    EDIT_WIFI_PASS,
+    EDIT_WIFI_ADD_SSID,
     EDIT_WIFI_CONNECT_PASS,
     EDIT_DT_DATE,
     EDIT_DT_TIME,
@@ -70,11 +70,29 @@ static lv_obj_t *s_live_up_lbl    = NULL;
 
 static hal_wifi_ap_t   s_wifi_aps[HAL_WIFI_MAX_APS];
 static size_t          s_wifi_ap_n       = 0;
+static g3k_wifi_cred_t s_wifi_saved[G3K_MAX_SAVED_WIFI];
+static size_t          s_wifi_saved_n    = 0;
 static bool            s_wifi_scanning   = false;
-static hal_bt_device_t s_bt_devs[HAL_BT_MAX_DEVICES];
-static size_t          s_bt_dev_n        = 0;
-static bool            s_bt_was_scanning = false;
-static bool            s_last_hp_state   = false;
+static bool            s_last_wifi_conn  = false;
+static char            s_last_wifi_ssid[64];
+typedef struct {
+    char    mac[24];
+    char    name[48];
+    uint8_t addr_type;
+    bool    is_hid;
+    bool    connected;
+    int     battery;
+} bt_paired_item_t;
+
+static hal_bt_device_t  s_bt_devs[HAL_BT_MAX_DEVICES];
+static size_t           s_bt_dev_n        = 0;
+static bt_paired_item_t s_bt_paired[4];
+static size_t           s_bt_paired_n     = 0;
+static bool             s_bt_was_scanning = false;
+static bool             s_last_bt_conn    = false;
+static bool             s_last_bt_hid     = false;
+static int              s_last_bt_bat     = -1;
+static bool             s_last_hp_state   = false;
 static char            s_pending_ssid[64];
 
 static lv_obj_t        *s_edit_scrim = NULL;
@@ -101,14 +119,14 @@ static void close_edit_modal(void);
 static int item_count(settings_tab_t tab)
 {
     switch (tab) {
-    case SET_TAB_NETWORK:   return 6 + (int)s_wifi_ap_n;
+    case SET_TAB_NETWORK:   return 3 + (int)s_wifi_saved_n + (int)s_wifi_ap_n;
     case SET_TAB_DATETIME:  return 6;
     case SET_TAB_DISPLAY:   return 6;
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
     case SET_TAB_NEXTCLOUD: return 7;
-    case SET_TAB_BLUETOOTH: return 4 + (int)s_bt_dev_n;
+    case SET_TAB_BLUETOOTH: return 2 + (int)s_bt_paired_n + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
     default:                return 0;
     }
@@ -228,23 +246,6 @@ static void toggle_wifi(void)
     bool en = g3k_state_get()->wifi.enabled;
     g3k_state_unlock();
     hal_wifi_set_enabled(!en);
-    render_panel();
-}
-
-static void do_wifi_connect(void)
-{
-    char ssid[64], pass[64];
-    g3k_state_lock();
-    snprintf(ssid, sizeof(ssid), "%s", g3k_state_get()->wifi.ssid);
-    snprintf(pass, sizeof(pass), "%s", g3k_state_get()->wifi.password);
-    g3k_state_unlock();
-    if (!ssid[0]) {
-        hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Set SSID first");
-        return;
-    }
-    hal_wifi_connect(ssid, pass);
-    ui_shell_toast("Connecting...");
     render_panel();
 }
 
@@ -496,26 +497,16 @@ static void confirm_edit_modal(void)
     close_edit_modal();
 
     switch (field) {
-    case EDIT_WIFI_SSID:
-        g3k_state_lock();
-        snprintf(g3k_state_get()->wifi.ssid, sizeof(g3k_state_get()->wifi.ssid), "%s", val);
-        g3k_state_unlock();
-        g3k_state_save_wifi();
-        hal_audio_play(HAL_SFX_CONFIRM);
-        break;
-    case EDIT_WIFI_PASS:
-        g3k_state_lock();
-        snprintf(g3k_state_get()->wifi.password, sizeof(g3k_state_get()->wifi.password), "%s", val);
-        g3k_state_unlock();
-        g3k_state_save_wifi();
-        hal_audio_play(HAL_SFX_CONFIRM);
-        break;
+    case EDIT_WIFI_ADD_SSID:
+        if (!val[0]) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("SSID required");
+            break;
+        }
+        snprintf(s_pending_ssid, sizeof(s_pending_ssid), "%.63s", val);
+        open_edit_modal(EDIT_WIFI_CONNECT_PASS);
+        return;
     case EDIT_WIFI_CONNECT_PASS:
-        g3k_state_lock();
-        snprintf(g3k_state_get()->wifi.ssid, sizeof(g3k_state_get()->wifi.ssid), "%s", s_pending_ssid);
-        snprintf(g3k_state_get()->wifi.password, sizeof(g3k_state_get()->wifi.password), "%s", val);
-        g3k_state_unlock();
-        g3k_state_save_wifi();
         hal_audio_play(HAL_SFX_CONFIRM);
         hal_wifi_connect(s_pending_ssid, val);
         ui_shell_toast("Connecting...");
@@ -651,24 +642,15 @@ static void open_edit_modal(set_edit_field_t field)
     g3k_state_lock();
     g3k_state_t *st = g3k_state_get();
     switch (field) {
-    case EDIT_WIFI_SSID:
-        snprintf(title, sizeof(title), "SSID");
+    case EDIT_WIFI_ADD_SSID:
+        snprintf(title, sizeof(title), "ADD WI-FI");
         ph = "SSID";
-        snprintf(init_val, sizeof(init_val), "%s", st->wifi.ssid);
-        break;
-    case EDIT_WIFI_PASS:
-        snprintf(title, sizeof(title), "PASSWORD");
-        ph = "Password";
-        is_pw = true;
-        snprintf(init_val, sizeof(init_val), "%s", st->wifi.password);
         break;
     case EDIT_WIFI_CONNECT_PASS:
         snprintf(title, sizeof(title), "%.48s", s_pending_ssid);
-        ph = "Password";
+        ph = "Password (optional)";
         is_pw = true;
-        if (strcmp(st->wifi.ssid, s_pending_ssid) == 0) {
-            snprintf(init_val, sizeof(init_val), "%s", st->wifi.password);
-        }
+        g3k_state_wifi_find_saved(s_pending_ssid, init_val, sizeof(init_val));
         break;
     case EDIT_DT_DATE: {
         snprintf(title, sizeof(title), "DATE");
@@ -783,23 +765,29 @@ static void open_edit_modal(set_edit_field_t field)
 static void activate_item(int idx)
 {
     switch (s_tab) {
-    case SET_TAB_NETWORK:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_wifi(); }
-        else if (idx == 1) { open_edit_modal(EDIT_WIFI_SSID); }
-        else if (idx == 2) { open_edit_modal(EDIT_WIFI_PASS); }
-        else if (idx == 3) { hal_audio_play(HAL_SFX_CONFIRM); do_wifi_connect(); }
-        else if (idx == 4) { hal_audio_play(HAL_SFX_BACK); hal_wifi_disconnect(); ui_shell_toast("Disconnected"); render_panel(); }
-        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); do_wifi_scan(); }
-        else if (idx >= 6 && (size_t)(idx - 6) < s_wifi_ap_n) {
-            const hal_wifi_ap_t *ap = &s_wifi_aps[idx - 6];
+    case SET_TAB_NETWORK: {
+        int add_idx  = 1 + (int)s_wifi_saved_n;
+        int scan_idx = add_idx + 1;
+        if (idx == 0) {
+            hal_audio_play(HAL_SFX_NAV);
+            toggle_wifi();
+        } else if (idx >= 1 && idx < add_idx) {
+            const g3k_wifi_cred_t *c = &s_wifi_saved[idx - 1];
+            if (!c->ssid[0]) return;
+            hal_audio_play(HAL_SFX_CONFIRM);
+            hal_wifi_connect(c->ssid, c->password);
+            ui_shell_toast("Connecting...");
+            render_panel();
+        } else if (idx == add_idx) {
+            open_edit_modal(EDIT_WIFI_ADD_SSID);
+        } else if (idx == scan_idx) {
+            hal_audio_play(HAL_SFX_CONFIRM);
+            do_wifi_scan();
+        } else if (idx > scan_idx && (size_t)(idx - scan_idx - 1) < s_wifi_ap_n) {
+            const hal_wifi_ap_t *ap = &s_wifi_aps[idx - scan_idx - 1];
             if (!ap->ssid[0]) return;
             snprintf(s_pending_ssid, sizeof(s_pending_ssid), "%s", ap->ssid);
             if (ap->auth_open) {
-                g3k_state_lock();
-                snprintf(g3k_state_get()->wifi.ssid, sizeof(g3k_state_get()->wifi.ssid), "%s", ap->ssid);
-                g3k_state_get()->wifi.password[0] = '\0';
-                g3k_state_unlock();
-                g3k_state_save_wifi();
                 hal_audio_play(HAL_SFX_CONFIRM);
                 hal_wifi_connect(ap->ssid, "");
                 ui_shell_toast("Connecting...");
@@ -809,6 +797,7 @@ static void activate_item(int idx)
             }
         }
         break;
+    }
     case SET_TAB_DATETIME:
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_ntp(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_NAV); toggle_24h(); }
@@ -845,18 +834,51 @@ static void activate_item(int idx)
         else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_test_async(); ui_shell_toast("Testing..."); render_panel(); }
         else if (idx == 6) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); ui_shell_toast("Syncing..."); render_panel(); }
         break;
-    case SET_TAB_BLUETOOTH:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_bluetooth(); }
-        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); start_bt_scan(); }
-        else if (idx == 2) { hal_audio_play(HAL_SFX_BACK); hal_bt_disconnect(); hal_bt_hid_disconnect(); ui_shell_toast("Disconnected"); render_panel(); }
-        else if (idx == 3) { hal_audio_play(HAL_SFX_BACK); hal_bt_hid_unpair(); ui_shell_toast("Remote Forgotten"); render_panel(); }
-        else if (idx >= 4 && (size_t)(idx - 4) < s_bt_dev_n) {
+    case SET_TAB_BLUETOOTH: {
+        int scan_idx = 1 + (int)s_bt_paired_n;
+        if (idx == 0) {
+            hal_audio_play(HAL_SFX_NAV);
+            toggle_bluetooth();
+        } else if (idx >= 1 && idx < scan_idx) {
+            const bt_paired_item_t *p = &s_bt_paired[idx - 1];
+            if (p->connected) {
+                hal_audio_play(HAL_SFX_BACK);
+                if (p->is_hid) hal_bt_hid_disconnect();
+                else           hal_bt_disconnect();
+                ui_shell_toast("Disconnected");
+            } else {
+                hal_audio_play(HAL_SFX_CONFIRM);
+                if (p->is_hid) hal_bt_hid_connect_addr(p->mac, p->addr_type, p->name);
+                else           hal_bt_connect_addr(p->mac, p->addr_type, p->name);
+                ui_shell_toast("Connecting...");
+            }
+            render_panel();
+        } else if (idx == scan_idx) {
             hal_audio_play(HAL_SFX_CONFIRM);
-            hal_bt_connect(&s_bt_devs[idx - 4]);
+            start_bt_scan();
+        } else if (idx > scan_idx && (size_t)(idx - scan_idx - 1) < s_bt_dev_n) {
+            const hal_bt_device_t *dev = &s_bt_devs[idx - scan_idx - 1];
+            if (!dev->has_hid) {
+                char mac[24];
+                snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                         dev->addr[5], dev->addr[4], dev->addr[3],
+                         dev->addr[2], dev->addr[1], dev->addr[0]);
+                g3k_state_lock();
+                snprintf(g3k_state_get()->settings.serial_ble_mac,
+                         sizeof(g3k_state_get()->settings.serial_ble_mac), "%s", mac);
+                g3k_state_get()->settings.serial_ble_atype = dev->addr_type;
+                snprintf(g3k_state_get()->settings.serial_ble_name,
+                         sizeof(g3k_state_get()->settings.serial_ble_name), "%s", dev->name);
+                g3k_state_unlock();
+                g3k_state_save_settings();
+            }
+            hal_audio_play(HAL_SFX_CONFIRM);
+            hal_bt_connect(dev);
             ui_shell_toast("Connecting...");
             render_panel();
         }
         break;
+    }
     case SET_TAB_ABOUT:
         if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); hal_launcher_return(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); esp_restart(); }
@@ -979,6 +1001,64 @@ static void fmt_sd_val(const g3k_sdcard_state_t *sd, char *out, size_t sz)
     }
 }
 
+static void refresh_bt_lists(void)
+{
+    g3k_state_lock();
+    g3k_bt_state_t bt = g3k_state_get()->bt;
+    g3k_sys_settings_t ss = g3k_state_get()->settings;
+    g3k_state_unlock();
+
+    s_bt_paired_n = 0;
+    if (ss.remote_ble_mac[0]) {
+        bt_paired_item_t *p = &s_bt_paired[s_bt_paired_n++];
+        memset(p, 0, sizeof(*p));
+        snprintf(p->mac, sizeof(p->mac), "%s", ss.remote_ble_mac);
+        const char *nm = (bt.hid_connected && bt.hid_name[0]) ? bt.hid_name : ss.remote_ble_name;
+        snprintf(p->name, sizeof(p->name), "%s", nm[0] ? nm : ss.remote_ble_mac);
+        p->addr_type = ss.remote_ble_atype;
+        p->is_hid    = true;
+        p->connected = bt.hid_connected;
+        p->battery   = bt.hid_connected ? bt.hid_battery : -1;
+    }
+    if (ss.serial_ble_mac[0]) {
+        bool dup = false;
+        for (size_t i = 0; i < s_bt_paired_n; i++) {
+            if (strcasecmp(s_bt_paired[i].mac, ss.serial_ble_mac) == 0) { dup = true; break; }
+        }
+        if (!dup && s_bt_paired_n < 4) {
+            bt_paired_item_t *p = &s_bt_paired[s_bt_paired_n++];
+            memset(p, 0, sizeof(*p));
+            snprintf(p->mac, sizeof(p->mac), "%s", ss.serial_ble_mac);
+            const char *nm = (bt.connected && bt.peer_name[0] &&
+                              strcasecmp(bt.peer_addr, ss.serial_ble_mac) == 0)
+                             ? bt.peer_name : ss.serial_ble_name;
+            snprintf(p->name, sizeof(p->name), "%s", nm[0] ? nm : ss.serial_ble_mac);
+            p->addr_type = ss.serial_ble_atype;
+            p->is_hid    = false;
+            p->connected = bt.connected && strcasecmp(bt.peer_addr, ss.serial_ble_mac) == 0;
+            p->battery   = -1;
+        }
+    }
+
+    /* Filter scanned devices to exclude already-paired MACs */
+    hal_bt_device_t all[HAL_BT_MAX_DEVICES];
+    size_t raw_n = hal_bt_get_devices(all, HAL_BT_MAX_DEVICES);
+    s_bt_dev_n = 0;
+    for (size_t i = 0; i < raw_n && s_bt_dev_n < HAL_BT_MAX_DEVICES; i++) {
+        char mac[24];
+        snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 all[i].addr[5], all[i].addr[4], all[i].addr[3],
+                 all[i].addr[2], all[i].addr[1], all[i].addr[0]);
+        bool paired = false;
+        for (size_t j = 0; j < s_bt_paired_n; j++) {
+            if (strcasecmp(s_bt_paired[j].mac, mac) == 0) { paired = true; break; }
+        }
+        if (!paired) {
+            s_bt_devs[s_bt_dev_n++] = all[i];
+        }
+    }
+}
+
 static void render_panel(void)
 {
     if (!s_body) return;
@@ -989,9 +1069,17 @@ static void render_panel(void)
     s_live_mem_lbl  = s_live_sd_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
 
     if (s_tab == SET_TAB_NETWORK) {
+        g3k_state_lock();
+        s_wifi_saved_n = g3k_state_get()->wifi.saved_count;
+        if (s_wifi_saved_n > G3K_MAX_SAVED_WIFI) s_wifi_saved_n = G3K_MAX_SAVED_WIFI;
+        if (s_wifi_saved_n > 0) {
+            memcpy(s_wifi_saved, g3k_state_get()->wifi.saved,
+                   s_wifi_saved_n * sizeof(g3k_wifi_cred_t));
+        }
+        g3k_state_unlock();
         s_wifi_ap_n = hal_wifi_get_scan_results(s_wifi_aps, HAL_WIFI_MAX_APS);
     } else if (s_tab == SET_TAB_BLUETOOTH) {
-        s_bt_dev_n = hal_bt_get_devices(s_bt_devs, HAL_BT_MAX_DEVICES);
+        refresh_bt_lists();
     }
 
     int cnt = item_count(s_tab);
@@ -1006,28 +1094,62 @@ static void render_panel(void)
         g3k_wifi_state_t w = g3k_state_get()->wifi;
         g3k_state_unlock();
 
-        char w_val[40], ssid_s[32], pw_s[32];
+        s_last_wifi_conn = w.connected;
+        snprintf(s_last_wifi_ssid, sizeof(s_last_wifi_ssid), "%s", w.ssid);
+
+        char w_val[40];
         fmt_wifi_val(&w, w_val, sizeof(w_val));
-        fmt_short_val(w.ssid, ssid_s, sizeof(ssid_s), "-");
-        snprintf(pw_s, sizeof(pw_s), "%s", w.password[0] ? "••••••••" : "-");
 
-        make_opt_row(s_body, "Wi-Fi",      w_val,                       foc && s_idx == 0, on_row_click, (void *)0, &s_live_wifi_lbl);
-        make_opt_row(s_body, "SSID",       ssid_s,                      foc && s_idx == 1, on_row_click, (void *)1, NULL);
-        make_opt_row(s_body, "Password",   pw_s,                        foc && s_idx == 2, on_row_click, (void *)2, NULL);
-        make_opt_row(s_body, "Connect",    "",                          foc && s_idx == 3, on_row_click, (void *)3, NULL);
-        make_opt_row(s_body, "Disconnect", "",                          foc && s_idx == 4, on_row_click, (void *)4, NULL);
-        make_opt_row(s_body, "Scan",       s_wifi_scanning ? "..." : "", foc && s_idx == 5, on_row_click, (void *)5, NULL);
+        /* Top Wi-Fi power switch */
+        make_opt_row(s_body, "Wi-Fi", w_val, foc && s_idx == 0, on_row_click, (void *)0, &s_live_wifi_lbl);
 
-        if (s_wifi_ap_n > 0) {
-            char nhdr[32];
-            snprintf(nhdr, sizeof(nhdr), "NETWORKS (%u)", (unsigned)s_wifi_ap_n);
-            make_sec_hdr(s_body, nhdr);
-            for (size_t i = 0; i < s_wifi_ap_n; i++) {
-                char rssi[28];
-                snprintf(rssi, sizeof(rssi), "%s%d dBm", s_wifi_aps[i].auth_open ? "Open  " : "", (int)s_wifi_aps[i].rssi);
-                const char *nm = s_wifi_aps[i].ssid[0] ? s_wifi_aps[i].ssid : "<hidden>";
-                make_opt_row(s_body, nm, rssi, foc && s_idx == (int)(6 + i), on_row_click, (void *)(intptr_t)(6 + i), NULL);
+        /* Section 1: SAVED */
+        char shdr[32];
+        if (s_wifi_saved_n > 0) snprintf(shdr, sizeof(shdr), "SAVED (%u)", (unsigned)s_wifi_saved_n);
+        else                    snprintf(shdr, sizeof(shdr), "SAVED");
+        make_sec_hdr(s_body, shdr);
+
+        for (size_t i = 0; i < s_wifi_saved_n; i++) {
+            const char *tag = "";
+            if (w.connected && strcmp(w.ssid, s_wifi_saved[i].ssid) == 0) {
+                tag = "Connected";
+            } else if (w.enabled && strcmp(w.ssid, s_wifi_saved[i].ssid) == 0) {
+                tag = "Active";
             }
+            int ridx = (int)(1 + i);
+            make_opt_row(s_body, s_wifi_saved[i].ssid, tag,
+                         foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
+        }
+
+        int add_idx = 1 + (int)s_wifi_saved_n;
+        make_opt_row(s_body, "+ Add Network", "",
+                     foc && s_idx == add_idx, on_row_click, (void *)(intptr_t)add_idx, NULL);
+
+        /* Section 2: SCAN (manual only — never auto-scans) */
+        int scan_idx = add_idx + 1;
+        char nhdr[32];
+        if (s_wifi_ap_n > 0) snprintf(nhdr, sizeof(nhdr), "SCAN (%u)", (unsigned)s_wifi_ap_n);
+        else                 snprintf(nhdr, sizeof(nhdr), "SCAN");
+        make_sec_hdr(s_body, nhdr);
+
+        make_opt_row(s_body, "Scan", s_wifi_scanning ? "Scanning..." : "",
+                     foc && s_idx == scan_idx, on_row_click, (void *)(intptr_t)scan_idx, NULL);
+
+        for (size_t i = 0; i < s_wifi_ap_n; i++) {
+            const char *nm = s_wifi_aps[i].ssid;
+            bool is_conn  = w.connected && strcmp(w.ssid, nm) == 0;
+            bool is_saved = false;
+            for (size_t j = 0; j < s_wifi_saved_n; j++) {
+                if (strcmp(s_wifi_saved[j].ssid, nm) == 0) { is_saved = true; break; }
+            }
+            char rssi[36];
+            if (is_conn)                     snprintf(rssi, sizeof(rssi), "Connected  %d dBm", (int)s_wifi_aps[i].rssi);
+            else if (is_saved)               snprintf(rssi, sizeof(rssi), "Saved  %d dBm", (int)s_wifi_aps[i].rssi);
+            else if (s_wifi_aps[i].auth_open) snprintf(rssi, sizeof(rssi), "Open  %d dBm", (int)s_wifi_aps[i].rssi);
+            else                             snprintf(rssi, sizeof(rssi), "%d dBm", (int)s_wifi_aps[i].rssi);
+
+            int ridx = scan_idx + 1 + (int)i;
+            make_opt_row(s_body, nm, rssi, foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
         }
         break;
     }
@@ -1109,17 +1231,14 @@ static void render_panel(void)
                      umode == G3K_USBC_OTG_HOST ? "OTG Host" : "Serial/JTAG",
                      foc && s_idx == 0, on_row_click, (void *)0, NULL);
 
-        if (periph.tab5_kbd_attached) {
-            make_info_row(s_body, "Tab5 Keyboard", "", G3K_COL_TEXT, NULL);
-        }
-
-        int total = g3k_state_periph_total_count(&periph);
+        int total = g3k_state_periph_total_count(&periph) + (periph.tab5_kbd_attached ? 1 : 0);
         if (total == 0) {
             make_info_row(s_body, "Peripherals", "None", G3K_COL_TEXT_MUTED, NULL);
         } else {
             char phdr[32], num[16];
             snprintf(phdr, sizeof(phdr), "PERIPHERALS (%d)", total);
             make_sec_hdr(s_body, phdr);
+            if (periph.tab5_kbd_attached) { make_info_row(s_body, "Tab5 Keyboard", "1", G3K_COL_TEXT, NULL); }
             if (periph.keyboard_count) { snprintf(num, sizeof(num), "%u", (unsigned)periph.keyboard_count); make_info_row(s_body, "USB Keyboard",    num, G3K_COL_TEXT, NULL); }
             if (periph.scanner_count)  { snprintf(num, sizeof(num), "%u", (unsigned)periph.scanner_count);  make_info_row(s_body, "Barcode Scanner", num, G3K_COL_TEXT, NULL); }
             if (periph.mouse_count)    { snprintf(num, sizeof(num), "%u", (unsigned)periph.mouse_count);    make_info_row(s_body, "USB Mouse",       num, G3K_COL_TEXT, NULL); }
@@ -1164,46 +1283,67 @@ static void render_panel(void)
     case SET_TAB_BLUETOOTH: {
         g3k_state_lock();
         g3k_bt_state_t bt = g3k_state_get()->bt;
-        char saved_rem[40];
-        snprintf(saved_rem, sizeof(saved_rem), "%s", g3k_state_get()->settings.remote_ble_name);
-        bool has_saved_rem = g3k_state_get()->settings.remote_ble_mac[0] != '\0';
         g3k_state_unlock();
 
-        char bt_val[36], rem_val[40];
+        s_last_bt_conn = bt.connected;
+        s_last_bt_hid  = bt.hid_connected;
+        s_last_bt_bat  = bt.hid_battery;
+
+        char bt_val[36];
         fmt_bt_val(&bt, bt_val, sizeof(bt_val));
-        if (bt.hid_connected) {
-            if (bt.hid_battery >= 0)
-                snprintf(rem_val, sizeof(rem_val), "%.22s %d%%", bt.hid_name[0] ? bt.hid_name : "UR02", bt.hid_battery);
-            else
-                snprintf(rem_val, sizeof(rem_val), "%.28s", bt.hid_name[0] ? bt.hid_name : "UR02");
-        } else if (has_saved_rem) {
-            snprintf(rem_val, sizeof(rem_val), "%.20s (Saved)", saved_rem[0] ? saved_rem : "UR02");
+
+        /* Top Bluetooth power switch */
+        make_opt_row(s_body, "Bluetooth", bt_val, foc && s_idx == 0, on_row_click, (void *)0, &s_live_bt_lbl);
+
+        /* Section 1: PAIRED */
+        char phdr[32];
+        if (s_bt_paired_n > 0) snprintf(phdr, sizeof(phdr), "PAIRED (%u)", (unsigned)s_bt_paired_n);
+        else                   snprintf(phdr, sizeof(phdr), "PAIRED");
+        make_sec_hdr(s_body, phdr);
+
+        if (s_bt_paired_n == 0) {
+            make_info_row(s_body, "Empty", "", G3K_COL_TEXT_DIM, NULL);
         } else {
-            snprintf(rem_val, sizeof(rem_val), "-");
+            for (size_t i = 0; i < s_bt_paired_n; i++) {
+                char label[56], st[32];
+                const char *tag = s_bt_paired[i].is_hid ? " [HID]" : " [UART]";
+                snprintf(label, sizeof(label), "%.40s%s", s_bt_paired[i].name, tag);
+                if (s_bt_paired[i].connected) {
+                    if (s_bt_paired[i].battery >= 0)
+                        snprintf(st, sizeof(st), "Connected  %d%%", s_bt_paired[i].battery);
+                    else
+                        snprintf(st, sizeof(st), "Connected");
+                } else {
+                    st[0] = '\0';
+                }
+                int ridx = (int)(1 + i);
+                make_opt_row(s_body, label, st, foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
+            }
         }
 
-        make_opt_row(s_body, "Bluetooth",     bt_val,                   foc && s_idx == 0, on_row_click, (void *)0, &s_live_bt_lbl);
-        make_opt_row(s_body, "Scan",          bt.scanning ? "..." : "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
-        make_opt_row(s_body, "Disconnect",    "",                       foc && s_idx == 2, on_row_click, (void *)2, NULL);
-        make_opt_row(s_body, "Forget Remote", rem_val,                  foc && s_idx == 3, on_row_click, (void *)3, NULL);
+        /* Section 2: NEW DEVICES (manual scan only) */
+        int scan_idx = 1 + (int)s_bt_paired_n;
+        char dhdr[32];
+        if (s_bt_dev_n > 0) snprintf(dhdr, sizeof(dhdr), "NEW DEVICES (%u)", (unsigned)s_bt_dev_n);
+        else                snprintf(dhdr, sizeof(dhdr), "NEW DEVICES");
+        make_sec_hdr(s_body, dhdr);
 
-        if (s_bt_dev_n > 0) {
-            char dhdr[32];
-            snprintf(dhdr, sizeof(dhdr), "DEVICES (%u)", (unsigned)s_bt_dev_n);
-            make_sec_hdr(s_body, dhdr);
-            for (size_t i = 0; i < s_bt_dev_n; i++) {
-                char name[60], rssi[16];
-                const char *tag = s_bt_devs[i].has_hid ? " [HID]" : (s_bt_devs[i].has_nus ? " [UART]" : "");
-                if (s_bt_devs[i].name[0]) {
-                    snprintf(name, sizeof(name), "%.36s%s", s_bt_devs[i].name, tag);
-                } else {
-                    snprintf(name, sizeof(name), "%02X:%02X:%02X:%02X:%02X:%02X%s",
-                             s_bt_devs[i].addr[5], s_bt_devs[i].addr[4], s_bt_devs[i].addr[3],
-                             s_bt_devs[i].addr[2], s_bt_devs[i].addr[1], s_bt_devs[i].addr[0], tag);
-                }
-                snprintf(rssi, sizeof(rssi), "%d dBm", (int)s_bt_devs[i].rssi);
-                make_opt_row(s_body, name, rssi, foc && s_idx == (int)(4 + i), on_row_click, (void *)(intptr_t)(4 + i), NULL);
+        make_opt_row(s_body, "Scan", bt.scanning ? "Scanning..." : "",
+                     foc && s_idx == scan_idx, on_row_click, (void *)(intptr_t)scan_idx, NULL);
+
+        for (size_t i = 0; i < s_bt_dev_n; i++) {
+            char name[60], rssi[16];
+            const char *tag = s_bt_devs[i].has_hid ? " [HID]" : (s_bt_devs[i].has_nus ? " [UART]" : "");
+            if (s_bt_devs[i].name[0]) {
+                snprintf(name, sizeof(name), "%.36s%s", s_bt_devs[i].name, tag);
+            } else {
+                snprintf(name, sizeof(name), "%02X:%02X:%02X:%02X:%02X:%02X%s",
+                         s_bt_devs[i].addr[5], s_bt_devs[i].addr[4], s_bt_devs[i].addr[3],
+                         s_bt_devs[i].addr[2], s_bt_devs[i].addr[1], s_bt_devs[i].addr[0], tag);
             }
+            snprintf(rssi, sizeof(rssi), "%d dBm", (int)s_bt_devs[i].rssi);
+            int ridx = scan_idx + 1 + (int)i;
+            make_opt_row(s_body, name, rssi, foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
         }
         break;
     }
@@ -1266,6 +1406,8 @@ static void settings_poll_cb(lv_timer_t *t)
         if (s_wifi_scanning && !hal_wifi_is_scanning()) {
             s_wifi_scanning = false;
             render_panel();
+        } else if (w.connected != s_last_wifi_conn || strcmp(w.ssid, s_last_wifi_ssid) != 0) {
+            render_panel();
         }
     } else if (s_tab == SET_TAB_DATETIME && s_live_time_lbl) {
         g3k_state_lock();
@@ -1292,16 +1434,21 @@ static void settings_poll_cb(lv_timer_t *t)
         g3k_bt_state_t bt = g3k_state_get()->bt;
         g3k_state_unlock();
         if (s_live_bt_lbl) {
-            char bt_val[32];
+            char bt_val[36];
             fmt_bt_val(&bt, bt_val, sizeof(bt_val));
             lv_label_set_text(s_live_bt_lbl, bt_val);
         }
+        bool state_changed = (bt.connected != s_last_bt_conn ||
+                              bt.hid_connected != s_last_bt_hid ||
+                              bt.hid_battery != s_last_bt_bat);
         if (bt.scanning || s_bt_was_scanning) {
             size_t prev_n = s_bt_dev_n;
-            s_bt_dev_n = hal_bt_get_devices(s_bt_devs, HAL_BT_MAX_DEVICES);
-            if (s_bt_dev_n != prev_n || (!bt.scanning && s_bt_was_scanning)) {
+            refresh_bt_lists();
+            if (s_bt_dev_n != prev_n || (!bt.scanning && s_bt_was_scanning) || state_changed) {
                 render_panel();
             }
+        } else if (state_changed) {
+            render_panel();
         }
         s_bt_was_scanning = bt.scanning;
     } else if (s_tab == SET_TAB_ABOUT) {
@@ -1411,6 +1558,27 @@ bool app_settings_embed_has_modal(void)  { return s_edit_scrim != NULL; }
 void app_settings_embed_update_hints(void)
 {
     if (s_edit_scrim) return;
+    if (s_tab == SET_TAB_NETWORK && s_idx >= 1 && s_idx <= (int)s_wifi_saved_n) {
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Enter",   "Connect" },
+            { "Del",     "Forget" },
+            { "Left",    "Back" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        return;
+    }
+    if (s_tab == SET_TAB_BLUETOOTH && s_idx >= 1 && s_idx <= (int)s_bt_paired_n) {
+        const char *act = s_bt_paired[s_idx - 1].connected ? "Disconnect" : "Connect";
+        const g3k_hint_t h[] = {
+            { "Up/Down", "Select" },
+            { "Enter",   act },
+            { "Del",     "Forget" },
+            { "Left",    "Back" },
+        };
+        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        return;
+    }
     bool adj = item_is_adjustable(s_tab, s_idx);
     if (adj) {
         const g3k_hint_t h[] = {
@@ -1445,6 +1613,45 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
         s_focused = false;
         render_panel();
         if (s_on_leave_cb) s_on_leave_cb();
+        return true;
+    }
+
+    if (lv_key == LV_KEY_DEL && s_tab == SET_TAB_NETWORK &&
+        s_idx >= 1 && s_idx <= (int)s_wifi_saved_n) {
+        char target[64];
+        snprintf(target, sizeof(target), "%s", s_wifi_saved[s_idx - 1].ssid);
+        g3k_state_lock();
+        bool was_active = (strcmp(g3k_state_get()->wifi.ssid, target) == 0);
+        g3k_state_unlock();
+        if (g3k_state_wifi_forget(target)) {
+            g3k_state_save_wifi();
+            if (was_active) hal_wifi_disconnect();
+            hal_audio_play(HAL_SFX_BACK);
+            ui_shell_toast("Removed");
+            render_panel();
+            app_settings_embed_update_hints();
+        }
+        return true;
+    }
+
+    if (lv_key == LV_KEY_DEL && s_tab == SET_TAB_BLUETOOTH &&
+        s_idx >= 1 && s_idx <= (int)s_bt_paired_n) {
+        const bt_paired_item_t *p = &s_bt_paired[s_idx - 1];
+        if (p->is_hid) {
+            hal_bt_hid_unpair();
+        } else {
+            if (p->connected) hal_bt_disconnect();
+            g3k_state_lock();
+            g3k_state_get()->settings.serial_ble_mac[0]  = '\0';
+            g3k_state_get()->settings.serial_ble_name[0] = '\0';
+            g3k_state_get()->settings.serial_ble_atype   = 0;
+            g3k_state_unlock();
+            g3k_state_save_settings();
+        }
+        hal_audio_play(HAL_SFX_BACK);
+        ui_shell_toast("Removed");
+        render_panel();
+        app_settings_embed_update_hints();
         return true;
     }
 

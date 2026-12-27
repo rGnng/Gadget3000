@@ -29,6 +29,13 @@ typedef enum {
     G3K_NC_UNCONFIGURED,
 } g3k_nc_status_t;
 
+#define G3K_MAX_SAVED_WIFI 16
+
+typedef struct {
+    char ssid[64];
+    char password[64];
+} g3k_wifi_cred_t;
+
 typedef struct {
     char ssid[64];
     char password[64];
@@ -36,6 +43,8 @@ typedef struct {
     bool connected;
     int8_t rssi;
     char ip_str[20];
+    g3k_wifi_cred_t saved[G3K_MAX_SAVED_WIFI];
+    size_t saved_count;
 } g3k_wifi_state_t;
 
 typedef struct {
@@ -125,6 +134,15 @@ typedef struct {
     uint16_t ssh_keepalive;      /* Keepalive seconds (0=Off, 15, 30, 60, 120) */
     uint16_t ssh_timeout;        /* Connect timeout seconds (5..60, default 10) */
     bool     ssh_live;           /* true=Live (real-time PTY), false=Line (compose & send) */
+
+    /* ToDo (Nextcloud CalDAV Tasks) persistent selection */
+    char     todo_cal_href[160];
+    char     todo_cal_name[48];
+
+    /* Weather (Open-Meteo) persistent location */
+    char     weather_city[48];
+    float    weather_lat;
+    float    weather_lon;
 } g3k_sys_settings_t;
 
 typedef struct {
@@ -180,6 +198,11 @@ g3k_state_t *g3k_state_get(void);
 /* Helper to recompute peripheral bitmask and total count */
 int  g3k_state_periph_total_count(const g3k_peripherals_t *p);
 void g3k_state_update_periph_mask(g3k_peripherals_t *p);
+
+/* Saved Wi-Fi history helpers (index 0 is always the most recently used) */
+void g3k_state_wifi_remember(const char *ssid, const char *password);
+bool g3k_state_wifi_find_saved(const char *ssid, char *pass_out, size_t pass_sz);
+bool g3k_state_wifi_forget(const char *ssid);
 
 /* Persistence: all config on SD (/sdcard/Gadget3000/config.json); Wi-Fi also mirrored in NVS */
 esp_err_t g3k_state_load_sd(void);

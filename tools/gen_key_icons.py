@@ -99,10 +99,10 @@ ICONS = [
         'stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>\n'
     ),
     (
-        "space", 44, 22,
-        keycap_frame(0, 44) +
-        # Spacebar open bracket glyph
-        '  <path d="M11 8.5 V12.5 H33 V8.5" '
+        "space", 32, 22,
+        keycap_frame(0, 32) +
+        # Compact spacebar open bracket glyph
+        '  <path d="M8 9 V12.5 H24 V9" '
         'stroke="currentColor" stroke-width="1.55" stroke-linecap="square" stroke-linejoin="miter"/>\n'
     ),
     (
@@ -229,6 +229,34 @@ ICONS = [
         keycap_frame(0, 22) +
         # Geometric F (matching C 22x22)
         '  <path d="M14.5 6 H8 V14 M8 10 H13.5" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
+    ),
+    (
+        "n", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric N (22x22)
+        '  <path d="M7.5 14 V6 L14.5 14 V6" '
+        'stroke="currentColor" stroke-width="1.55" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "r", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric R (22x22)
+        '  <path d="M8 14 V6 H13.5 V10 H8 M11.5 10 L14.5 14" '
+        'stroke="currentColor" stroke-width="1.55" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "t", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric T (22x22)
+        '  <path d="M7.5 6 H14.5 M11 6 V14" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
+    ),
+    (
+        "slash", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric / (22x22)
+        '  <path d="M13.5 5.5 L8.5 14.5" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
     ),
 ]
@@ -387,6 +415,10 @@ def main():
         "    if (strcasecmp(key, \"Alt+[/]\") == 0 || strcasecmp(key, \"Alt+[]\") == 0) return &g3k_key_icon_alt_brackets;\n"
         "    if (strcasecmp(key, \"Del\") == 0)           return &g3k_key_icon_del;\n"
         "    if (strcasecmp(key, \"F\") == 0)             return &g3k_key_icon_f;\n"
+        "    if (strcasecmp(key, \"N\") == 0)             return &g3k_key_icon_n;\n"
+        "    if (strcasecmp(key, \"R\") == 0)             return &g3k_key_icon_r;\n"
+        "    if (strcasecmp(key, \"T\") == 0)             return &g3k_key_icon_t;\n"
+        "    if (strcasecmp(key, \"/\") == 0)             return &g3k_key_icon_slash;\n"
         "    return NULL;\n"
         "}\n",
         encoding="utf-8",

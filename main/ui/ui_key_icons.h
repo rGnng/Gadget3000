@@ -24,6 +24,10 @@ extern const lv_image_dsc_t g3k_key_icon_ctrl_brackets;
 extern const lv_image_dsc_t g3k_key_icon_alt_brackets;
 extern const lv_image_dsc_t g3k_key_icon_del;
 extern const lv_image_dsc_t g3k_key_icon_f;
+extern const lv_image_dsc_t g3k_key_icon_n;
+extern const lv_image_dsc_t g3k_key_icon_r;
+extern const lv_image_dsc_t g3k_key_icon_t;
+extern const lv_image_dsc_t g3k_key_icon_slash;
 
 /* Lookup keycap SVG bitmap by canonical hint key string (e.g. "Up/Down", "Enter", "C") */
 const lv_image_dsc_t *ui_key_icon_for(const char *key);

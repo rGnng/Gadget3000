@@ -1,0 +1,1491 @@
+#include "core/caldav.h"
+#include "core/sys_state.h"
+#include "hal/hal_tab5_kbd.h"
+#include "hal/hal_sdcard.h"
+#include "hal/hal_power.h"
+#include "app_config.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+
+static const char *TAG = "g3k_caldav";
+
+#define CALDAV_TODO_CACHE_PATH  G3K_DIR_ROOT "/.nc_todo_cache.json"
+#define CALDAV_CAL_CACHE_PATH   G3K_DIR_ROOT "/.nc_cal_cache.json"
+#define CALDAV_HTTP_MAX_RESP    (256 * 1024)
+#define CALDAV_TODO_TTL_US      (300ULL * 1000000ULL)   /* 5 min freshness cooldown */
+#define CALDAV_CAL_TTL_US       (900ULL * 1000000ULL)   /* 15 min freshness cooldown */
+
+static SemaphoreHandle_t s_mtx = NULL;
+static volatile bool     s_busy = false;
+static volatile bool     s_net_syncing = false;
+static volatile uint32_t s_gen  = 1;
+static bool              s_cache_loaded = false;
+static int64_t           s_last_tasks_sync_us  = 0;
+static int64_t           s_last_events_sync_us = 0;
+static char              s_tasks_synced_ctag[96] = "";
+static char              s_status[96] = "Not synced";
+
+static g3k_caldav_list_t  *s_lists   = NULL;
+static size_t              s_list_n  = 0;
+static g3k_caldav_task_t  *s_tasks   = NULL;
+static size_t              s_task_n  = 0;
+static g3k_caldav_event_t *s_events  = NULL;
+static size_t              s_event_n = 0;
+static int                 s_ev_year  = 0;
+static int                 s_ev_month = 0;
+
+static void *ps_calloc(size_t n, size_t sz)
+{
+    void *p = heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = calloc(n, sz);
+    return p;
+}
+
+static void ensure_init(void)
+{
+    if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
+    if (!s_lists)  s_lists  = ps_calloc(G3K_CALDAV_MAX_LISTS,  sizeof(g3k_caldav_list_t));
+    if (!s_tasks)  s_tasks  = ps_calloc(G3K_CALDAV_MAX_TASKS,  sizeof(g3k_caldav_task_t));
+    if (!s_events) s_events = ps_calloc(G3K_CALDAV_MAX_EVENTS, sizeof(g3k_caldav_event_t));
+}
+
+static void set_status(const char *msg)
+{
+    ensure_init();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(s_status, sizeof(s_status), "%s", msg ? msg : "");
+    s_gen++;
+    xSemaphoreGive(s_mtx);
+}
+
+/* ==================== URL & HTTP HELPERS ==================== */
+static void strip_trailing_slash(char *s)
+{
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == '/') s[--n] = '\0';
+}
+
+static void extract_origin(const char *url, char *out, size_t sz)
+{
+    /* Given "https://host:port/nextcloud", return "https://host:port" */
+    const char *p = strstr(url, "://");
+    if (!p) { snprintf(out, sz, "%s", url); strip_trailing_slash(out); return; }
+    const char *slash = strchr(p + 3, '/');
+    if (!slash) { snprintf(out, sz, "%s", url); strip_trailing_slash(out); return; }
+    size_t len = (size_t)(slash - url);
+    if (len >= sz) len = sz - 1;
+    memcpy(out, url, len);
+    out[len] = '\0';
+}
+
+static void build_full_url(char *out, size_t sz, const char *nc_url, const char *href)
+{
+    if (strncmp(href, "http://", 7) == 0 || strncmp(href, "https://", 8) == 0) {
+        snprintf(out, sz, "%s", href);
+        return;
+    }
+    char origin[160];
+    extract_origin(nc_url, origin, sizeof(origin));
+    if (href[0] == '/') snprintf(out, sz, "%s%s", origin, href);
+    else                snprintf(out, sz, "%s/%s", origin, href);
+}
+
+static void url_encode_seg(const char *src, char *dst, size_t sz)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 4 < sz; p++) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~') {
+            dst[w++] = (char)c;
+        } else {
+            dst[w++] = '%';
+            dst[w++] = hex[(c >> 4) & 0x0F];
+            dst[w++] = hex[c & 0x0F];
+        }
+    }
+    dst[w] = '\0';
+}
+
+typedef struct {
+    char  *buf;
+    size_t len;
+    size_t cap;
+} resp_buf_t;
+
+static resp_buf_t *s_active_rb = NULL;
+
+static esp_err_t http_evt_cb(esp_http_client_event_t *evt)
+{
+    resp_buf_t *rb = s_active_rb;
+    if (evt->event_id == HTTP_EVENT_ON_DATA && rb && evt->data && evt->data_len > 0) {
+        if (rb->len + (size_t)evt->data_len + 1 > rb->cap) {
+            size_t ncap = rb->cap ? rb->cap * 2 : 8192;
+            while (ncap < rb->len + (size_t)evt->data_len + 1) ncap *= 2;
+            if (ncap > CALDAV_HTTP_MAX_RESP) ncap = CALDAV_HTTP_MAX_RESP;
+            if (ncap > rb->cap) {
+                char *nb = heap_caps_realloc(rb->buf, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!nb) nb = realloc(rb->buf, ncap);
+                if (!nb) return ESP_OK;
+                rb->buf = nb;
+                rb->cap = ncap;
+            }
+        }
+        size_t avail = (rb->cap > rb->len + 1) ? (rb->cap - rb->len - 1) : 0;
+        size_t take = (size_t)evt->data_len < avail ? (size_t)evt->data_len : avail;
+        if (take > 0) {
+            memcpy(rb->buf + rb->len, evt->data, take);
+            rb->len += take;
+            rb->buf[rb->len] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_http_client_handle_t caldav_session_open(const g3k_nextcloud_state_t *nc, const char *init_url)
+{
+    esp_http_client_config_t cfg = {
+        .url                 = init_url,
+        .method              = HTTP_METHOD_GET,
+        .username            = nc->username,
+        .password            = nc->password,
+        .auth_type           = HTTP_AUTH_TYPE_BASIC,
+        .timeout_ms          = 15000,
+        .buffer_size         = 4096,
+        .buffer_size_tx      = 2048,
+        .crt_bundle_attach   = esp_crt_bundle_attach,
+        .event_handler       = http_evt_cb,
+        .keep_alive_enable   = true,
+        .keep_alive_idle     = 15,
+        .keep_alive_interval = 5,
+        .keep_alive_count    = 3,
+    };
+    return esp_http_client_init(&cfg);
+}
+
+static int caldav_http_req(esp_http_client_handle_t cli,
+                           const char *url,
+                           esp_http_client_method_t method,
+                           const char *depth_hdr,
+                           const char *content_type,
+                           const char *req_body,
+                           char **out_body,
+                           size_t *out_len)
+{
+    if (out_body) *out_body = NULL;
+    if (out_len)  *out_len  = 0;
+    if (!cli) return -1;
+
+    resp_buf_t rb = {0};
+    int status = -1;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        free(rb.buf);
+        memset(&rb, 0, sizeof(rb));
+        s_active_rb = &rb;
+
+        esp_http_client_set_url(cli, url);
+        esp_http_client_set_method(cli, method);
+        esp_http_client_delete_header(cli, "Depth");
+        esp_http_client_delete_header(cli, "Content-Type");
+        if (depth_hdr)    esp_http_client_set_header(cli, "Depth", depth_hdr);
+        if (content_type) esp_http_client_set_header(cli, "Content-Type", content_type);
+        if (req_body)     esp_http_client_set_post_field(cli, req_body, (int)strlen(req_body));
+        else              esp_http_client_set_post_field(cli, NULL, 0);
+
+        esp_err_t err = esp_http_client_perform(cli);
+        s_active_rb = NULL;
+        if (err == ESP_OK) {
+            status = esp_http_client_get_status_code(cli);
+            if (status > 0) break;
+        }
+        status = -1;
+        esp_http_client_close(cli);
+    }
+
+    if (out_body) {
+        *out_body = rb.buf;
+        if (out_len) *out_len = rb.len;
+    } else {
+        free(rb.buf);
+    }
+    return status;
+}
+
+/* ==================== XML & ICS PARSING HELPERS ==================== */
+static void xml_unescape(const char *src, size_t src_len, char *dst, size_t dst_sz)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < src_len && w + 1 < dst_sz; ) {
+        if (src[i] == '&') {
+            if (i + 4 <= src_len && strncmp(src + i, "&lt;", 4) == 0)       { dst[w++] = '<';  i += 4; continue; }
+            if (i + 4 <= src_len && strncmp(src + i, "&gt;", 4) == 0)       { dst[w++] = '>';  i += 4; continue; }
+            if (i + 5 <= src_len && strncmp(src + i, "&amp;", 5) == 0)      { dst[w++] = '&';  i += 5; continue; }
+            if (i + 6 <= src_len && strncmp(src + i, "&quot;", 6) == 0)     { dst[w++] = '"';  i += 6; continue; }
+            if (i + 6 <= src_len && strncmp(src + i, "&apos;", 6) == 0)     { dst[w++] = '\''; i += 6; continue; }
+            if (i + 5 <= src_len && strncmp(src + i, "&#13;", 5) == 0)      { i += 5; continue; }
+            if (i + 6 <= src_len && strncmp(src + i, "&#x0D;", 6) == 0)     { i += 6; continue; }
+            if (i + 5 <= src_len && strncmp(src + i, "&#10;", 5) == 0)      { dst[w++] = '\n'; i += 5; continue; }
+        }
+        dst[w++] = src[i++];
+    }
+    dst[w] = '\0';
+}
+
+/* Case-insensitive search for XML tag local-name (matches <d:tag>, <cal:tag>, <tag>) */
+static const char *find_xml_tag_content(const char *hay, const char *hay_end,
+                                        const char *local_name,
+                                        const char **out_start, const char **out_end)
+{
+    size_t nlen = strlen(local_name);
+    const char *p = hay;
+    while (p < hay_end) {
+        const char *lt = memchr(p, '<', (size_t)(hay_end - p));
+        if (!lt) return NULL;
+        const char *gt = memchr(lt, '>', (size_t)(hay_end - lt));
+        if (!gt) return NULL;
+
+        if (lt + 1 < gt && lt[1] != '/' && lt[1] != '?' && lt[1] != '!') {
+            /* Extract tag name up to space, /, or > */
+            const char *t0 = lt + 1;
+            const char *t1 = t0;
+            while (t1 < gt && *t1 != ' ' && *t1 != '\t' && *t1 != '\r' && *t1 != '\n' && *t1 != '/') t1++;
+            const char *colon = memchr(t0, ':', (size_t)(t1 - t0));
+            const char *loc = colon ? (colon + 1) : t0;
+            size_t loc_len = (size_t)(t1 - loc);
+
+            if (loc_len == nlen && strncasecmp(loc, local_name, nlen) == 0) {
+                /* Self-closing? */
+                if (gt > lt + 1 && gt[-1] == '/') {
+                    if (out_start) *out_start = gt;
+                    if (out_end)   *out_end   = gt;
+                    return gt + 1;
+                }
+                const char *cstart = gt + 1;
+                /* Find matching closing tag </...:local_name> */
+                const char *q = cstart;
+                while (q < hay_end) {
+                    const char *clt = memchr(q, '<', (size_t)(hay_end - q));
+                    if (!clt) return NULL;
+                    const char *cgt = memchr(clt, '>', (size_t)(hay_end - clt));
+                    if (!cgt) return NULL;
+                    if (clt + 2 < cgt && clt[1] == '/') {
+                        const char *ct0 = clt + 2;
+                        const char *ct1 = ct0;
+                        while (ct1 < cgt && *ct1 != ' ' && *ct1 != '\t') ct1++;
+                        const char *ccol = memchr(ct0, ':', (size_t)(ct1 - ct0));
+                        const char *cloc = ccol ? (ccol + 1) : ct0;
+                        if ((size_t)(ct1 - cloc) == nlen && strncasecmp(cloc, local_name, nlen) == 0) {
+                            if (out_start) *out_start = cstart;
+                            if (out_end)   *out_end   = clt;
+                            return cgt + 1;
+                        }
+                    }
+                    q = cgt + 1;
+                }
+                return NULL;
+            }
+        }
+        p = gt + 1;
+    }
+    return NULL;
+}
+
+static bool buf_contains_ci(const char *s, size_t len, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || nlen > len) return false;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (strncasecmp(s + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static void ics_unescape(const char *src, char *dst, size_t sz)
+{
+    size_t w = 0;
+    for (const char *p = src; *p && w + 1 < sz; p++) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n' || *p == 'N') dst[w++] = ' ';
+            else                        dst[w++] = *p;
+        } else {
+            dst[w++] = *p;
+        }
+    }
+    dst[w] = '\0';
+}
+
+static void ics_escape(const char *src, char *dst, size_t sz)
+{
+    size_t w = 0;
+    for (const char *p = src; *p && w + 3 < sz; p++) {
+        if (*p == '\\' || *p == ',' || *p == ';') {
+            dst[w++] = '\\';
+            dst[w++] = *p;
+        } else if (*p == '\n') {
+            dst[w++] = '\\';
+            dst[w++] = 'n';
+        } else if (*p != '\r') {
+            dst[w++] = *p;
+        }
+    }
+    dst[w] = '\0';
+}
+
+static bool parse_ics_datetime(const char *val, uint16_t *yr, uint8_t *mo, uint8_t *dy,
+                               uint8_t *hr, uint8_t *mn, bool *all_day)
+{
+    if (!val || strlen(val) < 8) return false;
+    for (int i = 0; i < 8; i++) {
+        if (!isdigit((unsigned char)val[i])) return false;
+    }
+    int y = (val[0] - '0') * 1000 + (val[1] - '0') * 100 + (val[2] - '0') * 10 + (val[3] - '0');
+    int m = (val[4] - '0') * 10 + (val[5] - '0');
+    int d = (val[6] - '0') * 10 + (val[7] - '0');
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+
+    if (strlen(val) >= 13 && (val[8] == 'T' || val[8] == 't')) {
+        int h  = (val[9]  - '0') * 10 + (val[10] - '0');
+        int mi = (val[11] - '0') * 10 + (val[12] - '0');
+        bool is_utc = (strchr(val + 9, 'Z') != NULL || strchr(val + 9, 'z') != NULL);
+        if (is_utc) {
+            /* Convert UTC to local time using current POSIX TZ via portable days-since-1970 formula */
+            int ay = y - (m <= 2 ? 1 : 0);
+            int era = (ay >= 0 ? ay : ay - 399) / 400;
+            unsigned yoe = (unsigned)(ay - era * 400);
+            unsigned doy = (153 * (unsigned)(m + (m > 2 ? -3 : 9)) + 2) / 5 + (unsigned)d - 1;
+            unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            int64_t days = (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
+            time_t epoch = (time_t)(days * 86400LL + h * 3600LL + mi * 60LL);
+            struct tm ltm = {0};
+            localtime_r(&epoch, &ltm);
+            *yr = (uint16_t)(ltm.tm_year + 1900);
+            *mo = (uint8_t)(ltm.tm_mon + 1);
+            *dy = (uint8_t)ltm.tm_mday;
+            *hr = (uint8_t)ltm.tm_hour;
+            *mn = (uint8_t)ltm.tm_min;
+        } else {
+            *yr = (uint16_t)y;
+            *mo = (uint8_t)m;
+            *dy = (uint8_t)d;
+            *hr = (uint8_t)h;
+            *mn = (uint8_t)mi;
+        }
+        *all_day = false;
+    } else {
+        *yr = (uint16_t)y;
+        *mo = (uint8_t)m;
+        *dy = (uint8_t)d;
+        *hr = 0;
+        *mn = 0;
+        *all_day = true;
+    }
+    return true;
+}
+
+/* Unfold RFC 5545 folded lines in-place (\r\n[ \t] or \n[ \t]) */
+static void ics_unfold(char *s)
+{
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '\r' && r[1] == '\n' && (r[2] == ' ' || r[2] == '\t')) {
+            r += 3;
+        } else if (*r == '\n' && (r[1] == ' ' || r[1] == '\t')) {
+            r += 2;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = '\0';
+}
+
+/* Parse a VTODO ICS string into g3k_caldav_task_t */
+static bool parse_vtodo_ics(char *ics, const char *href, g3k_caldav_task_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    snprintf(out->href, sizeof(out->href), "%s", href ? href : "");
+    ics_unfold(ics);
+
+    bool in_vtodo = false;
+    bool found    = false;
+    char *save = NULL;
+    for (char *line = strtok_r(ics, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = '\0';
+        if (strcasecmp(line, "BEGIN:VTODO") == 0) { in_vtodo = true; found = true; continue; }
+        if (strcasecmp(line, "END:VTODO") == 0)   { in_vtodo = false; break; }
+        if (!in_vtodo) continue;
+
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *val = colon + 1;
+        /* Strip parameters (e.g. DUE;VALUE=DATE -> DUE) */
+        char *semi = strchr(line, ';');
+        if (semi) *semi = '\0';
+
+        if (strcasecmp(line, "UID") == 0) {
+            snprintf(out->uid, sizeof(out->uid), "%s", val);
+        } else if (strcasecmp(line, "SUMMARY") == 0) {
+            ics_unescape(val, out->summary, sizeof(out->summary));
+        } else if (strcasecmp(line, "DESCRIPTION") == 0) {
+            ics_unescape(val, out->description, sizeof(out->description));
+        } else if (strcasecmp(line, "STATUS") == 0) {
+            if (strcasecmp(val, "COMPLETED") == 0) out->completed = true;
+        } else if (strcasecmp(line, "PERCENT-COMPLETE") == 0) {
+            if (atoi(val) >= 100) out->completed = true;
+        } else if (strcasecmp(line, "PRIORITY") == 0) {
+            out->priority = (uint8_t)atoi(val);
+        } else if (strcasecmp(line, "DUE") == 0) {
+            uint16_t y = 0; uint8_t m = 0, d = 0, hr = 0, mn = 0; bool ad = true;
+            if (parse_ics_datetime(val, &y, &m, &d, &hr, &mn, &ad)) {
+                if (ad) snprintf(out->due, sizeof(out->due), "%04u-%02u-%02u",
+                                 (unsigned)(y % 10000), (unsigned)(m % 100), (unsigned)(d % 100));
+                else    snprintf(out->due, sizeof(out->due), "%04u-%02u-%02u %02u:%02u",
+                                 (unsigned)(y % 10000), (unsigned)(m % 100), (unsigned)(d % 100),
+                                 (unsigned)(hr % 100), (unsigned)(mn % 100));
+            }
+        }
+    }
+    return found && (out->summary[0] != '\0' || out->uid[0] != '\0');
+}
+
+/* Parse VEVENT ICS string into g3k_caldav_event_t */
+static bool parse_vevent_ics(char *ics, const char *cal_name, g3k_caldav_event_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    snprintf(out->cal_name, sizeof(out->cal_name), "%s", cal_name ? cal_name : "");
+    ics_unfold(ics);
+
+    bool in_ev = false, found = false, has_start = false;
+    char *save = NULL;
+    for (char *line = strtok_r(ics, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = '\0';
+        if (strcasecmp(line, "BEGIN:VEVENT") == 0) { in_ev = true; found = true; continue; }
+        if (strcasecmp(line, "END:VEVENT") == 0)   { in_ev = false; break; }
+        if (!in_ev) continue;
+
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *val = colon + 1;
+        char *semi = strchr(line, ';');
+        if (semi) *semi = '\0';
+
+        if (strcasecmp(line, "UID") == 0) {
+            snprintf(out->uid, sizeof(out->uid), "%s", val);
+        } else if (strcasecmp(line, "SUMMARY") == 0) {
+            ics_unescape(val, out->summary, sizeof(out->summary));
+        } else if (strcasecmp(line, "LOCATION") == 0) {
+            ics_unescape(val, out->location, sizeof(out->location));
+        } else if (strcasecmp(line, "DTSTART") == 0) {
+            has_start = parse_ics_datetime(val, &out->year, &out->month, &out->day,
+                                           &out->start_hour, &out->start_min, &out->all_day);
+        } else if (strcasecmp(line, "DTEND") == 0) {
+            uint16_t ey = 0; uint8_t em = 0, ed = 0; bool ead = true;
+            parse_ics_datetime(val, &ey, &em, &ed, &out->end_hour, &out->end_min, &ead);
+        }
+    }
+    return found && has_start && out->summary[0] != '\0';
+}
+
+static int cmp_task(const void *a, const void *b)
+{
+    const g3k_caldav_task_t *ta = (const g3k_caldav_task_t *)a;
+    const g3k_caldav_task_t *tb = (const g3k_caldav_task_t *)b;
+    if (ta->completed != tb->completed) return ta->completed ? 1 : -1;
+    bool ha = (ta->due[0] != '\0');
+    bool hb = (tb->due[0] != '\0');
+    if (ha != hb) return ha ? -1 : 1;
+    if (ha && hb) {
+        int c = strcmp(ta->due, tb->due);
+        if (c != 0) return c;
+    }
+    int pa = ta->priority ? ta->priority : 10;
+    int pb = tb->priority ? tb->priority : 10;
+    if (pa != pb) return pa - pb;
+    return strcasecmp(ta->summary, tb->summary);
+}
+
+static int cmp_event(const void *a, const void *b)
+{
+    const g3k_caldav_event_t *ea = (const g3k_caldav_event_t *)a;
+    const g3k_caldav_event_t *eb = (const g3k_caldav_event_t *)b;
+    if (ea->year != eb->year)   return (int)ea->year - (int)eb->year;
+    if (ea->month != eb->month) return (int)ea->month - (int)eb->month;
+    if (ea->day != eb->day)     return (int)ea->day - (int)eb->day;
+    if (ea->all_day != eb->all_day) return ea->all_day ? -1 : 1;
+    if (ea->start_hour != eb->start_hour) return (int)ea->start_hour - (int)eb->start_hour;
+    return (int)ea->start_min - (int)eb->start_min;
+}
+
+/* ==================== SD CACHE ==================== */
+static void save_todo_cache(void)
+{
+    if (!hal_sdcard_is_mounted()) return;
+    ensure_init();
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    cJSON_AddStringToObject(root, "tasks_ctag", s_tasks_synced_ctag);
+    cJSON *jl = cJSON_AddArrayToObject(root, "lists");
+    for (size_t i = 0; i < s_list_n; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "href", s_lists[i].href);
+        cJSON_AddStringToObject(it, "name", s_lists[i].name);
+        cJSON_AddStringToObject(it, "ctag", s_lists[i].ctag);
+        cJSON_AddBoolToObject(it, "vtodo", s_lists[i].supports_vtodo);
+        cJSON_AddBoolToObject(it, "vevent", s_lists[i].supports_vevent);
+        cJSON_AddItemToArray(jl, it);
+    }
+    cJSON *jt = cJSON_AddArrayToObject(root, "tasks");
+    for (size_t i = 0; i < s_task_n; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "href", s_tasks[i].href);
+        cJSON_AddStringToObject(it, "uid",  s_tasks[i].uid);
+        cJSON_AddStringToObject(it, "summary", s_tasks[i].summary);
+        cJSON_AddStringToObject(it, "desc", s_tasks[i].description);
+        cJSON_AddStringToObject(it, "due",  s_tasks[i].due);
+        cJSON_AddNumberToObject(it, "prio", s_tasks[i].priority);
+        cJSON_AddBoolToObject(it,   "done", s_tasks[i].completed);
+        cJSON_AddItemToArray(jt, it);
+    }
+    xSemaphoreGive(s_mtx);
+
+    char *js = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!js) return;
+
+    FILE *fp = fopen(CALDAV_TODO_CACHE_PATH, "wb");
+    if (fp) {
+        fwrite(js, 1, strlen(js), fp);
+        fclose(fp);
+    }
+    cJSON_free(js);
+}
+
+static void save_cal_cache(void)
+{
+    if (!hal_sdcard_is_mounted()) return;
+    ensure_init();
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    cJSON_AddNumberToObject(root, "year",  s_ev_year);
+    cJSON_AddNumberToObject(root, "month", s_ev_month);
+    cJSON *je = cJSON_AddArrayToObject(root, "events");
+    for (size_t i = 0; i < s_event_n; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "uid",  s_events[i].uid);
+        cJSON_AddStringToObject(it, "sum",  s_events[i].summary);
+        cJSON_AddStringToObject(it, "loc",  s_events[i].location);
+        cJSON_AddStringToObject(it, "cal",  s_events[i].cal_name);
+        cJSON_AddNumberToObject(it, "y",    s_events[i].year);
+        cJSON_AddNumberToObject(it, "m",    s_events[i].month);
+        cJSON_AddNumberToObject(it, "d",    s_events[i].day);
+        cJSON_AddNumberToObject(it, "sh",   s_events[i].start_hour);
+        cJSON_AddNumberToObject(it, "sm",   s_events[i].start_min);
+        cJSON_AddNumberToObject(it, "eh",   s_events[i].end_hour);
+        cJSON_AddNumberToObject(it, "em",   s_events[i].end_min);
+        cJSON_AddBoolToObject(it,   "ad",   s_events[i].all_day);
+        cJSON_AddItemToArray(je, it);
+    }
+    xSemaphoreGive(s_mtx);
+
+    char *js = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!js) return;
+    FILE *fp = fopen(CALDAV_CAL_CACHE_PATH, "wb");
+    if (fp) {
+        fwrite(js, 1, strlen(js), fp);
+        fclose(fp);
+    }
+    cJSON_free(js);
+}
+
+void g3k_caldav_load_cache(void)
+{
+    ensure_init();
+    if (s_cache_loaded) return;
+    if (!hal_sdcard_is_mounted()) return;
+    s_cache_loaded = true;
+
+    FILE *fp = fopen(CALDAV_TODO_CACHE_PATH, "rb");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz > 0 && sz < 128 * 1024) {
+            char *buf = ps_calloc(1, (size_t)sz + 1);
+            if (buf) {
+                fread(buf, 1, (size_t)sz, fp);
+                cJSON *root = cJSON_Parse(buf);
+                free(buf);
+                if (cJSON_IsObject(root)) {
+                    xSemaphoreTake(s_mtx, portMAX_DELAY);
+                    const cJSON *jct = cJSON_GetObjectItemCaseSensitive(root, "tasks_ctag");
+                    if (cJSON_IsString(jct)) snprintf(s_tasks_synced_ctag, sizeof(s_tasks_synced_ctag), "%s", jct->valuestring);
+                    const cJSON *jl = cJSON_GetObjectItemCaseSensitive(root, "lists");
+                    if (cJSON_IsArray(jl)) {
+                        s_list_n = 0;
+                        const cJSON *it = NULL;
+                        cJSON_ArrayForEach(it, jl) {
+                            if (s_list_n >= G3K_CALDAV_MAX_LISTS) break;
+                            g3k_caldav_list_t *l = &s_lists[s_list_n];
+                            memset(l, 0, sizeof(*l));
+                            const cJSON *jh = cJSON_GetObjectItemCaseSensitive(it, "href");
+                            const cJSON *jn = cJSON_GetObjectItemCaseSensitive(it, "name");
+                            const cJSON *jc = cJSON_GetObjectItemCaseSensitive(it, "ctag");
+                            if (cJSON_IsString(jh)) snprintf(l->href, sizeof(l->href), "%s", jh->valuestring);
+                            if (cJSON_IsString(jn)) snprintf(l->name, sizeof(l->name), "%s", jn->valuestring);
+                            if (cJSON_IsString(jc)) snprintf(l->ctag, sizeof(l->ctag), "%s", jc->valuestring);
+                            l->supports_vtodo  = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "vtodo"));
+                            l->supports_vevent = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "vevent"));
+                            if (l->href[0]) s_list_n++;
+                        }
+                    }
+                    const cJSON *jt = cJSON_GetObjectItemCaseSensitive(root, "tasks");
+                    if (cJSON_IsArray(jt)) {
+                        s_task_n = 0;
+                        const cJSON *it = NULL;
+                        cJSON_ArrayForEach(it, jt) {
+                            if (s_task_n >= G3K_CALDAV_MAX_TASKS) break;
+                            g3k_caldav_task_t *t = &s_tasks[s_task_n];
+                            memset(t, 0, sizeof(*t));
+                            const cJSON *jh = cJSON_GetObjectItemCaseSensitive(it, "href");
+                            const cJSON *ju = cJSON_GetObjectItemCaseSensitive(it, "uid");
+                            const cJSON *js = cJSON_GetObjectItemCaseSensitive(it, "summary");
+                            const cJSON *jd = cJSON_GetObjectItemCaseSensitive(it, "desc");
+                            const cJSON *jdu = cJSON_GetObjectItemCaseSensitive(it, "due");
+                            const cJSON *jp = cJSON_GetObjectItemCaseSensitive(it, "prio");
+                            if (cJSON_IsString(jh))  snprintf(t->href, sizeof(t->href), "%s", jh->valuestring);
+                            if (cJSON_IsString(ju))  snprintf(t->uid, sizeof(t->uid), "%s", ju->valuestring);
+                            if (cJSON_IsString(js))  snprintf(t->summary, sizeof(t->summary), "%s", js->valuestring);
+                            if (cJSON_IsString(jd))  snprintf(t->description, sizeof(t->description), "%s", jd->valuestring);
+                            if (cJSON_IsString(jdu)) snprintf(t->due, sizeof(t->due), "%s", jdu->valuestring);
+                            if (cJSON_IsNumber(jp))  t->priority = (uint8_t)jp->valueint;
+                            t->completed = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "done"));
+                            if (t->summary[0] || t->uid[0]) s_task_n++;
+                        }
+                    }
+                    s_gen++;
+                    xSemaphoreGive(s_mtx);
+                }
+                if (root) cJSON_Delete(root);
+            }
+        }
+        fclose(fp);
+    }
+
+    fp = fopen(CALDAV_CAL_CACHE_PATH, "rb");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz > 0 && sz < 128 * 1024) {
+            char *buf = ps_calloc(1, (size_t)sz + 1);
+            if (buf) {
+                fread(buf, 1, (size_t)sz, fp);
+                cJSON *root = cJSON_Parse(buf);
+                free(buf);
+                if (cJSON_IsObject(root)) {
+                    xSemaphoreTake(s_mtx, portMAX_DELAY);
+                    const cJSON *jy = cJSON_GetObjectItemCaseSensitive(root, "year");
+                    const cJSON *jm = cJSON_GetObjectItemCaseSensitive(root, "month");
+                    if (cJSON_IsNumber(jy)) s_ev_year = jy->valueint;
+                    if (cJSON_IsNumber(jm)) s_ev_month = jm->valueint;
+                    const cJSON *je = cJSON_GetObjectItemCaseSensitive(root, "events");
+                    if (cJSON_IsArray(je)) {
+                        s_event_n = 0;
+                        const cJSON *it = NULL;
+                        cJSON_ArrayForEach(it, je) {
+                            if (s_event_n >= G3K_CALDAV_MAX_EVENTS) break;
+                            g3k_caldav_event_t *e = &s_events[s_event_n];
+                            memset(e, 0, sizeof(*e));
+                            const cJSON *ju = cJSON_GetObjectItemCaseSensitive(it, "uid");
+                            const cJSON *js = cJSON_GetObjectItemCaseSensitive(it, "sum");
+                            const cJSON *jl = cJSON_GetObjectItemCaseSensitive(it, "loc");
+                            const cJSON *jc = cJSON_GetObjectItemCaseSensitive(it, "cal");
+                            if (cJSON_IsString(ju)) snprintf(e->uid, sizeof(e->uid), "%s", ju->valuestring);
+                            if (cJSON_IsString(js)) snprintf(e->summary, sizeof(e->summary), "%s", js->valuestring);
+                            if (cJSON_IsString(jl)) snprintf(e->location, sizeof(e->location), "%s", jl->valuestring);
+                            if (cJSON_IsString(jc)) snprintf(e->cal_name, sizeof(e->cal_name), "%s", jc->valuestring);
+                            const cJSON *jy2 = cJSON_GetObjectItemCaseSensitive(it, "y");
+                            const cJSON *jm2 = cJSON_GetObjectItemCaseSensitive(it, "m");
+                            const cJSON *jd2 = cJSON_GetObjectItemCaseSensitive(it, "d");
+                            const cJSON *jsh = cJSON_GetObjectItemCaseSensitive(it, "sh");
+                            const cJSON *jsm = cJSON_GetObjectItemCaseSensitive(it, "sm");
+                            const cJSON *jeh = cJSON_GetObjectItemCaseSensitive(it, "eh");
+                            const cJSON *jem = cJSON_GetObjectItemCaseSensitive(it, "em");
+                            if (cJSON_IsNumber(jy2)) e->year       = (uint16_t)jy2->valueint;
+                            if (cJSON_IsNumber(jm2)) e->month      = (uint8_t)jm2->valueint;
+                            if (cJSON_IsNumber(jd2)) e->day        = (uint8_t)jd2->valueint;
+                            if (cJSON_IsNumber(jsh)) e->start_hour = (uint8_t)jsh->valueint;
+                            if (cJSON_IsNumber(jsm)) e->start_min  = (uint8_t)jsm->valueint;
+                            if (cJSON_IsNumber(jeh)) e->end_hour   = (uint8_t)jeh->valueint;
+                            if (cJSON_IsNumber(jem)) e->end_min    = (uint8_t)jem->valueint;
+                            e->all_day    = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "ad"));
+                            if (e->summary[0]) s_event_n++;
+                        }
+                    }
+                    s_gen++;
+                    xSemaphoreGive(s_mtx);
+                }
+                if (root) cJSON_Delete(root);
+            }
+        }
+        fclose(fp);
+    }
+}
+
+/* ==================== CALDAV OPERATIONS ==================== */
+static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc)
+{
+    char base[160], enc_user[128], url[384];
+    snprintf(base, sizeof(base), "%s", nc->url);
+    strip_trailing_slash(base);
+    url_encode_seg(nc->username, enc_user, sizeof(enc_user));
+    snprintf(url, sizeof(url), "%s/remote.php/dav/calendars/%s/", base, enc_user);
+
+    static const char *k_propfind =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:cs=\"http://calendarserver.org/ns/\">"
+        "<d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><cs:getctag/></d:prop>"
+        "</d:propfind>";
+
+    char *body = NULL;
+    size_t blen = 0;
+    int st = caldav_http_req(cli, url, HTTP_METHOD_PROPFIND, "1",
+                             "application/xml; charset=utf-8", k_propfind, &body, &blen);
+    if (st != 207 || !body) {
+        ESP_LOGW(TAG, "PROPFIND calendars failed HTTP %d", st);
+        free(body);
+        return false;
+    }
+
+    g3k_caldav_list_t *tmp = ps_calloc(G3K_CALDAV_MAX_LISTS, sizeof(g3k_caldav_list_t));
+    if (!tmp) { free(body); return false; }
+    size_t cnt = 0;
+
+    const char *p = body;
+    const char *end = body + blen;
+    const char *rs = NULL, *re = NULL;
+    while (cnt < G3K_CALDAV_MAX_LISTS &&
+           (p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
+        const char *hs = NULL, *he = NULL;
+        const char *ns = NULL, *ne = NULL;
+        const char *rts = NULL, *rte = NULL;
+        const char *cs = NULL, *ce = NULL;
+        const char *cts = NULL, *cte = NULL;
+
+        if (!find_xml_tag_content(rs, re, "href", &hs, &he)) continue;
+        find_xml_tag_content(rs, re, "resourcetype", &rts, &rte);
+        if (!rts || !buf_contains_ci(rts, (size_t)(rte - rts), "calendar")) continue;
+        /* Skip scheduling inbox/outbox */
+        if (buf_contains_ci(rts, (size_t)(rte - rts), "schedule-inbox") ||
+            buf_contains_ci(rts, (size_t)(rte - rts), "schedule-outbox")) continue;
+
+        g3k_caldav_list_t *item = &tmp[cnt];
+        memset(item, 0, sizeof(*item));
+        xml_unescape(hs, (size_t)(he - hs), item->href, sizeof(item->href));
+        if (find_xml_tag_content(rs, re, "displayname", &ns, &ne) && ne > ns) {
+            xml_unescape(ns, (size_t)(ne - ns), item->name, sizeof(item->name));
+        } else {
+            /* Fallback: last path segment */
+            size_t hl = strlen(item->href);
+            while (hl > 1 && item->href[hl - 1] == '/') hl--;
+            const char *sl = item->href + hl;
+            while (sl > item->href && sl[-1] != '/') sl--;
+            snprintf(item->name, sizeof(item->name), "%.*s", (int)(item->href + hl - sl), sl);
+        }
+        if (find_xml_tag_content(rs, re, "getctag", &cts, &cte) && cte > cts) {
+            xml_unescape(cts, (size_t)(cte - cts), item->ctag, sizeof(item->ctag));
+        }
+
+        if (find_xml_tag_content(rs, re, "supported-calendar-component-set", &cs, &ce) && ce > cs) {
+            item->supports_vtodo  = buf_contains_ci(cs, (size_t)(ce - cs), "VTODO");
+            item->supports_vevent = buf_contains_ci(cs, (size_t)(ce - cs), "VEVENT");
+        } else {
+            item->supports_vtodo  = true;
+            item->supports_vevent = true;
+        }
+        ESP_LOGI(TAG, "CalDAV list[%u]: '%s' (%s) vtodo=%d vevent=%d ctag='%s'",
+                 (unsigned)cnt, item->name, item->href, (int)item->supports_vtodo,
+                 (int)item->supports_vevent, item->ctag);
+        cnt++;
+    }
+    free(body);
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    memcpy(s_lists, tmp, cnt * sizeof(g3k_caldav_list_t));
+    s_list_n = cnt;
+    xSemaphoreGive(s_mtx);
+    free(tmp);
+
+    /* Ensure selected ToDo list is valid:
+     * If saved href matches a discovered VTODO list -> keep it;
+     * otherwise pick the 1st VTODO list (whether 1 or 2+ exist). */
+    char cur_href[160];
+    g3k_state_lock();
+    snprintf(cur_href, sizeof(cur_href), "%s", g3k_state_get()->settings.todo_cal_href);
+    g3k_state_unlock();
+
+    int matched = -1, first_vtodo = -1;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (size_t i = 0; i < s_list_n; i++) {
+        if (!s_lists[i].supports_vtodo) continue;
+        if (first_vtodo < 0) first_vtodo = (int)i;
+        if (cur_href[0] && strcmp(s_lists[i].href, cur_href) == 0) {
+            matched = (int)i;
+            break;
+        }
+    }
+    int pick = (matched >= 0) ? matched : first_vtodo;
+    char pick_href[160] = "", pick_name[48] = "";
+    if (pick >= 0) {
+        snprintf(pick_href, sizeof(pick_href), "%s", s_lists[pick].href);
+        snprintf(pick_name, sizeof(pick_name), "%s", s_lists[pick].name);
+    }
+    xSemaphoreGive(s_mtx);
+
+    if (pick >= 0 && strcmp(pick_href, cur_href) != 0) {
+        g3k_state_lock();
+        snprintf(g3k_state_get()->settings.todo_cal_href, sizeof(g3k_state_get()->settings.todo_cal_href), "%s", pick_href);
+        snprintf(g3k_state_get()->settings.todo_cal_name, sizeof(g3k_state_get()->settings.todo_cal_name), "%s", pick_name);
+        g3k_state_unlock();
+        g3k_state_save_settings();
+        ESP_LOGI(TAG, "Auto-selected ToDo list: '%s' (%s)", pick_name, pick_href);
+    }
+    return true;
+}
+
+static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, bool force)
+{
+    char href[160] = "", cname[48] = "", cur_ctag[96] = "";
+    g3k_state_lock();
+    snprintf(href, sizeof(href), "%s", g3k_state_get()->settings.todo_cal_href);
+    snprintf(cname, sizeof(cname), "%s", g3k_state_get()->settings.todo_cal_name);
+    g3k_state_unlock();
+
+    if (!href[0]) {
+        set_status("No Nextcloud Tasks list");
+        return false;
+    }
+
+    /* CTag check: skip full REPORT download when remote list has not changed */
+    bool ctag_unchanged = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (size_t i = 0; i < s_list_n; i++) {
+        if (strcmp(s_lists[i].href, href) == 0) {
+            snprintf(cur_ctag, sizeof(cur_ctag), "%s", s_lists[i].ctag);
+            break;
+        }
+    }
+    if (!force && cur_ctag[0] && s_tasks_synced_ctag[0] &&
+        strcmp(cur_ctag, s_tasks_synced_ctag) == 0 && s_task_n > 0) {
+        ctag_unchanged = true;
+        snprintf(s_status, sizeof(s_status), "%s (%u)", cname[0] ? cname : "Tasks", (unsigned)s_task_n);
+        s_gen++;
+    }
+    xSemaphoreGive(s_mtx);
+
+    if (ctag_unchanged) {
+        s_last_tasks_sync_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "CTag unchanged for '%s' -> skipped VTODO REPORT", cname);
+        return true;
+    }
+
+    char url[400];
+    build_full_url(url, sizeof(url), nc->url, href);
+
+    static const char *k_report =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
+        "<d:prop><d:getetag/><c:calendar-data/></d:prop>"
+        "<c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VTODO\"/></c:comp-filter></c:filter>"
+        "</c:calendar-query>";
+
+    char *body = NULL;
+    size_t blen = 0;
+    int st = caldav_http_req(cli, url, HTTP_METHOD_REPORT, "1",
+                             "application/xml; charset=utf-8", k_report, &body, &blen);
+    if (st != 207 || !body) {
+        char msg[48];
+        snprintf(msg, sizeof(msg), "Sync error (HTTP %d)", st);
+        set_status(msg);
+        free(body);
+        return false;
+    }
+
+    g3k_caldav_task_t *tmp = ps_calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t));
+    char *ics_buf = ps_calloc(1, 8192);
+    if (!tmp || !ics_buf) { free(tmp); free(ics_buf); free(body); return false; }
+
+    size_t cnt = 0;
+    const char *p = body, *end = body + blen;
+    const char *rs = NULL, *re = NULL;
+    while (cnt < G3K_CALDAV_MAX_TASKS &&
+           (p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
+        const char *hs = NULL, *he = NULL;
+        const char *ds = NULL, *de = NULL;
+        if (!find_xml_tag_content(rs, re, "calendar-data", &ds, &de) || de <= ds) continue;
+        char thref[224] = "";
+        if (find_xml_tag_content(rs, re, "href", &hs, &he) && he > hs) {
+            xml_unescape(hs, (size_t)(he - hs), thref, sizeof(thref));
+        }
+        xml_unescape(ds, (size_t)(de - ds), ics_buf, 8192);
+        if (parse_vtodo_ics(ics_buf, thref, &tmp[cnt])) {
+            cnt++;
+        }
+    }
+    free(ics_buf);
+    free(body);
+
+    if (cnt > 1) qsort(tmp, cnt, sizeof(g3k_caldav_task_t), cmp_task);
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    memcpy(s_tasks, tmp, cnt * sizeof(g3k_caldav_task_t));
+    s_task_n = cnt;
+    snprintf(s_tasks_synced_ctag, sizeof(s_tasks_synced_ctag), "%s", cur_ctag);
+    snprintf(s_status, sizeof(s_status), "%s (%u)", cname[0] ? cname : "Tasks", (unsigned)cnt);
+    s_gen++;
+    xSemaphoreGive(s_mtx);
+    free(tmp);
+
+    s_last_tasks_sync_us = esp_timer_get_time();
+    save_todo_cache();
+    ESP_LOGI(TAG, "Fetched %u VTODO task(s) from '%s'", (unsigned)cnt, cname);
+    return true;
+}
+
+static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, int year, int month)
+{
+    if (s_list_n == 0) {
+        if (!discover_calendars_sync(cli, nc)) return false;
+    }
+
+    int next_y = (month == 12) ? (year + 1) : year;
+    int next_m = (month == 12) ? 1 : (month + 1);
+    char report[512];
+    snprintf(report, sizeof(report),
+             "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+             "<c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
+             "<d:prop><c:calendar-data/></d:prop>"
+             "<c:filter><c:comp-filter name=\"VCALENDAR\">"
+             "<c:comp-filter name=\"VEVENT\">"
+             "<c:time-range start=\"%04d%02d01T000000Z\" end=\"%04d%02d01T000000Z\"/>"
+             "</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>",
+             year, month, next_y, next_m);
+
+    g3k_caldav_list_t *lcopy = ps_calloc(G3K_CALDAV_MAX_LISTS, sizeof(g3k_caldav_list_t));
+    g3k_caldav_event_t *tmp  = ps_calloc(G3K_CALDAV_MAX_EVENTS, sizeof(g3k_caldav_event_t));
+    char *ics_buf            = ps_calloc(1, 8192);
+    if (!lcopy || !tmp || !ics_buf) { free(lcopy); free(tmp); free(ics_buf); return false; }
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    size_t ln = s_list_n;
+    memcpy(lcopy, s_lists, ln * sizeof(g3k_caldav_list_t));
+    xSemaphoreGive(s_mtx);
+
+    size_t cnt = 0;
+    bool had_err = false;
+    for (size_t i = 0; i < ln && cnt < G3K_CALDAV_MAX_EVENTS; i++) {
+        if (!lcopy[i].supports_vevent) continue;
+        char url[400];
+        build_full_url(url, sizeof(url), nc->url, lcopy[i].href);
+        char *body = NULL;
+        size_t blen = 0;
+        int st = caldav_http_req(cli, url, HTTP_METHOD_REPORT, "1",
+                                 "application/xml; charset=utf-8", report, &body, &blen);
+        if (st == 207 && body) {
+            const char *p = body, *end = body + blen;
+            const char *rs = NULL, *re = NULL;
+            while (cnt < G3K_CALDAV_MAX_EVENTS &&
+                   (p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
+                const char *ds = NULL, *de = NULL;
+                if (!find_xml_tag_content(rs, re, "calendar-data", &ds, &de) || de <= ds) continue;
+                xml_unescape(ds, (size_t)(de - ds), ics_buf, 8192);
+                if (parse_vevent_ics(ics_buf, lcopy[i].name, &tmp[cnt])) {
+                    if (tmp[cnt].year == (uint16_t)year && tmp[cnt].month == (uint8_t)month) {
+                        cnt++;
+                    }
+                }
+            }
+        } else {
+            had_err = true;
+        }
+        free(body);
+    }
+
+    free(lcopy);
+    free(ics_buf);
+    if (cnt > 1) qsort(tmp, cnt, sizeof(g3k_caldav_event_t), cmp_event);
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    memcpy(s_events, tmp, cnt * sizeof(g3k_caldav_event_t));
+    s_event_n  = cnt;
+    s_ev_year  = year;
+    s_ev_month = month;
+    s_gen++;
+    xSemaphoreGive(s_mtx);
+    free(tmp);
+
+    if (!had_err) {
+        s_last_events_sync_us = esp_timer_get_time();
+        save_cal_cache();
+    }
+    ESP_LOGI(TAG, "Fetched %u VEVENT(s) for %04d-%02d (err=%d)", (unsigned)cnt, year, month, (int)had_err);
+    return !had_err;
+}
+
+static bool put_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, const g3k_caldav_task_t *t)
+{
+    char url[400];
+    build_full_url(url, sizeof(url), nc->url, t->href);
+
+    time_t now = time(NULL);
+    struct tm utm = {0};
+    gmtime_r(&now, &utm);
+    char stamp[64];
+    snprintf(stamp, sizeof(stamp), "%04u%02u%02uT%02u%02u%02uZ",
+             (unsigned)((utm.tm_year + 1900) % 10000), (unsigned)((utm.tm_mon + 1) % 100),
+             (unsigned)(utm.tm_mday % 100), (unsigned)(utm.tm_hour % 100),
+             (unsigned)(utm.tm_min % 100), (unsigned)(utm.tm_sec % 100));
+
+    char esc_sum[256], esc_desc[384], due_line[64] = "", comp_line[96] = "";
+    ics_escape(t->summary, esc_sum, sizeof(esc_sum));
+    ics_escape(t->description, esc_desc, sizeof(esc_desc));
+
+    if (strlen(t->due) >= 10 && t->due[4] == '-' && t->due[7] == '-') {
+        snprintf(due_line, sizeof(due_line), "DUE;VALUE=DATE:%.4s%.2s%.2s\r\n",
+                 t->due, t->due + 5, t->due + 8);
+    }
+    if (t->completed) {
+        snprintf(comp_line, sizeof(comp_line), "COMPLETED:%s\r\n", stamp);
+    }
+
+    char *ics = ps_calloc(1, 1536);
+    if (!ics) return false;
+    snprintf(ics, 1536,
+             "BEGIN:VCALENDAR\r\n"
+             "VERSION:2.0\r\n"
+             "PRODID:-//Gadget3000//Tab5//EN\r\n"
+             "BEGIN:VTODO\r\n"
+             "UID:%s\r\n"
+             "DTSTAMP:%s\r\n"
+             "SUMMARY:%s\r\n"
+             "%s%s%s"
+             "STATUS:%s\r\n"
+             "PERCENT-COMPLETE:%d\r\n"
+             "%s"
+             "END:VTODO\r\n"
+             "END:VCALENDAR\r\n",
+             t->uid, stamp, esc_sum,
+             esc_desc[0] ? "DESCRIPTION:" : "", esc_desc[0] ? esc_desc : "", esc_desc[0] ? "\r\n" : "",
+             t->completed ? "COMPLETED" : "NEEDS-ACTION",
+             t->completed ? 100 : 0,
+             due_line);
+    if (comp_line[0]) {
+        /* Insert COMPLETED right before END:VTODO */
+        char *endv = strstr(ics, "END:VTODO");
+        if (endv) {
+            size_t tail_len = strlen(endv) + 1;
+            size_t clen = strlen(comp_line);
+            if ((size_t)(endv - ics) + clen + tail_len < 1536) {
+                memmove(endv + clen, endv, tail_len);
+                memcpy(endv, comp_line, clen);
+            }
+        }
+    }
+
+    int st = caldav_http_req(cli, url, HTTP_METHOD_PUT, NULL,
+                             "text/calendar; charset=utf-8", ics, NULL, NULL);
+    free(ics);
+    ESP_LOGI(TAG, "PUT VTODO %s -> HTTP %d", t->uid, st);
+    return (st >= 200 && st < 300);
+}
+
+/* ==================== ASYNC WORKER ==================== */
+typedef enum {
+    JOB_SYNC_TASKS = 0,
+    JOB_TOGGLE_TASK,
+    JOB_CREATE_TASK,
+    JOB_DELETE_TASK,
+    JOB_SYNC_EVENTS,
+} caldav_job_kind_t;
+
+typedef struct {
+    caldav_job_kind_t kind;
+    char arg1[128];
+    char arg2[32];
+    int  year;
+    int  month;
+    bool force;
+} caldav_job_t;
+
+static void caldav_worker_task(void *pv)
+{
+    caldav_job_t *job = (caldav_job_t *)pv;
+    g3k_nextcloud_state_t nc;
+    bool wifi_ok = false;
+    bool ok = true;
+
+    g3k_state_lock();
+    nc      = g3k_state_get()->nextcloud;
+    wifi_ok = g3k_state_get()->wifi.connected;
+    g3k_state_unlock();
+
+    if (!nc.url[0] || !nc.username[0]) {
+        set_status("Nextcloud not configured");
+        goto done;
+    }
+    if (!wifi_ok) {
+        set_status("Offline (cached)");
+        if (job->force || job->kind == JOB_TOGGLE_TASK ||
+            job->kind == JOB_CREATE_TASK || job->kind == JOB_DELETE_TASK) {
+            ok = false;
+        }
+        goto done;
+    }
+
+    s_net_syncing = true;
+
+    esp_http_client_handle_t session = caldav_session_open(&nc, nc.url);
+    if (!session) {
+        set_status("Out of memory");
+        ok = false;
+        goto done;
+    }
+
+    if (job->kind == JOB_SYNC_TASKS) {
+        set_status("Syncing tasks...");
+        if (discover_calendars_sync(session, &nc)) {
+            if (!fetch_tasks_sync(session, &nc, job->force)) ok = false;
+        } else {
+            set_status("CalDAV discovery failed");
+            ok = false;
+        }
+    } else if (job->kind == JOB_TOGGLE_TASK) {
+        g3k_caldav_task_t t = {0};
+        bool found = false;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        for (size_t i = 0; i < s_task_n; i++) {
+            if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
+                s_tasks[i].completed = !s_tasks[i].completed;
+                t = s_tasks[i];
+                found = true;
+                qsort(s_tasks, s_task_n, sizeof(g3k_caldav_task_t), cmp_task);
+                s_gen++;
+                break;
+            }
+        }
+        xSemaphoreGive(s_mtx);
+        if (found) {
+            set_status("Updating task...");
+            if (put_vtodo_sync(session, &nc, &t)) {
+                s_tasks_synced_ctag[0] = '\0';
+                save_todo_cache();
+                set_status("Synced");
+            } else {
+                set_status("Update failed");
+                ok = false;
+            }
+        }
+    } else if (job->kind == JOB_CREATE_TASK) {
+        char cal_href[160];
+        g3k_state_lock();
+        snprintf(cal_href, sizeof(cal_href), "%s", g3k_state_get()->settings.todo_cal_href);
+        g3k_state_unlock();
+        if (!cal_href[0]) {
+            discover_calendars_sync(session, &nc);
+            g3k_state_lock();
+            snprintf(cal_href, sizeof(cal_href), "%s", g3k_state_get()->settings.todo_cal_href);
+            g3k_state_unlock();
+        }
+        if (cal_href[0]) {
+            g3k_caldav_task_t nt = {0};
+            snprintf(nt.uid, sizeof(nt.uid), "g3k-%llu-%04x@tab5",
+                     (unsigned long long)time(NULL), (unsigned)(esp_random() & 0xFFFF));
+            size_t hl = strlen(cal_href);
+            snprintf(nt.href, sizeof(nt.href), "%.140s%s%.70s.ics",
+                     cal_href, (hl > 0 && cal_href[hl - 1] == '/') ? "" : "/", nt.uid);
+            snprintf(nt.summary, sizeof(nt.summary), "%.127s", job->arg1);
+            snprintf(nt.due, sizeof(nt.due), "%.19s", job->arg2);
+            nt.completed = false;
+
+            set_status("Creating task...");
+            if (put_vtodo_sync(session, &nc, &nt)) {
+                s_tasks_synced_ctag[0] = '\0';
+                if (!fetch_tasks_sync(session, &nc, true)) ok = false;
+            } else {
+                set_status("Create failed");
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+    } else if (job->kind == JOB_DELETE_TASK) {
+        char href[224] = "";
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        for (size_t i = 0; i < s_task_n; i++) {
+            if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
+                snprintf(href, sizeof(href), "%s", s_tasks[i].href);
+                break;
+            }
+        }
+        xSemaphoreGive(s_mtx);
+        if (href[0]) {
+            char url[400];
+            build_full_url(url, sizeof(url), nc.url, href);
+            set_status("Deleting task...");
+            int st = caldav_http_req(session, url, HTTP_METHOD_DELETE, NULL, NULL, NULL, NULL, NULL);
+            if (st >= 200 && st < 300) {
+                s_tasks_synced_ctag[0] = '\0';
+                if (!fetch_tasks_sync(session, &nc, true)) ok = false;
+            } else {
+                set_status("Delete failed");
+                ok = false;
+            }
+        }
+    } else if (job->kind == JOB_SYNC_EVENTS) {
+        if (!fetch_events_sync(session, &nc, job->year, job->month)) ok = false;
+    }
+
+    esp_http_client_close(session);
+    esp_http_client_cleanup(session);
+
+done:
+    if (!ok) {
+        hal_tab5_kbd_notify_sync_error();
+    }
+    free(job);
+    s_net_syncing = false;
+    s_busy = false;
+    vTaskDelete(NULL);
+}
+
+static esp_err_t spawn_job(caldav_job_t *job)
+{
+    ensure_init();
+    if (s_busy) { free(job); return ESP_ERR_INVALID_STATE; }
+    s_busy = true;
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        caldav_worker_task, "g3k_caldav", 12288, job, 3, NULL, 1,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        s_busy = false;
+        free(job);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+esp_err_t g3k_caldav_sync_tasks_async(void)
+{
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind  = JOB_SYNC_TASKS;
+    j->force = true;
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_sync_tasks_if_stale_async(void)
+{
+    if (hal_power_get_state() == HAL_PWR_SLEEP) return ESP_OK;
+    int64_t now = esp_timer_get_time();
+    if (s_last_tasks_sync_us > 0 && (now - s_last_tasks_sync_us) < (int64_t)CALDAV_TODO_TTL_US) {
+        return ESP_OK;
+    }
+    g3k_state_lock();
+    bool ok = g3k_state_get()->wifi.connected &&
+              g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0];
+    g3k_state_unlock();
+    if (!ok) return ESP_OK;
+
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind  = JOB_SYNC_TASKS;
+    j->force = false;
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_toggle_task_async(const char *uid)
+{
+    if (!uid || !uid[0]) return ESP_ERR_INVALID_ARG;
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind = JOB_TOGGLE_TASK;
+    snprintf(j->arg1, sizeof(j->arg1), "%s", uid);
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_create_task_async(const char *summary, const char *due_ymd)
+{
+    if (!summary || !summary[0]) return ESP_ERR_INVALID_ARG;
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind = JOB_CREATE_TASK;
+    snprintf(j->arg1, sizeof(j->arg1), "%s", summary);
+    if (due_ymd && due_ymd[0]) snprintf(j->arg2, sizeof(j->arg2), "%s", due_ymd);
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_delete_task_async(const char *uid)
+{
+    if (!uid || !uid[0]) return ESP_ERR_INVALID_ARG;
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind = JOB_DELETE_TASK;
+    snprintf(j->arg1, sizeof(j->arg1), "%s", uid);
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_sync_events_async(int year, int month)
+{
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind  = JOB_SYNC_EVENTS;
+    j->year  = year;
+    j->month = month;
+    j->force = true;
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_sync_events_if_stale_async(int year, int month)
+{
+    if (hal_power_get_state() == HAL_PWR_SLEEP) return ESP_OK;
+    int64_t now = esp_timer_get_time();
+    if (s_ev_year == year && s_ev_month == month &&
+        s_last_events_sync_us > 0 && (now - s_last_events_sync_us) < (int64_t)CALDAV_CAL_TTL_US) {
+        return ESP_OK;
+    }
+    g3k_state_lock();
+    bool ok = g3k_state_get()->wifi.connected &&
+              g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0];
+    g3k_state_unlock();
+    if (!ok) return ESP_OK;
+
+    caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
+    if (!j) return ESP_ERR_NO_MEM;
+    j->kind  = JOB_SYNC_EVENTS;
+    j->year  = year;
+    j->month = month;
+    j->force = false;
+    return spawn_job(j);
+}
+
+esp_err_t g3k_caldav_select_task_list(size_t vtodo_idx)
+{
+    ensure_init();
+    g3k_caldav_list_t chosen = {0};
+    bool ok = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    size_t vi = 0;
+    for (size_t i = 0; i < s_list_n; i++) {
+        if (!s_lists[i].supports_vtodo) continue;
+        if (vi == vtodo_idx) {
+            chosen = s_lists[i];
+            ok = true;
+            break;
+        }
+        vi++;
+    }
+    if (ok) {
+        s_tasks_synced_ctag[0] = '\0';
+        s_last_tasks_sync_us = 0;
+    }
+    xSemaphoreGive(s_mtx);
+    if (!ok) return ESP_ERR_NOT_FOUND;
+
+    g3k_state_lock();
+    snprintf(g3k_state_get()->settings.todo_cal_href, sizeof(g3k_state_get()->settings.todo_cal_href), "%s", chosen.href);
+    snprintf(g3k_state_get()->settings.todo_cal_name, sizeof(g3k_state_get()->settings.todo_cal_name), "%s", chosen.name);
+    g3k_state_unlock();
+    g3k_state_save_settings();
+
+    g3k_caldav_sync_tasks_async();
+    return ESP_OK;
+}
+
+bool g3k_caldav_is_busy(void)
+{
+    return s_busy;
+}
+
+bool g3k_caldav_is_syncing(void)
+{
+    return s_net_syncing;
+}
+
+void g3k_caldav_get_status(char *out, size_t out_sz)
+{
+    ensure_init();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(out, out_sz, "%s", s_status);
+    xSemaphoreGive(s_mtx);
+}
+
+uint32_t g3k_caldav_generation(void)
+{
+    return s_gen;
+}
+
+size_t g3k_caldav_get_vtodo_lists(g3k_caldav_list_t *out, size_t max_cnt)
+{
+    ensure_init();
+    size_t n = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (size_t i = 0; i < s_list_n && n < max_cnt; i++) {
+        if (s_lists[i].supports_vtodo) {
+            if (out) out[n] = s_lists[i];
+            n++;
+        }
+    }
+    xSemaphoreGive(s_mtx);
+    return n;
+}
+
+size_t g3k_caldav_get_tasks(g3k_caldav_task_t *out, size_t max_cnt)
+{
+    ensure_init();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    size_t n = s_task_n < max_cnt ? s_task_n : max_cnt;
+    if (out && n > 0) memcpy(out, s_tasks, n * sizeof(g3k_caldav_task_t));
+    xSemaphoreGive(s_mtx);
+    return n;
+}
+
+size_t g3k_caldav_get_events(g3k_caldav_event_t *out, size_t max_cnt, int *out_year, int *out_month)
+{
+    ensure_init();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    size_t n = s_event_n < max_cnt ? s_event_n : max_cnt;
+    if (out && n > 0) memcpy(out, s_events, n * sizeof(g3k_caldav_event_t));
+    if (out_year)  *out_year  = s_ev_year;
+    if (out_month) *out_month = s_ev_month;
+    xSemaphoreGive(s_mtx);
+    return n;
+}

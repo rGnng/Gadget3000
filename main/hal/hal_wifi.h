@@ -30,6 +30,9 @@ size_t    hal_wifi_get_scan_results(hal_wifi_ap_t *out, size_t max_count);
 /* SNTP sync */
 void      hal_wifi_sync_ntp(void);
 
+/* Power save mode (false = MIN_MODEM awake, true = MAX_MODEM sleep) */
+void      hal_wifi_set_power_save(bool deep_ps);
+
 #ifdef __cplusplus
 }
 #endif

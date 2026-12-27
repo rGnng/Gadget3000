@@ -192,6 +192,8 @@ lv_obj_t *g3k_ui_tab_btn(lv_obj_t *parent, const char *text, bool active, lv_eve
     lv_obj_center(lbl);
 
     if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+    lv_group_t *grp = lv_group_get_default();
+    if (grp) lv_group_remove_obj(btn);
     return btn;
 }
 
@@ -230,6 +232,8 @@ lv_obj_t *g3k_ui_menu_row(lv_obj_t *parent, const char *left_text, const char *r
     }
 
     if (cb) lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, user_data);
+    lv_group_t *grp = lv_group_get_default();
+    if (grp) lv_group_remove_obj(row);
     return row;
 }
 
@@ -258,6 +262,8 @@ lv_obj_t *g3k_ui_btn(lv_obj_t *parent, const char *text, lv_color_t bg, lv_event
     lv_obj_center(lbl);
 
     if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+    lv_group_t *grp = lv_group_get_default();
+    if (grp) lv_group_remove_obj(btn);
     return btn;
 }
 
@@ -284,6 +290,8 @@ lv_obj_t *g3k_ui_btn_outline(lv_obj_t *parent, const char *text, lv_event_cb_t c
     lv_obj_center(lbl);
 
     if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+    lv_group_t *grp = lv_group_get_default();
+    if (grp) lv_group_remove_obj(btn);
     return btn;
 }
 

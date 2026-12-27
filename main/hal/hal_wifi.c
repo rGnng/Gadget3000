@@ -8,28 +8,84 @@
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_sntp.h"
 #include "esp_log.h"
 
 static const char *TAG = "hal_wifi";
 
-static bool s_inited = false;
-static bool s_started = false;
-static volatile bool s_scanning = false;
-static hal_wifi_ap_t s_scan_list[HAL_WIFI_MAX_APS];
-static size_t s_scan_count = 0;
+static volatile bool      s_inited          = false;
+static volatile bool      s_started         = false;
+static volatile bool      s_scanning        = false;
+static volatile bool      s_user_disconnect = false;
+static int                s_reconn_attempt  = 0;
+static TaskHandle_t       s_reconn_task     = NULL;
+static esp_timer_handle_t s_reconn_tmr      = NULL;
+static hal_wifi_ap_t      s_scan_list[HAL_WIFI_MAX_APS];
+static size_t             s_scan_count      = 0;
+
+static void reconn_tmr_cb(void *arg)
+{
+    (void)arg;
+    if (s_reconn_task) {
+        xTaskNotifyGive(s_reconn_task);
+    }
+}
+
+static void cancel_reconnect(void)
+{
+    if (s_reconn_tmr) {
+        esp_timer_stop(s_reconn_tmr);
+    }
+}
+
+static void schedule_reconnect(uint32_t delay_ms)
+{
+    if (!s_reconn_tmr || !s_started || s_user_disconnect || s_scanning) return;
+    esp_timer_stop(s_reconn_tmr);
+    esp_timer_start_once(s_reconn_tmr, (uint64_t)delay_ms * 1000ULL);
+}
+
+static void wifi_reconn_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!s_inited || !s_started || s_user_disconnect || s_scanning) continue;
+
+        g3k_state_lock();
+        bool already_conn = g3k_state_get()->wifi.connected;
+        char ssid[64];
+        snprintf(ssid, sizeof(ssid), "%s", g3k_state_get()->wifi.ssid);
+        g3k_state_unlock();
+
+        if (already_conn || ssid[0] == '\0') continue;
+
+        s_reconn_attempt++;
+        ESP_LOGI(TAG, "Auto-reconnecting to '%s' (attempt %d)...", ssid, s_reconn_attempt);
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
+            ESP_LOGW(TAG, "esp_wifi_connect failed (%s)", esp_err_to_name(err));
+            uint32_t delay_ms = (hal_power_get_state() == HAL_PWR_SLEEP) ? 30000 : 5000;
+            schedule_reconnect(delay_ms);
+        }
+    }
+}
 
 static void sntp_sync_cb(struct timeval *tv)
 {
     (void)tv;
-    ESP_LOGI(TAG, "SNTP time synchronized");
+    ESP_LOGI(TAG, "SNTP time synchronized (stopping periodic SNTP; RX8130CE RTC updated)");
     time_t now = 0;
     struct tm tm_now = {0};
     time(&now);
     localtime_r(&now, &tm_now);
     hal_rtc_write(&tm_now);
+    /* Stop periodic hourly SNTP wakes once hardware RTC is synced */
+    esp_sntp_stop();
 }
 
 void hal_wifi_sync_ntp(void)
@@ -54,10 +110,13 @@ static esp_err_t wifi_connect_internal(const char *ssid, const char *password, b
 {
     if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
 
+    s_user_disconnect = false;
+    s_reconn_attempt  = 0;
+    cancel_reconnect();
+
     if (persist) {
+        g3k_state_wifi_remember(ssid, password ? password : "");
         g3k_state_lock();
-        strncpy(g3k_state_get()->wifi.ssid, ssid, sizeof(g3k_state_get()->wifi.ssid) - 1);
-        strncpy(g3k_state_get()->wifi.password, password ? password : "", sizeof(g3k_state_get()->wifi.password) - 1);
         g3k_state_get()->wifi.enabled = true;
         g3k_state_unlock();
         g3k_state_save_wifi();
@@ -66,7 +125,13 @@ static esp_err_t wifi_connect_internal(const char *ssid, const char *password, b
     if (!s_inited) return ESP_ERR_INVALID_STATE;
     if (!s_started) {
         esp_err_t err = esp_wifi_start();
-        if (err == ESP_OK) s_started = true;
+        if (err == ESP_OK) {
+            s_started = true;
+            /* WIFI_EVENT_STA_START will auto-connect to the just-saved SSID */
+            if (persist) return ESP_OK;
+        } else {
+            return err;
+        }
     }
 
     wifi_config_t wcfg = {0};
@@ -76,8 +141,14 @@ static esp_err_t wifi_connect_internal(const char *ssid, const char *password, b
     }
     wcfg.sta.threshold.authmode = (password && password[0]) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
 
-    esp_wifi_disconnect();
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wcfg));
+    if (persist) {
+        esp_wifi_disconnect();
+    }
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wcfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_config failed (%s)", esp_err_to_name(err));
+        return err;
+    }
     return esp_wifi_connect();
 }
 
@@ -86,6 +157,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     (void)arg;
     if (base == WIFI_EVENT) {
         if (id == WIFI_EVENT_STA_START) {
+            /* Mark started immediately so auto-connect never re-enters esp_wifi_start() */
+            s_started         = true;
+            s_user_disconnect = false;
+            s_reconn_attempt  = 0;
             ESP_LOGI(TAG, "Wi-Fi STA started");
             g3k_state_lock();
             char ssid[64], pass[64];
@@ -109,23 +184,57 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 }
             }
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)data;
+            uint8_t reason = ev ? ev->reason : 0;
+
             g3k_state_lock();
             g3k_state_get()->wifi.connected = false;
             g3k_state_get()->wifi.ip_str[0] = '\0';
             g3k_state_get()->wifi.rssi = 0;
+            bool has_ssid = (g3k_state_get()->wifi.ssid[0] != '\0');
             g3k_state_unlock();
+
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u, user=%d, scan=%d)",
+                     (unsigned)reason, (int)s_user_disconnect, (int)s_scanning);
+
+            if (s_started && !s_user_disconnect && !s_scanning && has_ssid) {
+                static const uint32_t k_backoff_ms[5] = { 2000, 3000, 5000, 10000, 15000 };
+                int idx = s_reconn_attempt < 5 ? s_reconn_attempt : 4;
+                uint32_t delay_ms = k_backoff_ms[idx];
+                if (hal_power_get_state() == HAL_PWR_SLEEP && delay_ms < 30000) {
+                    delay_ms = 30000;
+                }
+                schedule_reconnect(delay_ms);
+            }
         } else if (id == WIFI_EVENT_SCAN_DONE) {
             uint16_t num = HAL_WIFI_MAX_APS;
             wifi_ap_record_t *recs = calloc(num, sizeof(wifi_ap_record_t));
             if (recs) {
                 if (esp_wifi_scan_get_ap_records(&num, recs) == ESP_OK) {
                     g3k_state_lock();
-                    s_scan_count = num > HAL_WIFI_MAX_APS ? HAL_WIFI_MAX_APS : num;
-                    for (size_t i = 0; i < s_scan_count; i++) {
-                        strncpy(s_scan_list[i].ssid, (const char *)recs[i].ssid, 32);
-                        s_scan_list[i].ssid[32] = '\0';
-                        s_scan_list[i].rssi = recs[i].rssi;
-                        s_scan_list[i].auth_open = (recs[i].authmode == WIFI_AUTH_OPEN);
+                    s_scan_count = 0;
+                    for (size_t i = 0; i < num && s_scan_count < HAL_WIFI_MAX_APS; i++) {
+                        char nm[33];
+                        strncpy(nm, (const char *)recs[i].ssid, 32);
+                        nm[32] = '\0';
+                        if (!nm[0]) continue; /* Skip hidden/empty SSIDs */
+                        /* Deduplicate multi-AP SSIDs, keeping strongest RSSI */
+                        bool dup = false;
+                        for (size_t j = 0; j < s_scan_count; j++) {
+                            if (strcmp(s_scan_list[j].ssid, nm) == 0) {
+                                if (recs[i].rssi > s_scan_list[j].rssi) {
+                                    s_scan_list[j].rssi = recs[i].rssi;
+                                    s_scan_list[j].auth_open = (recs[i].authmode == WIFI_AUTH_OPEN);
+                                }
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        snprintf(s_scan_list[s_scan_count].ssid, sizeof(s_scan_list[0].ssid), "%s", nm);
+                        s_scan_list[s_scan_count].rssi = recs[i].rssi;
+                        s_scan_list[s_scan_count].auth_open = (recs[i].authmode == WIFI_AUTH_OPEN);
+                        s_scan_count++;
                     }
                     g3k_state_unlock();
                 }
@@ -133,8 +242,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             }
             s_scanning = false;
             ESP_LOGI(TAG, "Wi-Fi scan complete: %u APs", (unsigned)s_scan_count);
+
+            g3k_state_lock();
+            bool need_reconn = !g3k_state_get()->wifi.connected && g3k_state_get()->wifi.ssid[0] != '\0';
+            g3k_state_unlock();
+            if (need_reconn && s_started && !s_user_disconnect) {
+                schedule_reconnect(1500);
+            }
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        cancel_reconnect();
+        s_reconn_attempt = 0;
+
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         wifi_ap_record_t ap = {0};
         esp_wifi_sta_get_ap_info(&ap);
@@ -147,6 +266,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         g3k_state_unlock();
 
         ESP_LOGI(TAG, "Got IP: %s (RSSI %d)", s->wifi.ip_str, (int)ap.rssi);
+        esp_wifi_set_ps(hal_power_get_state() == HAL_PWR_SLEEP ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
         hal_wifi_sync_ntp();
     }
 }
@@ -178,12 +298,23 @@ esp_err_t hal_wifi_init(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
+    const esp_timer_create_args_t targs = {
+        .callback = reconn_tmr_cb,
+        .name     = "wifi_reconn",
+    };
+    esp_timer_create(&targs, &s_reconn_tmr);
+    if (xTaskCreatePinnedToCoreWithCaps(wifi_reconn_task, "g3k_wifi_rc", 4096, NULL, 3,
+                                        &s_reconn_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
+        xTaskCreate(wifi_reconn_task, "g3k_wifi_rc", 4096, NULL, 3, &s_reconn_task);
+    }
+
     s_inited = true;
 
     g3k_state_lock();
     bool en = g3k_state_get()->wifi.enabled;
     g3k_state_unlock();
     if (en && !s_started) {
+        s_user_disconnect = false;
         if (esp_wifi_start() == ESP_OK) s_started = true;
     }
     return ESP_OK;
@@ -202,10 +333,14 @@ esp_err_t hal_wifi_set_enabled(bool enable)
 
     if (!s_inited) return ESP_ERR_INVALID_STATE;
     if (enable && !s_started) {
+        s_user_disconnect = false;
+        s_reconn_attempt  = 0;
         esp_err_t err = esp_wifi_start();
         if (err == ESP_OK) s_started = true;
         return err;
     } else if (!enable && s_started) {
+        s_user_disconnect = true;
+        cancel_reconnect();
         esp_wifi_disconnect();
         esp_err_t err = esp_wifi_stop();
         s_started = false;
@@ -221,6 +356,8 @@ esp_err_t hal_wifi_connect(const char *ssid, const char *password)
 
 esp_err_t hal_wifi_disconnect(void)
 {
+    s_user_disconnect = true;
+    cancel_reconnect();
     if (!s_inited || !s_started) return ESP_OK;
     return esp_wifi_disconnect();
 }
@@ -250,4 +387,23 @@ size_t hal_wifi_get_scan_results(hal_wifi_ap_t *out, size_t max_count)
     }
     g3k_state_unlock();
     return n;
+}
+
+void hal_wifi_set_power_save(bool deep_ps)
+{
+    if (!s_inited || !s_started) return;
+    wifi_ps_type_t mode = deep_ps ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+    esp_err_t err = esp_wifi_set_ps(mode);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Wi-Fi PS -> %s", deep_ps ? "MAX_MODEM" : "MIN_MODEM");
+    }
+    if (!deep_ps && !s_user_disconnect && !s_scanning) {
+        g3k_state_lock();
+        bool need_reconn = !g3k_state_get()->wifi.connected && g3k_state_get()->wifi.ssid[0] != '\0';
+        g3k_state_unlock();
+        if (need_reconn) {
+            s_reconn_attempt = 0;
+            schedule_reconnect(300);
+        }
+    }
 }

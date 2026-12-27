@@ -207,6 +207,21 @@ esp_err_t g3k_sd_config_load(void)
         s->settings.ssh_live = get_json_bool(ssh_cfg, "live_mode", s->settings.ssh_live);
     }
 
+    const cJSON *todo_cfg = cJSON_GetObjectItemCaseSensitive(root, "todo");
+    if (cJSON_IsObject(todo_cfg)) {
+        copy_json_str(todo_cfg, "cal_href", s->settings.todo_cal_href, sizeof(s->settings.todo_cal_href));
+        copy_json_str(todo_cfg, "cal_name", s->settings.todo_cal_name, sizeof(s->settings.todo_cal_name));
+    }
+
+    const cJSON *w_cfg = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    if (cJSON_IsObject(w_cfg)) {
+        copy_json_str(w_cfg, "city", s->settings.weather_city, sizeof(s->settings.weather_city));
+        const cJSON *jlat = cJSON_GetObjectItemCaseSensitive(w_cfg, "lat");
+        const cJSON *jlon = cJSON_GetObjectItemCaseSensitive(w_cfg, "lon");
+        if (cJSON_IsNumber(jlat)) s->settings.weather_lat = (float)jlat->valuedouble;
+        if (cJSON_IsNumber(jlon)) s->settings.weather_lon = (float)jlon->valuedouble;
+    }
+
     const cJSON *wifi = cJSON_GetObjectItemCaseSensitive(root, "wifi");
     if (cJSON_IsObject(wifi)) {
         s->wifi.enabled = get_json_bool(wifi, "enabled", s->wifi.enabled);
@@ -214,6 +229,33 @@ esp_err_t g3k_sd_config_load(void)
         if (cJSON_IsString(ssid) && ssid->valuestring && ssid->valuestring[0]) {
             copy_json_str(wifi, "ssid", s->wifi.ssid, sizeof(s->wifi.ssid));
             copy_json_str(wifi, "password", s->wifi.password, sizeof(s->wifi.password));
+        }
+
+        const cJSON *saved = cJSON_GetObjectItemCaseSensitive(wifi, "saved");
+        if (cJSON_IsArray(saved)) {
+            s->wifi.saved_count = 0;
+            const cJSON *item = NULL;
+            cJSON_ArrayForEach(item, saved) {
+                if (!cJSON_IsObject(item) || s->wifi.saved_count >= G3K_MAX_SAVED_WIFI) break;
+                char essid[64] = "", epass[64] = "";
+                copy_json_str(item, "ssid", essid, sizeof(essid));
+                copy_json_str(item, "password", epass, sizeof(epass));
+                if (!essid[0]) continue;
+                bool dup = false;
+                for (size_t j = 0; j < s->wifi.saved_count; j++) {
+                    if (strcmp(s->wifi.saved[j].ssid, essid) == 0) { dup = true; break; }
+                }
+                if (dup) continue;
+                snprintf(s->wifi.saved[s->wifi.saved_count].ssid,
+                         sizeof(s->wifi.saved[0].ssid), "%s", essid);
+                snprintf(s->wifi.saved[s->wifi.saved_count].password,
+                         sizeof(s->wifi.saved[0].password), "%s", epass);
+                s->wifi.saved_count++;
+            }
+        }
+        /* Ensure active last-used Wi-Fi is at index 0 of saved list */
+        if (s->wifi.ssid[0]) {
+            g3k_state_wifi_remember(s->wifi.ssid, s->wifi.password);
         }
     }
 
@@ -357,10 +399,27 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddNumberToObject(ssh_cfg, "timeout", snap->settings.ssh_timeout);
     cJSON_AddBoolToObject(ssh_cfg,   "live_mode", snap->settings.ssh_live);
 
+    cJSON *todo_cfg = cJSON_AddObjectToObject(root, "todo");
+    cJSON_AddStringToObject(todo_cfg, "cal_href", snap->settings.todo_cal_href);
+    cJSON_AddStringToObject(todo_cfg, "cal_name", snap->settings.todo_cal_name);
+
+    cJSON *w_cfg = cJSON_AddObjectToObject(root, "weather");
+    cJSON_AddStringToObject(w_cfg, "city", snap->settings.weather_city);
+    cJSON_AddNumberToObject(w_cfg, "lat",  snap->settings.weather_lat);
+    cJSON_AddNumberToObject(w_cfg, "lon",  snap->settings.weather_lon);
+
     cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
     cJSON_AddBoolToObject(wifi,   "enabled", snap->wifi.enabled);
     cJSON_AddStringToObject(wifi, "ssid", snap->wifi.ssid);
     cJSON_AddStringToObject(wifi, "password", snap->wifi.password);
+    cJSON *wsaved = cJSON_AddArrayToObject(wifi, "saved");
+    for (size_t i = 0; i < snap->wifi.saved_count && i < G3K_MAX_SAVED_WIFI; i++) {
+        if (!snap->wifi.saved[i].ssid[0]) continue;
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "ssid", snap->wifi.saved[i].ssid);
+        cJSON_AddStringToObject(it, "password", snap->wifi.saved[i].password);
+        cJSON_AddItemToArray(wsaved, it);
+    }
 
     cJSON *nc = cJSON_AddObjectToObject(root, "nextcloud");
     cJSON_AddStringToObject(nc, "url", snap->nextcloud.url);

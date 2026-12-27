@@ -1,0 +1,1167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Gadget3000 — Alt+Z Panel Mockups (1280×720)</title>
+<style>
+  :root {
+    --bg: #000000;
+    --surface: #000000;
+    --panel: #000000;
+    --panel-alt: #101010;
+    --bar: #000000;
+    --bar-text: #BEBEBE;
+    --bar-muted: #767676;
+    --border: #222222;
+    --border-strong: #444444;
+    --text: #BEBEBE;
+    --text-muted: #7A7A7A;
+    --text-dim: #525252;
+    --sel-bg: #1A1A1A;
+    --focus-bg: #888888;
+    --focus-fg: #000000;
+    --focus-muted: #242424;
+    --success: #78A842;
+    --warn: #C89E5A;
+    --danger: #C45C64;
+    --ctx-bg: #080808;
+    --ctx-border: #444444;
+    --scrim: rgba(0, 0, 0, 0.72);
+  }
+  .theme-aqua {
+    --bg: #E8EDF3;
+    --surface: #F7FAFD;
+    --panel: #F4F7FB;
+    --panel-alt: #E5ECF4;
+    --bar: #23598F;
+    --bar-text: #F2F7FC;
+    --bar-muted: #B8D0E8;
+    --border: #A1B3C8;
+    --border-strong: #6B85A3;
+    --text: #172D45;
+    --text-muted: #465970;
+    --text-dim: #6F8299;
+    --sel-bg: #D6E0EC;
+    --focus-bg: #1768BB;
+    --focus-fg: #FFFFFF;
+    --focus-muted: #CCE0F5;
+    --success: #236D43;
+    --warn: #865310;
+    --danger: #AF3043;
+    --ctx-bg: #EDF3FA;
+    --ctx-border: #6B85A3;
+    --scrim: rgba(15, 28, 44, 0.45);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; border-radius: 0 !important; }
+  body {
+    background: #141414;
+    color: #D0D0D0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px 20px 36px;
+    user-select: none;
+  }
+  .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+
+  /* ===== Host Control Bar ===== */
+  .ctrl-bar {
+    width: 1280px;
+    max-width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    background: #1C1C1C;
+    border: 1px solid #2E2E2E;
+  }
+  .ctrl-group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .ctrl-label { font-size: 11px; color: #777; text-transform: uppercase; letter-spacing: 0.08em; margin-right: 4px; }
+  .cbtn {
+    background: #242424;
+    color: #BBB;
+    border: 1px solid #383838;
+    padding: 6px 11px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .cbtn:hover { background: #303030; color: #FFF; }
+  .cbtn.active { background: #888; color: #000; border-color: #AAA; font-weight: 600; }
+
+  .desc-strip {
+    width: 1280px;
+    max-width: 100%;
+    background: #191919;
+    border: 1px solid #2A2A2A;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    font-size: 13px;
+    color: #AAA;
+  }
+  .desc-strip strong { color: #EEE; }
+  .desc-keys { font-size: 12px; color: #888; white-space: nowrap; }
+
+  /* ===== 1280x720 Device Viewport ===== */
+  .stage-wrap {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+    overflow-x: auto;
+  }
+  .device {
+    width: 1280px;
+    height: 720px;
+    flex-shrink: 0;
+    background: var(--bg);
+    color: var(--text);
+    border: 2px solid #333;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+  }
+
+  /* Top Status Bar (44px) */
+  .g3k-topbar {
+    height: 44px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    flex-shrink: 0;
+    z-index: 5;
+  }
+  .tb-left { display: flex; align-items: center; gap: 10px; font-size: 14px; letter-spacing: 0.08em; color: var(--bar-muted); }
+  .tb-app { color: var(--bar-text); letter-spacing: 0.02em; }
+  .tb-clock { font-size: 15px; color: var(--bar-muted); letter-spacing: 0.05em; }
+  .tb-right { display: flex; align-items: center; gap: 14px; font-size: 13px; color: var(--bar-text); }
+  .ime-badge {
+    border: 1px solid var(--border-strong);
+    width: 24px; height: 22px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; color: var(--bar-text);
+  }
+  .tb-dim { color: var(--bar-muted); }
+
+  /* Content Area (632px) */
+  .g3k-content {
+    flex: 1;
+    position: relative;
+    display: flex;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  /* Bottom Keybar (44px) */
+  .g3k-keybar {
+    height: 44px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    flex-shrink: 0;
+    z-index: 5;
+  }
+  .hints { display: flex; align-items: center; gap: 18px; }
+  .hint { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text-muted); }
+  .keycap {
+    border: 1px solid var(--border-strong);
+    background: var(--panel-alt);
+    color: var(--text);
+    padding: 1px 7px;
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .kb-right { font-size: 13px; color: var(--text-muted); }
+
+  /* ===== Background Screens (Home 6 apps / Markdown / SSH) ===== */
+  .bg-screen {
+    position: absolute; inset: 0;
+    display: flex;
+    background: var(--bg);
+  }
+  .home-left {
+    width: 440px;
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    background: var(--surface);
+  }
+  .home-row {
+    height: 62px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 16px;
+    padding: 0 20px;
+    font-size: 18px;
+    color: var(--text);
+  }
+  .home-row.foc { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .home-row .num { width: 18px; text-align: center; font-size: 15px; color: var(--text-dim); }
+  .home-row.foc .num { color: var(--focus-muted); }
+  .home-right { flex: 1; display: flex; flex-direction: column; background: var(--bg); }
+  .sec-hdr {
+    height: 32px;
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--border);
+    padding: 0 16px;
+    display: flex; align-items: center;
+    font-size: 12px; letter-spacing: 0.06em;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .sub-row {
+    height: 54px;
+    border-bottom: 1px solid var(--border);
+    padding: 0 18px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 16px;
+    background: var(--surface);
+  }
+  .sub-row .l { display: flex; align-items: center; gap: 14px; }
+  .sub-row .k { width: 18px; text-align: center; color: var(--text-dim); font-size: 14px; }
+  .sub-row .r { color: var(--text-muted); font-size: 14px; }
+
+  /* Markdown / SSH fake backgrounds */
+  .md-bg {
+    padding: 20px 28px;
+    flex: 1;
+    display: flex; gap: 18px;
+    font-size: 17px; line-height: 1.7;
+    color: var(--text);
+  }
+  .md-ln { color: var(--text-dim); text-align: right; width: 32px; font-size: 14px; line-height: 2.05; }
+  .md-txt h2 { font-size: 24px; border-bottom: 1px solid var(--border); padding-bottom: 4px; margin-bottom: 10px; }
+  .ssh-bg {
+    padding: 16px 20px;
+    flex: 1;
+    font-size: 15px; line-height: 1.55;
+    color: var(--text);
+    white-space: pre;
+  }
+
+  /* ===== Overlay Scrim & Common Panel Primitives ===== */
+  .scrim {
+    position: absolute; inset: 0;
+    background: var(--scrim);
+    z-index: 10;
+    display: flex;
+  }
+  .panel-box {
+    background: var(--ctx-bg);
+    border: 1px solid var(--ctx-border);
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  .tab-bar {
+    height: 40px;
+    border-bottom: 1px solid var(--border-strong);
+    display: flex; align-items: stretch;
+    background: var(--panel-alt);
+    flex-shrink: 0;
+  }
+  .tab-btn {
+    padding: 0 20px;
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--text-muted);
+    border-right: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .tab-btn.active {
+    background: var(--focus-bg);
+    color: var(--focus-fg);
+    font-weight: 600;
+  }
+  .tab-spacer { flex: 1; display: flex; align-items: center; justify-content: flex-end; padding-right: 14px; font-size: 12px; color: var(--text-dim); }
+
+  .row {
+    height: 46px;
+    border-bottom: 1px solid var(--border);
+    padding: 0 16px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 15px;
+    color: var(--text);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .row:hover { background: var(--sel-bg); }
+  .row.sel { background: var(--sel-bg); }
+  .row.foc { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .row .rk { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .row .rk .sc { width: 16px; font-size: 13px; color: var(--text-dim); }
+  .row.foc .rk .sc { color: var(--focus-muted); }
+  .row .rv { font-size: 14px; color: var(--text-muted); white-space: nowrap; }
+  .row.foc .rv { color: var(--focus-muted); }
+  .row .rv.ok { color: var(--success); }
+  .row.foc .rv.ok { color: var(--focus-fg); }
+
+  .row.compact { height: 40px; font-size: 14px; padding: 0 14px; }
+  .row.info { cursor: default; height: 38px; font-size: 14px; color: var(--text-muted); }
+  .row.info:hover { background: transparent; }
+
+  .meter-wrap {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 12px;
+  }
+  .meter-track {
+    flex: 1; height: 8px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    position: relative;
+    cursor: pointer;
+  }
+  .meter-fill {
+    height: 100%;
+    background: var(--focus-bg);
+  }
+
+  /* Quick tiles (Design B & F) */
+  .tile-strip {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    border-bottom: 1px solid var(--border-strong);
+    background: var(--panel-alt);
+    flex-shrink: 0;
+  }
+  .tile {
+    padding: 10px 12px;
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+    cursor: pointer;
+  }
+  .tile:last-child { border-right: none; }
+  .tile:hover { background: var(--sel-bg); }
+  .tile.foc { background: var(--focus-bg); color: var(--focus-fg); }
+  .tile-k { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); }
+  .tile.foc .tile-k { color: var(--focus-muted); }
+  .tile-v { font-size: 15px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  .tile-bar { height: 4px; background: var(--border); width: 100%; }
+  .tile.foc .tile-bar { background: rgba(0,0,0,0.25); }
+  .tile-bar > div { height: 100%; background: var(--text); }
+  .tile.foc .tile-bar > div { background: var(--focus-fg); }
+
+  /* Design F Bento Grid */
+  .bento-wrap {
+    width: 1160px; height: 556px;
+    margin: auto;
+    background: var(--ctx-bg);
+    border: 1px solid var(--ctx-border);
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    grid-template-rows: 170px 1fr;
+  }
+  .bento-cell {
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  .bento-cell.span-r { grid-row: 1 / 3; }
+  .bento-cell.no-r { border-right: none; }
+  .bento-cell.no-b { border-bottom: none; }
+  .bento-quick {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    grid-template-rows: repeat(2, 1fr);
+    flex: 1;
+  }
+  .bq {
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+    display: flex; flex-direction: column; justify-content: space-between;
+    cursor: pointer;
+  }
+  .bq:nth-child(4n) { border-right: none; }
+  .bq:nth-child(n+5) { border-bottom: none; }
+  .bq:hover { background: var(--sel-bg); }
+  .bq.foc { background: var(--focus-bg); color: var(--focus-fg); }
+  .bq-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); }
+  .bq.foc .bq-lbl { color: var(--focus-muted); }
+  .bq-val { font-size: 16px; font-weight: 600; }
+
+  .cat-pills {
+    display: flex;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-alt);
+    flex-shrink: 0;
+    overflow-x: auto;
+  }
+  .cpill {
+    padding: 8px 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+    border-right: 1px solid var(--border);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .cpill:hover { background: var(--sel-bg); color: var(--text); }
+  .cpill.active { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+
+  /* Overview Grid Mode */
+  .overview-grid {
+    width: 1280px;
+    max-width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 18px;
+  }
+  .ov-card {
+    background: #1B1B1B;
+    border: 1px solid #303030;
+    padding: 10px;
+    cursor: pointer;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .ov-card:hover { border-color: #888; }
+  .ov-head { display: flex; justify-content: space-between; font-size: 13px; color: #DDD; }
+  .ov-head span { color: #888; font-size: 12px; }
+  .ov-thumb {
+    width: 610px; height: 343px;
+    overflow: hidden;
+    position: relative;
+    background: #000;
+  }
+  .ov-thumb > .device {
+    transform: scale(0.4765);
+    transform-origin: top left;
+    pointer-events: none;
+  }
+  .scroll-y { overflow-y: auto; flex: 1; }
+  .scroll-y::-webkit-scrollbar { width: 4px; }
+  .scroll-y::-webkit-scrollbar-thumb { background: var(--border-strong); }
+</style>
+</head>
+<body>
+
+<div class="ctrl-bar">
+  <div class="ctrl-group">
+    <span class="ctrl-label">Design</span>
+    <button class="cbtn active" data-design="A">A · 双标签浮窗</button>
+    <button class="cbtn" data-design="B">B · 顶部快控台</button>
+    <button class="cbtn" data-design="C">C · 左右命令板</button>
+    <button class="cbtn" data-design="D">D · 右侧抽屉</button>
+    <button class="cbtn" data-design="E">E · 底部指挥台</button>
+    <button class="cbtn" data-design="F">F · Bento 仪表网格</button>
+    <button class="cbtn" data-design="ALL">全部对比 (6)</button>
+  </div>
+  <div class="ctrl-group">
+    <span class="ctrl-label">场景</span>
+    <button class="cbtn active" data-ctx="home">Home (1–6)</button>
+    <button class="cbtn" data-ctx="md">Markdown 内</button>
+    <button class="cbtn" data-ctx="ssh">SSH 内</button>
+    <span class="ctrl-label" style="margin-left:8px;">主题</span>
+    <button class="cbtn active" data-theme="gray">Gray</button>
+    <button class="cbtn" data-theme="aqua">Aqua</button>
+  </div>
+</div>
+
+<div class="desc-strip" id="descStrip"></div>
+
+<div class="stage-wrap" id="stageWrap"></div>
+
+<script>
+const CATS = [
+  { key: '1', id: 'net',   name: 'Network' },
+  { key: '2', id: 'dt',    name: 'Date & Time' },
+  { key: '3', id: 'disp',  name: 'Display' },
+  { key: '4', id: 'snd',   name: 'Sound' },
+  { key: '5', id: 'usb',   name: 'USB & Periph.' },
+  { key: '6', id: 'lang',  name: 'Language' },
+  { key: '7', id: 'sd',    name: 'SD Card' },
+  { key: '8', id: 'nc',    name: 'Nextcloud' },
+  { key: '9', id: 'bt',    name: 'Bluetooth' },
+  { key: '0', id: 'about', name: 'About' },
+];
+
+const APP_MENUS = {
+  home: [],
+  md: [
+    { label: 'Save', right: 'Ctrl+S' },
+    { label: 'Markdown Render', right: 'On' },
+    { label: 'Open File', right: '' },
+    { label: 'New Markdown', right: '' },
+    { label: 'Zoom', right: '100%' },
+  ],
+  ssh: [
+    { label: 'Send Mode', right: 'Live' },
+    { label: 'Terminal', right: 'vt100' },
+    { label: 'Reconnect', right: '' },
+    { label: 'Clear Screen', right: '' },
+    { label: 'Disconnect', right: '' },
+  ],
+};
+
+const DESIGNS = {
+  A: {
+    title: '方案 A · 居中双标签浮窗 (Dual-Tab Modal)',
+    desc: '经典居中浮窗。在 App 内按 Alt+Z 默认落在 App 菜单，按 Tab 秒切 Settings 双栏；在 Home 按 Alt+Z 直接进入 Settings。',
+    keys: 'Tab 切页 · ↑↓ 移动 · ←→ 切栏 · [/] 调值 · Esc/Alt+Z 关闭',
+  },
+  B: {
+    title: '方案 B · 顶部快控台 (Top Control Deck)',
+    desc: '贴顶全宽面板：顶排 1 行 7 个高频快控方块（Wi-Fi / BT / 亮度 / 音量 / 主题 / 字体 / IME），下方直接展开 App 菜单与完整 Settings。',
+    keys: 'Tab 切快控条/下方 · ←→ 切块 · [/] 秒调 · Esc/Alt+Z 收起',
+  },
+  C: {
+    title: '方案 C · 左右分栏命令面板 (Split Command Palette)',
+    desc: '无需 Tab 切页：在 App 内左列是当前应用菜单 + 电源，右列是高频设置 + 展开全部 Settings；在 Home 直接展开 10 分类双栏。',
+    keys: '←→ 左右栏 · ↑↓ 选择 · [/] 调值 · Enter 确认/展开 · Esc 关闭',
+  },
+  D: {
+    title: '方案 D · 右侧半屏抽屉 (Right Slide Drawer)',
+    desc: '贴右侧展开（640px 宽），左侧半屏始终可见——边看文档/SSH/视频画面，边实时调亮度、主题、字体、音量或网络。',
+    keys: 'Tab 切 App/Settings · ←→ 切栏 · [/] 调值 · Esc/Alt+Z 收起',
+  },
+  E: {
+    title: '方案 E · 底部指挥台 (Bottom Console Dock)',
+    desc: '从底部键位栏上方升起（全宽 380px 高），上方半屏视野完全无遮挡，极适合视频流、UVC 和终端操作时随时拉起调参。',
+    keys: '←→ 切列 · ↑↓ 移动 · [/] 调值 · 1-0 选分类 · Esc/Alt+Z 收起',
+  },
+  F: {
+    title: '方案 F · Bento 工业仪表网格 (Braun / TE Grid)',
+    desc: '模块化解构网格：左上 App 动作、右上 2×4 硬件快控矩阵（含进度条）、下方横向分类条 + 详情列表，极具随身终端硬件感。',
+    keys: 'Tab 切区块 · ←→/↑↓ 移动 · [/] 调值 · 1-0 切分类 · Esc 关闭',
+  },
+};
+
+const state = {
+  design: 'A',
+  ctx: 'md', // default to md so App + Settings integration is immediately visible; user can switch to home
+  theme: 'gray',
+  tabA: 'settings', // 'app' | 'settings'
+  tabD: 'settings',
+  catIdx: 0,
+  itemIdx: 0,
+  colFocus: 1, // 0=cat, 1=item
+  cExpanded: false,
+  // Interactive live values
+  wifiOn: true,
+  btOn: false,
+  ntpOn: true,
+  use24h: true,
+  tzIdx: 1,
+  bright: 80,
+  sndOn: true,
+  vol: 70,
+  fontLarge: false,
+  usbcHost: false,
+  imeWubi: true,
+  sdMounted: true,
+  mdRender: true,
+};
+state.ctx = 'home';
+
+const TZS = ['UTC', 'CST (UTC+8)', 'JST (UTC+9)', 'EST (UTC-5)', 'PST (UTC-8)'];
+
+function getSettingsItems(catId) {
+  switch (catId) {
+    case 'net': return [
+      { k: 'Wi-Fi', v: state.wifiOn ? '10.0.0.12 (-42 dBm)' : 'Off', ok: state.wifiOn, adj: () => { state.wifiOn = !state.wifiOn; } },
+      { k: 'SSID', v: 'Studio_5G' },
+      { k: 'Password', v: '••••••••' },
+      { k: 'Connect', v: '' },
+      { k: 'Disconnect', v: '' },
+      { k: 'Scan', v: '' },
+      { sec: 'NETWORKS (3)' },
+      { k: 'Studio_5G', v: '-42 dBm' },
+      { k: 'Office_Guest', v: '-61 dBm' },
+      { k: 'Lab_IoT', v: '-74 dBm' },
+    ];
+    case 'dt': return [
+      { k: 'NTP', v: state.ntpOn ? 'On' : 'Off', adj: () => { state.ntpOn = !state.ntpOn; } },
+      { k: '24-Hour', v: state.use24h ? 'On' : 'Off', adj: () => { state.use24h = !state.use24h; } },
+      { k: 'Timezone', v: TZS[state.tzIdx], adj: (d) => { state.tzIdx = (state.tzIdx + d + TZS.length) % TZS.length; } },
+      { k: 'Sync Now', v: '' },
+      { k: 'Date', v: '2026-12-26' },
+      { k: 'Time', v: '10:45:23' },
+    ];
+    case 'disp': return [
+      { k: 'Theme', v: state.theme === 'gray' ? 'Gray' : 'Aqua', adj: () => { state.theme = state.theme === 'gray' ? 'aqua' : 'gray'; syncThemeBtns(); } },
+      { k: 'Font Size', v: state.fontLarge ? 'Large' : 'Normal', adj: () => { state.fontLarge = !state.fontLarge; } },
+      { k: 'Brightness', v: state.bright + '%', adj: (d) => { state.bright = Math.max(10, Math.min(100, state.bright + d * 10)); } },
+      { meter: state.bright },
+    ];
+    case 'snd': return [
+      { k: 'UI Sound', v: state.sndOn ? 'On' : 'Off', adj: () => { state.sndOn = !state.sndOn; } },
+      { k: 'Volume', v: state.vol + '%', adj: (d) => { state.vol = Math.max(0, Math.min(100, state.vol + d * 10)); } },
+      { k: 'Test', v: '' },
+      { meter: state.vol },
+      { info: true, k: 'Output', v: 'Speaker' },
+    ];
+    case 'usb': return [
+      { k: 'USB-C Mode', v: state.usbcHost ? 'OTG Host' : 'Serial/JTAG', adj: () => { state.usbcHost = !state.usbcHost; } },
+      { k: 'Reboot', v: '' },
+      { sec: 'PERIPHERALS (2)' },
+      { info: true, k: 'Tab5 Keyboard', v: 'Connected', ok: true },
+      { info: true, k: 'USB Serial', v: '1' },
+    ];
+    case 'lang': return [
+      { k: 'Language', v: 'English' },
+      { k: 'Chinese IME', v: state.imeWubi ? 'Wubi86 (五)' : 'Pinyin (拼)', adj: () => { state.imeWubi = !state.imeWubi; } },
+    ];
+    case 'sd': return [
+      { k: 'SD Card', v: state.sdMounted ? 'Mounted' : 'Unmounted', ok: state.sdMounted, adj: () => { state.sdMounted = !state.sdMounted; } },
+      { k: 'Reload Config', v: '' },
+      ...(state.sdMounted ? [
+        { info: true, k: 'Used', v: '4820 / 30512 MB (16%)' },
+        { meter: 16 },
+      ] : []),
+    ];
+    case 'nc': return [
+      { k: 'Server', v: 'https://cloud.home.lan' },
+      { k: 'Username', v: 'n' },
+      { k: 'Password', v: '••••••••' },
+      { k: 'Folder', v: '/Gadget3000' },
+      { k: 'Test', v: '' },
+      { k: 'Sync', v: 'Synced', ok: true },
+    ];
+    case 'bt': return [
+      { k: 'Bluetooth', v: state.btOn ? 'BT580' : 'Off', ok: state.btOn, adj: () => { state.btOn = !state.btOn; } },
+      { k: 'Scan', v: '' },
+      { k: 'Disconnect', v: '' },
+      { sec: 'DEVICES (2)' },
+      { k: 'BT580 [UART]', v: '-62 dBm' },
+      { k: 'HM-10 [UART]', v: '-78 dBm' },
+    ];
+    case 'about': return [
+      { k: 'Tab5Launcher', v: '' },
+      { k: 'Reboot', v: '' },
+      { info: true, k: 'Version', v: '0.1.0' },
+      { info: true, k: 'Memory', v: 'PSRAM 19061 KB / SRAM 180 KB' },
+      { info: true, k: 'Power', v: '4.12 V (94%)' },
+      { info: true, k: 'Uptime', v: '01:24:09' },
+    ];
+  }
+}
+
+function renderBgScreen(ctx) {
+  if (ctx === 'home') {
+    const apps = [
+      ['1', 'Markdown & Tables', true],
+      ['2', 'Serial Console', false],
+      ['3', 'Secure Shell', false],
+      ['4', 'UVC Capture', false],
+      ['5', 'File Manager', false],
+      ['6', 'Media Streaming', false],
+    ];
+    return `
+      <div class="bg-screen">
+        <div class="home-left">
+          ${apps.map(([n, t, f]) => `<div class="home-row ${f ? 'foc' : ''}"><span class="num mono">${n}</span><span>${t}</span></div>`).join('')}
+        </div>
+        <div class="home-right">
+          <div class="sec-hdr">RECENT</div>
+          <div class="sub-row"><div class="l"><span class="k mono">q</span><span>20261226_001.md</span></div></div>
+          <div class="sub-row"><div class="l"><span class="k mono">w</span><span>deploy_notes.md</span></div></div>
+          <div class="sub-row"><div class="l"><span class="k mono">e</span><span>hardware_bom.csv</span></div></div>
+          <div class="sec-hdr">FILE</div>
+          <div class="sub-row"><div class="l"><span class="k mono">1</span><span>New Table</span></div></div>
+          <div class="sub-row"><div class="l"><span class="k mono">2</span><span>New Markdown</span></div></div>
+          <div class="sub-row"><div class="l"><span class="k mono">3</span><span>Open File</span></div></div>
+        </div>
+      </div>`;
+  }
+  if (ctx === 'md') {
+    return `
+      <div class="bg-screen">
+        <div class="md-bg">
+          <div class="md-ln mono">1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9</div>
+          <div class="md-txt">
+            <h2>Gadget3000 Field Notes</h2>
+            <p>Testing Tab5 keyboard workflow &amp; Alt+Z quick settings overlay.</p>
+            <p style="margin-top:8px;color:var(--text-muted)">- H.264 stream pacing locked to 1.0x real-time (14-15 FPS)</p>
+            <p style="color:var(--text-muted)">- SSH Ed25519 + VT100 + CJK 1:2 monospace alignment</p>
+            <p style="color:var(--text-muted)">- Settings integrated directly into Alt+Z overlay</p>
+          </div>
+        </div>
+      </div>`;
+  }
+  return `
+    <div class="bg-screen">
+      <div class="ssh-bg mono">Connected to 10.0.0.12:2222 (curve25519-sha256 / ssh-ed25519 / chacha20-poly1305)
+┌─ Chats ──────────────────┐┌─ #hardware-lab ────────────────────────────────────┐
+│ &gt; #hardware-lab          ││ 10:41 alex: Tab5 H.264 smoothness looks awesome!   │
+│   #firmware-dev          ││ 10:42 n:    正在调试 Alt+Z 面板设计                │
+│   @buildbot              ││ 10:44 alex: 试试右侧抽屉或者顶部快控条              │
+│                          ││                                                    │
+│                          ││                                                    │
+└──────────────────────────┘└────────────────────────────────────────────────────┘
+&gt; _</div>
+    </div>`;
+}
+
+function renderSettingsListHTML(catId, compact, activeFocus) {
+  const items = getSettingsItems(catId);
+  let selectableIdx = 0;
+  return items.map((it) => {
+    if (it.sec) return `<div class="sec-hdr">${it.sec}</div>`;
+    if (it.meter !== undefined) {
+      return `<div class="meter-wrap"><div class="meter-track"><div class="meter-fill" style="width:${it.meter}%"></div></div></div>`;
+    }
+    if (it.info) {
+      return `<div class="row info"><span>${it.k}</span><span class="rv mono ${it.ok ? 'ok' : ''}">${it.v}</span></div>`;
+    }
+    const myIdx = selectableIdx++;
+    const isFoc = activeFocus && myIdx === state.itemIdx;
+    return `<div class="row ${compact ? 'compact' : ''} ${isFoc ? 'foc' : ''}" data-item="${myIdx}">
+      <div class="rk"><span>${it.k}</span></div>
+      ${it.v ? `<span class="rv mono ${it.ok ? 'ok' : ''}">${it.v}</span>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function renderCatListHTML(compact, focCol0) {
+  return CATS.map((c, i) => {
+    const isCur = i === state.catIdx;
+    const cls = isCur ? (focCol0 ? 'foc' : 'sel') : '';
+    return `<div class="row ${compact ? 'compact' : ''} ${cls}" data-cat="${i}">
+      <div class="rk"><span class="sc mono">${c.key}</span><span>${c.name}</span></div>
+    </div>`;
+  }).join('');
+}
+
+function renderAppMenuHTML(ctx, compact, foc) {
+  const items = APP_MENUS[ctx] || [];
+  return items.map((it, i) => `
+    <div class="row ${compact ? 'compact' : ''} ${foc && i === 0 ? 'foc' : ''}">
+      <div class="rk"><span>${it.label}</span></div>
+      ${it.right ? `<span class="rv mono">${it.right}</span>` : ''}
+    </div>`).join('');
+}
+
+/* ===== 6 PANEL RENDERERS ===== */
+function renderPanelA(ctx) {
+  const inApp = ctx !== 'home';
+  const showApp = inApp && state.tabA === 'app';
+  const appLabel = ctx === 'md' ? 'Markdown' : (ctx === 'ssh' ? 'SSH' : 'App');
+  return `
+    <div class="scrim" style="align-items:center;justify-content:center;">
+      <div class="panel-box" style="width:900px;height:520px;">
+        <div class="tab-bar">
+          ${inApp ? `<div class="tab-btn ${showApp ? 'active' : ''}" data-taba="app">${appLabel}</div>` : ''}
+          <div class="tab-btn ${!showApp ? 'active' : ''}" data-taba="settings">Settings</div>
+          <div class="tab-spacer mono">${inApp ? 'Tab Switch · ' : ''}Esc Close</div>
+        </div>
+        ${showApp ? `
+          <div class="scroll-y">${renderAppMenuHTML(ctx, false, true)}</div>
+        ` : `
+          <div style="display:flex;flex:1;overflow:hidden;">
+            <div class="scroll-y" style="width:230px;flex:none;border-right:1px solid var(--border);background:var(--surface);">
+              ${renderCatListHTML(true, state.colFocus === 0)}
+            </div>
+            <div class="scroll-y" style="flex:1;background:var(--ctx-bg);">
+              ${renderSettingsListHTML(CATS[state.catIdx].id, false, state.colFocus === 1)}
+            </div>
+          </div>
+        `}
+      </div>
+    </div>`;
+}
+
+function renderPanelB(ctx) {
+  const inApp = ctx !== 'home';
+  const appLabel = ctx === 'md' ? 'MARKDOWN' : 'SSH';
+  const tiles = [
+    { k: 'Wi-Fi', v: state.wifiOn ? 'On' : 'Off', bar: state.wifiOn ? 100 : 0, act: 'wifi' },
+    { k: 'BT', v: state.btOn ? 'On' : 'Off', bar: state.btOn ? 100 : 0, act: 'bt' },
+    { k: 'Bright', v: state.bright + '%', bar: state.bright, foc: true, act: 'bright' },
+    { k: 'Volume', v: state.vol + '%', bar: state.vol, act: 'vol' },
+    { k: 'Theme', v: state.theme === 'gray' ? 'Gray' : 'Aqua', act: 'theme' },
+    { k: 'Font', v: state.fontLarge ? 'Large' : 'Normal', act: 'font' },
+    { k: 'IME', v: state.imeWubi ? '五' : '拼', act: 'ime' },
+  ];
+  return `
+    <div class="scrim" style="align-items:flex-start;justify-content:center;">
+      <div class="panel-box" style="width:1280px;height:492px;border-left:none;border-right:none;border-top:none;">
+        <div class="tile-strip">
+          ${tiles.map(t => `
+            <div class="tile ${t.foc ? 'foc' : ''}" data-qact="${t.act}">
+              <div class="tile-k mono">${t.k}</div>
+              <div class="tile-v mono"><span>${t.v}</span></div>
+              ${t.bar !== undefined ? `<div class="tile-bar"><div style="width:${t.bar}%"></div></div>` : '<div style="height:4px"></div>'}
+            </div>`).join('')}
+        </div>
+        <div style="display:flex;flex:1;overflow:hidden;">
+          ${inApp ? `
+            <div style="width:290px;border-right:1px solid var(--border);display:flex;flex-direction:column;">
+              <div class="sec-hdr">${appLabel}</div>
+              <div class="scroll-y">${renderAppMenuHTML(ctx, true, false)}</div>
+            </div>` : ''}
+          <div style="width:230px;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--surface);">
+            <div class="sec-hdr">SETTINGS</div>
+            <div class="scroll-y">${renderCatListHTML(true, state.colFocus === 0)}</div>
+          </div>
+          <div style="flex:1;display:flex;flex-direction:column;">
+            <div class="sec-hdr">${CATS[state.catIdx].name.toUpperCase()}</div>
+            <div class="scroll-y">${renderSettingsListHTML(CATS[state.catIdx].id, true, state.colFocus === 1)}</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderPanelC(ctx) {
+  const inApp = ctx !== 'home';
+  const showFull = !inApp || state.cExpanded;
+  const appLabel = ctx === 'md' ? 'MARKDOWN' : 'SECURE SHELL';
+  return `
+    <div class="scrim" style="align-items:center;justify-content:center;">
+      <div class="panel-box" style="width:1000px;height:500px;flex-direction:row;">
+        ${!showFull ? `
+          <div style="width:360px;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--surface);">
+            <div class="sec-hdr">${appLabel}</div>
+            <div class="scroll-y">${renderAppMenuHTML(ctx, false, true)}</div>
+            <div class="sec-hdr">POWER</div>
+            <div class="row compact"><div class="rk"><span>Tab5Launcher</span></div></div>
+            <div class="row compact"><div class="rk"><span>Reboot</span></div></div>
+          </div>
+          <div style="flex:1;display:flex;flex-direction:column;">
+            <div class="sec-hdr">QUICK SETTINGS</div>
+            <div class="scroll-y">
+              <div class="row" data-qact="wifi"><div class="rk"><span>Wi-Fi</span></div><span class="rv mono ok">${state.wifiOn ? '10.0.0.12 (-42 dBm)' : 'Off'}</span></div>
+              <div class="row" data-qact="bt"><div class="rk"><span>Bluetooth</span></div><span class="rv mono">${state.btOn ? 'BT580' : 'Off'}</span></div>
+              <div class="row" data-qact="bright"><div class="rk"><span>Brightness</span></div><span class="rv mono">${state.bright}%</span></div>
+              <div class="row" data-qact="vol"><div class="rk"><span>Volume</span></div><span class="rv mono">${state.vol}%</span></div>
+              <div class="row" data-qact="theme"><div class="rk"><span>Theme</span></div><span class="rv mono">${state.theme === 'gray' ? 'Gray' : 'Aqua'}</span></div>
+              <div class="row" data-qact="font"><div class="rk"><span>Font Size</span></div><span class="rv mono">${state.fontLarge ? 'Large' : 'Normal'}</span></div>
+              <div class="row" data-cexpand="1" style="border-top:1px solid var(--border-strong);"><div class="rk"><span>All Settings</span></div><span class="rv mono">→</span></div>
+            </div>
+          </div>
+        ` : `
+          <div style="width:240px;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--surface);">
+            <div class="sec-hdr" style="justify-content:space-between;">
+              <span>SETTINGS</span>
+              ${inApp ? `<span class="mono" style="cursor:pointer" data-cexpand="0">← Back</span>` : ''}
+            </div>
+            <div class="scroll-y">${renderCatListHTML(true, state.colFocus === 0)}</div>
+          </div>
+          <div style="flex:1;display:flex;flex-direction:column;">
+            <div class="scroll-y">${renderSettingsListHTML(CATS[state.catIdx].id, false, state.colFocus === 1)}</div>
+          </div>
+        `}
+      </div>
+    </div>`;
+}
+
+function renderPanelD(ctx) {
+  const inApp = ctx !== 'home';
+  const showApp = inApp && state.tabD === 'app';
+  const appLabel = ctx === 'md' ? 'Markdown' : 'SSH';
+  return `
+    <div class="scrim" style="justify-content:flex-end;background:rgba(0,0,0,0.35);">
+      <div class="panel-box" style="width:650px;height:100%;border-top:none;border-bottom:none;border-right:none;">
+        <div class="tab-bar">
+          ${inApp ? `<div class="tab-btn ${showApp ? 'active' : ''}" data-tabd="app">${appLabel}</div>` : ''}
+          <div class="tab-btn ${!showApp ? 'active' : ''}" data-tabd="settings">Settings</div>
+          <div class="tab-spacer mono">Esc</div>
+        </div>
+        ${showApp ? `
+          <div class="scroll-y">${renderAppMenuHTML(ctx, false, true)}</div>
+        ` : `
+          <div style="display:flex;flex:1;overflow:hidden;">
+            <div class="scroll-y" style="width:205px;flex:none;border-right:1px solid var(--border);background:var(--surface);">
+              ${renderCatListHTML(true, state.colFocus === 0)}
+            </div>
+            <div class="scroll-y" style="flex:1;">
+              ${renderSettingsListHTML(CATS[state.catIdx].id, false, state.colFocus === 1)}
+            </div>
+          </div>
+        `}
+      </div>
+    </div>`;
+}
+
+function renderPanelE(ctx) {
+  const inApp = ctx !== 'home';
+  const appLabel = ctx === 'md' ? 'MARKDOWN' : 'SSH';
+  return `
+    <div class="scrim" style="align-items:flex-end;background:rgba(0,0,0,0.40);">
+      <div class="panel-box" style="width:1280px;height:376px;border-left:none;border-right:none;border-bottom:none;flex-direction:row;">
+        ${inApp ? `
+          <div style="width:280px;border-right:1px solid var(--border);display:flex;flex-direction:column;">
+            <div class="sec-hdr">${appLabel}</div>
+            <div class="scroll-y">${renderAppMenuHTML(ctx, true, false)}</div>
+          </div>` : ''}
+        <div style="width:240px;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--surface);">
+          <div class="sec-hdr">SETTINGS</div>
+          <div class="scroll-y">${renderCatListHTML(true, state.colFocus === 0)}</div>
+        </div>
+        <div style="flex:1;display:flex;flex-direction:column;">
+          <div class="sec-hdr">${CATS[state.catIdx].name.toUpperCase()}</div>
+          <div class="scroll-y">${renderSettingsListHTML(CATS[state.catIdx].id, true, state.colFocus === 1)}</div>
+        </div>
+        <div style="width:250px;border-left:1px solid var(--border);display:flex;flex-direction:column;background:var(--panel-alt);">
+          <div class="sec-hdr">QUICK</div>
+          <div class="row compact" data-qact="bright"><span>Brightness</span><span class="rv mono">${state.bright}%</span></div>
+          <div class="row compact" data-qact="vol"><span>Volume</span><span class="rv mono">${state.vol}%</span></div>
+          <div class="row compact" data-qact="theme"><span>Theme</span><span class="rv mono">${state.theme === 'gray' ? 'Gray' : 'Aqua'}</span></div>
+          <div class="row compact" data-qact="font"><span>Font</span><span class="rv mono">${state.fontLarge ? 'Large' : 'Normal'}</span></div>
+          <div class="row compact" data-qact="ime"><span>IME</span><span class="rv mono">${state.imeWubi ? '五' : '拼'}</span></div>
+          <div class="row compact"><span>Tab5Launcher</span></div>
+          <div class="row compact"><span>Reboot</span></div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderPanelF(ctx) {
+  const inApp = ctx !== 'home';
+  const appLabel = ctx === 'md' ? 'MARKDOWN' : (ctx === 'ssh' ? 'SSH' : 'HOME');
+  const qcells = [
+    { l: 'Wi-Fi', v: state.wifiOn ? '10.0.0.12' : 'Off', act: 'wifi', ok: state.wifiOn },
+    { l: 'Bluetooth', v: state.btOn ? 'BT580' : 'Off', act: 'bt' },
+    { l: 'Brightness', v: state.bright + '%', act: 'bright', foc: true },
+    { l: 'Volume', v: state.vol + '%', act: 'vol' },
+    { l: 'Theme', v: state.theme === 'gray' ? 'Gray' : 'Aqua', act: 'theme' },
+    { l: 'Font', v: state.fontLarge ? 'Large' : 'Normal', act: 'font' },
+    { l: 'IME', v: state.imeWubi ? 'Wubi86 (五)' : 'Pinyin (拼)', act: 'ime' },
+    { l: 'SD Card', v: state.sdMounted ? 'Mounted' : 'Unmounted', act: 'sd', ok: state.sdMounted },
+  ];
+  return `
+    <div class="scrim" style="align-items:center;justify-content:center;">
+      <div class="bento-wrap">
+        <div class="bento-cell span-r no-b" style="background:var(--surface);">
+          <div class="sec-hdr">${appLabel}</div>
+          <div class="scroll-y">
+            ${inApp ? renderAppMenuHTML(ctx, false, false) : `
+              <div class="row"><div class="rk"><span>Tab5Launcher</span></div></div>
+              <div class="row"><div class="rk"><span>Reload SD Config</span></div></div>
+              <div class="row"><div class="rk"><span>Sync Nextcloud</span></div><span class="rv mono ok">Synced</span></div>
+              <div class="row"><div class="rk"><span>Sync NTP</span></div></div>
+              <div class="row"><div class="rk"><span>Reboot</span></div></div>
+            `}
+          </div>
+          <div style="border-top:1px solid var(--border);padding:12px 16px;font-size:12px;color:var(--text-muted);" class="mono">
+            PSRAM 19.0 MB · BAT 94% · 01:24
+          </div>
+        </div>
+        <div class="bento-cell no-r">
+          <div class="bento-quick">
+            ${qcells.map(q => `
+              <div class="bq ${q.foc ? 'foc' : ''}" data-qact="${q.act}">
+                <div class="bq-lbl mono">${q.l}</div>
+                <div class="bq-val mono" style="${q.ok && !q.foc ? 'color:var(--success)' : ''}">${q.v}</div>
+              </div>`).join('')}
+          </div>
+        </div>
+        <div class="bento-cell no-r no-b">
+          <div class="cat-pills">
+            ${CATS.map((c, i) => `<div class="cpill mono ${i === state.catIdx ? 'active' : ''}" data-cat="${i}">${c.key} ${c.name}</div>`).join('')}
+          </div>
+          <div class="scroll-y">
+            ${renderSettingsListHTML(CATS[state.catIdx].id, true, true)}
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderDeviceHTML(designId, ctx) {
+  let panel = '';
+  if (designId === 'A') panel = renderPanelA(ctx);
+  else if (designId === 'B') panel = renderPanelB(ctx);
+  else if (designId === 'C') panel = renderPanelC(ctx);
+  else if (designId === 'D') panel = renderPanelD(ctx);
+  else if (designId === 'E') panel = renderPanelE(ctx);
+  else if (designId === 'F') panel = renderPanelF(ctx);
+
+  const appTitle = ctx === 'md' ? 'Markdown' : (ctx === 'ssh' ? 'Secure Shell' : '');
+  return `
+    <div class="device ${state.theme === 'aqua' ? 'theme-aqua' : ''}">
+      <div class="g3k-topbar">
+        <div class="tb-left mono">
+          <span>GADGET3000</span>
+          ${appTitle ? `<span class="tb-dim">/</span><span class="tb-app">${appTitle}</span>` : ''}
+        </div>
+        <div class="tb-clock mono">10:45</div>
+        <div class="tb-right mono">
+          <span class="ime-badge">${state.imeWubi ? '五' : '拼'}</span>
+          <span class="tb-dim">USB</span>
+          <span class="${state.btOn ? '' : 'tb-dim'}">BT</span>
+          <span class="${state.wifiOn ? '' : 'tb-dim'}">WiFi</span>
+          <span>94%</span>
+        </div>
+      </div>
+      <div class="g3k-content">
+        ${renderBgScreen(ctx)}
+        ${panel}
+      </div>
+      <div class="g3k-keybar">
+        <div class="hints">
+          <div class="hint"><span class="keycap mono">↑↓</span><span>Select</span></div>
+          <div class="hint"><span class="keycap mono">←→</span><span>Pane</span></div>
+          <div class="hint"><span class="keycap mono">[ ]</span><span>Adjust</span></div>
+          <div class="hint"><span class="keycap mono">Enter</span><span>Confirm</span></div>
+          <div class="hint"><span class="keycap mono">Esc</span><span>Close</span></div>
+        </div>
+        <div class="kb-right mono">${ctx === 'md' ? 'Ln 4, Col 12' : ''}</div>
+      </div>
+    </div>`;
+}
+
+function bindPanelEvents(root) {
+  root.querySelectorAll('[data-cat]').forEach(el => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.catIdx = parseInt(el.dataset.cat, 10);
+      state.itemIdx = 0;
+      state.colFocus = 1;
+      render();
+    });
+  });
+  root.querySelectorAll('[data-item]').forEach(el => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = parseInt(el.dataset.item, 10);
+      state.itemIdx = idx;
+      state.colFocus = 1;
+      const items = getSettingsItems(CATS[state.catIdx].id).filter(x => !x.sec && x.meter === undefined && !x.info);
+      if (items[idx] && items[idx].adj) items[idx].adj(1);
+      render();
+    });
+  });
+  root.querySelectorAll('[data-taba]').forEach(el => {
+    el.addEventListener('click', () => { state.tabA = el.dataset.taba; render(); });
+  });
+  root.querySelectorAll('[data-tabd]').forEach(el => {
+    el.addEventListener('click', () => { state.tabD = el.dataset.tabd; render(); });
+  });
+  root.querySelectorAll('[data-cexpand]').forEach(el => {
+    el.addEventListener('click', () => { state.cExpanded = el.dataset.cexpand === '1'; render(); });
+  });
+  root.querySelectorAll('[data-qact]').forEach(el => {
+    el.addEventListener('click', () => {
+      const a = el.dataset.qact;
+      if (a === 'wifi') state.wifiOn = !state.wifiOn;
+      else if (a === 'bt') state.btOn = !state.btOn;
+      else if (a === 'bright') state.bright = state.bright >= 100 ? 20 : state.bright + 10;
+      else if (a === 'vol') state.vol = state.vol >= 100 ? 0 : state.vol + 10;
+      else if (a === 'theme') { state.theme = state.theme === 'gray' ? 'aqua' : 'gray'; syncThemeBtns(); }
+      else if (a === 'font') state.fontLarge = !state.fontLarge;
+      else if (a === 'ime') state.imeWubi = !state.imeWubi;
+      else if (a === 'sd') state.sdMounted = !state.sdMounted;
+      render();
+    });
+  });
+}
+
+function syncThemeBtns() {
+  document.querySelectorAll('[data-theme]').forEach(b => b.classList.toggle('active', b.dataset.theme === state.theme));
+}
+
+function render() {
+  const wrap = document.getElementById('stageWrap');
+  const desc = document.getElementById('descStrip');
+
+  if (state.design === 'ALL') {
+    desc.innerHTML = `<div><strong>全部 6 套 Alt+Z 面板对比</strong> — 点击任意一张预览图即可放大并交互体验</div><div class="desc-keys mono">点击切换方案</div>`;
+    wrap.innerHTML = `<div class="overview-grid">
+      ${['A','B','C','D','E','F'].map(id => `
+        <div class="ov-card" data-pick="${id}">
+          <div class="ov-head"><strong>${DESIGNS[id].title}</strong><span>点击放大</span></div>
+          <div class="ov-thumb">${renderDeviceHTML(id, state.ctx)}</div>
+        </div>`).join('')}
+    </div>`;
+    wrap.querySelectorAll('[data-pick]').forEach(c => {
+      c.addEventListener('click', () => {
+        state.design = c.dataset.pick;
+        document.querySelectorAll('[data-design]').forEach(b => b.classList.toggle('active', b.dataset.design === state.design));
+        render();
+      });
+    });
+    return;
+  }
+
+  const info = DESIGNS[state.design];
+  desc.innerHTML = `<div><strong>${info.title}</strong> — ${info.desc}</div><div class="desc-keys mono">${info.keys}</div>`;
+  wrap.innerHTML = renderDeviceHTML(state.design, state.ctx);
+  bindPanelEvents(wrap);
+}
+
+/* Host toolbar bindings */
+document.querySelectorAll('[data-design]').forEach(b => {
+  b.addEventListener('click', () => {
+    state.design = b.dataset.design;
+    document.querySelectorAll('[data-design]').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  });
+});
+document.querySelectorAll('[data-ctx]').forEach(b => {
+  b.addEventListener('click', () => {
+    state.ctx = b.dataset.ctx;
+    document.querySelectorAll('[data-ctx]').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  });
+});
+document.querySelectorAll('[data-theme]').forEach(b => {
+  b.addEventListener('click', () => {
+    state.theme = b.dataset.theme;
+    syncThemeBtns();
+    render();
+  });
+});
+
+/* Keyboard testing right in browser! */
+window.addEventListener('keydown', (e) => {
+  if (state.design === 'ALL') return;
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    if (state.design === 'A') state.tabA = state.tabA === 'app' ? 'settings' : 'app';
+    else if (state.design === 'D') state.tabD = state.tabD === 'app' ? 'settings' : 'app';
+    else state.colFocus = state.colFocus === 0 ? 1 : 0;
+    render();
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (state.colFocus === 0) { state.catIdx = (state.catIdx + 1) % CATS.length; state.itemIdx = 0; }
+    else {
+      const n = getSettingsItems(CATS[state.catIdx].id).filter(x => !x.sec && x.meter === undefined && !x.info).length;
+      if (n > 0) state.itemIdx = (state.itemIdx + 1) % n;
+    }
+    render();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (state.colFocus === 0) { state.catIdx = (state.catIdx - 1 + CATS.length) % CATS.length; state.itemIdx = 0; }
+    else {
+      const n = getSettingsItems(CATS[state.catIdx].id).filter(x => !x.sec && x.meter === undefined && !x.info).length;
+      if (n > 0) state.itemIdx = (state.itemIdx - 1 + n) % n;
+    }
+    render();
+  } else if (e.key === 'ArrowLeft') {
+    state.colFocus = 0; render();
+  } else if (e.key === 'ArrowRight') {
+    state.colFocus = 1; render();
+  } else if (e.key === '[' || e.key === ']') {
+    const items = getSettingsItems(CATS[state.catIdx].id).filter(x => !x.sec && x.meter === undefined && !x.info);
+    if (items[state.itemIdx] && items[state.itemIdx].adj) {
+      items[state.itemIdx].adj(e.key === ']' ? 1 : -1);
+      render();
+    }
+  } else if (/^[0-9]$/.test(e.key)) {
+    const idx = e.key === '0' ? 9 : parseInt(e.key, 10) - 1;
+    state.catIdx = idx; state.itemIdx = 0; state.colFocus = 1;
+    render();
+  }
+});
+
+render();
+</script>
+</body>
+</html>

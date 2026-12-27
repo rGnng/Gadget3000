@@ -175,6 +175,23 @@ esp_err_t g3k_sd_config_load(void)
         copy_json_str(rem, "mac",  s->settings.remote_ble_mac, sizeof(s->settings.remote_ble_mac));
         s->settings.remote_ble_atype = (uint8_t)get_json_int(rem, "addr_type", s->settings.remote_ble_atype);
         copy_json_str(rem, "name", s->settings.remote_ble_name, sizeof(s->settings.remote_ble_name));
+        s->settings.remote_hid_bat_val_h  = (uint16_t)get_json_int(rem, "bat_val_h",  0);
+        s->settings.remote_hid_bat_cccd_h = (uint16_t)get_json_int(rem, "bat_cccd_h", 0);
+        const cJSON *reps = cJSON_GetObjectItemCaseSensitive(rem, "hid_reports");
+        if (cJSON_IsArray(reps)) {
+            s->settings.remote_hid_rep_cnt = 0;
+            const cJSON *ri = NULL;
+            cJSON_ArrayForEach(ri, reps) {
+                if (!cJSON_IsObject(ri) || s->settings.remote_hid_rep_cnt >= 8) break;
+                uint16_t vh = (uint16_t)get_json_int(ri, "val", 0);
+                if (vh == 0) continue;
+                uint8_t idx = s->settings.remote_hid_rep_cnt++;
+                s->settings.remote_hid_reps[idx].val_handle  = vh;
+                s->settings.remote_hid_reps[idx].cccd_handle = (uint16_t)get_json_int(ri, "cccd", 0);
+                s->settings.remote_hid_reps[idx].report_id   = (uint8_t)get_json_int(ri, "id", 0);
+                s->settings.remote_hid_reps[idx].report_type = (uint8_t)get_json_int(ri, "type", 1);
+            }
+        }
     }
 
     const cJSON *ssh_cfg = cJSON_GetObjectItemCaseSensitive(root, "ssh_settings");
@@ -315,6 +332,23 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddStringToObject(rem, "mac", snap->settings.remote_ble_mac);
     cJSON_AddNumberToObject(rem, "addr_type", snap->settings.remote_ble_atype);
     cJSON_AddStringToObject(rem, "name", snap->settings.remote_ble_name);
+    if (snap->settings.remote_hid_bat_val_h) {
+        cJSON_AddNumberToObject(rem, "bat_val_h", snap->settings.remote_hid_bat_val_h);
+    }
+    if (snap->settings.remote_hid_bat_cccd_h) {
+        cJSON_AddNumberToObject(rem, "bat_cccd_h", snap->settings.remote_hid_bat_cccd_h);
+    }
+    if (snap->settings.remote_hid_rep_cnt > 0) {
+        cJSON *reps = cJSON_AddArrayToObject(rem, "hid_reports");
+        for (uint8_t i = 0; i < snap->settings.remote_hid_rep_cnt && i < 8; i++) {
+            cJSON *ri = cJSON_CreateObject();
+            cJSON_AddNumberToObject(ri, "val",  snap->settings.remote_hid_reps[i].val_handle);
+            cJSON_AddNumberToObject(ri, "cccd", snap->settings.remote_hid_reps[i].cccd_handle);
+            cJSON_AddNumberToObject(ri, "id",   snap->settings.remote_hid_reps[i].report_id);
+            cJSON_AddNumberToObject(ri, "type", snap->settings.remote_hid_reps[i].report_type);
+            cJSON_AddItemToArray(reps, ri);
+        }
+    }
 
     cJSON *ssh_cfg = cJSON_AddObjectToObject(root, "ssh_settings");
     cJSON_AddNumberToObject(ssh_cfg, "default_port", snap->settings.ssh_default_port);

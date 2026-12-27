@@ -1,0 +1,2143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gadget3000 — Current UI Prototype (1280×720)</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('/assets/fonts/Inter-Regular.ttf') format('truetype');
+    font-weight: 400;
+    font-style: normal;
+  }
+  @font-face {
+    font-family: 'Inter';
+    src: url('/assets/fonts/Inter-SemiBold.ttf') format('truetype');
+    font-weight: 600;
+    font-style: normal;
+  }
+  @font-face {
+    font-family: 'JetBrainsMono';
+    src: url('/assets/fonts/JetBrainsMono-Regular.ttf') format('truetype');
+    font-weight: 400;
+    font-style: normal;
+  }
+
+  /* =====================================================================
+     Gadget3000 strict square geometry & high-contrast monochrome UI
+     Matches firmware v0.1.0 (1280x720, 44px status bar, 34px keybar)
+     ===================================================================== */
+  :root {
+    --bg: #000000;
+    --surface: #000000;
+    --panel: #000000;
+    --panel-alt: #101010;
+    --bar-bg: #000000;
+    --bar-fg: #bebebe;
+    --bar-muted: #9a9a9a;
+    --border: #222222;
+    --border-strong: #444444;
+    --text: #bebebe;
+    --muted: #7a7a7a;
+    --dim: #4c4c4c;
+    --sel-bg: #1a1a1a;
+    --focus-bg: #888888;
+    --focus-fg: #000000;
+    --focus-muted: #242424;
+    --accent: #c89e5a;
+    --ok: #78a842;
+    --warn: #c89e5a;
+    --err: #c45c64;
+    --ctx-bg: #080808;
+    --ctx-border: #444444;
+    --scrim: rgba(0, 0, 0, 0.72);
+    --f-delta: 0px;
+  }
+
+  [data-theme="aqua"] {
+    --bg: #e8edf3;
+    --surface: #f7fafd;
+    --panel: #f4f7fb;
+    --panel-alt: #e5ecf4;
+    --bar-bg: #23598f;
+    --bar-fg: #ffffff;
+    --bar-muted: rgba(255, 255, 255, 0.86);
+    --border: #a1b3c8;
+    --border-strong: #6b85a3;
+    --text: #172d45;
+    --muted: #465970;
+    --dim: #7f93aa;
+    --sel-bg: #d6e0ec;
+    --focus-bg: #1768bb;
+    --focus-fg: #ffffff;
+    --focus-muted: #cce0f5;
+    --accent: #075fbe;
+    --ok: #236d43;
+    --warn: #865310;
+    --err: #af3043;
+    --ctx-bg: #edf3fa;
+    --ctx-border: #8ba3be;
+    --scrim: rgba(23, 45, 69, 0.45);
+  }
+
+  * {
+    box-sizing: border-box;
+    border-radius: 0 !important;
+    user-select: none;
+  }
+
+  body {
+    margin: 0;
+    background: #060608;
+    color: #999;
+    font-family: 'Inter', -apple-system, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    gap: 10px;
+  }
+
+  /* Host preview controls (outside Tab5 1280x720 bezel) */
+  .host-bar {
+    width: 1280px;
+    max-width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: #888;
+    font-family: 'JetBrainsMono', monospace;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .host-bar .group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .host-bar button {
+    background: #141414;
+    color: #ccc;
+    border: 1px solid #333;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-family: 'JetBrainsMono', monospace;
+    cursor: pointer;
+  }
+  .host-bar button:hover { border-color: #666; color: #fff; }
+  .host-bar button.active { background: #2a2a2a; color: #fff; border-color: #888; }
+
+  /* Exact 1280x720 M5Stack Tab5 Display Frame */
+  .bezel {
+    border: 1px solid #2c2c2c;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.85);
+    width: 1280px;
+    height: 720px;
+    overflow: hidden;
+    position: relative;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    transform-origin: top center;
+    transition: filter 180ms ease;
+  }
+  .bezel.dimmed {
+    filter: grayscale(1) brightness(0.38);
+  }
+
+  /* ==================== TOP STATUS BAR (44px) ==================== */
+  .statusbar {
+    height: 44px;
+    flex: 0 0 44px;
+    background: var(--bar-bg);
+    color: var(--bar-fg);
+    border-bottom: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    padding: 0 16px;
+    font-size: calc(15px + var(--f-delta));
+    z-index: 30;
+  }
+  .sb-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .sb-left .back-hit {
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .crumb-dim { color: var(--muted); font-weight: 400; }
+  [data-theme="aqua"] .crumb-dim { color: rgba(255,255,255,0.65); }
+
+  .sb-center {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    font-size: calc(16px + var(--f-delta));
+    color: var(--bar-muted);
+  }
+
+  /* Right status icon cluster — matches clock color, V2 pixel-balanced icons */
+  .sb-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 14px;
+    font-variant-numeric: tabular-nums;
+    color: var(--bar-muted);
+  }
+  .sb-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: calc(14px + var(--f-delta));
+    color: var(--bar-muted);
+  }
+  .sb-item.clickable { cursor: pointer; padding: 2px 4px; }
+  .sb-item.clickable:hover { opacity: 0.85; }
+  .sb-icon { width: 20px; height: 20px; display: inline-block; flex-shrink: 0; }
+  .sb-ime {
+    width: 24px;
+    height: 20px;
+    border: 1.5px solid currentColor;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'Inter', sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .sb-plus {
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 13px;
+    font-weight: 600;
+    margin-left: -3px;
+  }
+  .st-dim { opacity: 0.34; }
+  .st-err { color: var(--err) !important; opacity: 1; }
+  .st-low { color: var(--err) !important; opacity: 1; }
+  .st-ok  { color: var(--ok); }
+
+  @keyframes ios5spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  .ios5-spinner {
+    animation: ios5spin 1s steps(12, end) infinite;
+  }
+
+  /* ==================== MAIN CONTENT AREA (642px) ==================== */
+  .main {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    background: var(--bg);
+  }
+
+  .split {
+    width: 100%;
+    height: 100%;
+    display: flex;
+  }
+  .pane-left {
+    width: 440px;
+    flex: 0 0 440px;
+    border-right: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .pane-left.fm { width: 490px; flex: 0 0 490px; }
+  .pane-left.narrow { width: 320px; flex: 0 0 320px; }
+  .pane-right {
+    flex: 1 1 auto;
+    min-width: 0;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .pane-hdr {
+    height: 40px;
+    flex: 0 0 40px;
+    border-bottom: 1px solid var(--border);
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: calc(13px + var(--f-delta));
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: var(--panel);
+  }
+  .pane-hdr .hdr-val {
+    font-family: 'JetBrainsMono', monospace;
+    font-weight: 400;
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--text);
+  }
+
+  .sec-hdr {
+    height: 32px;
+    padding: 0 18px;
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    color: var(--muted);
+  }
+
+  .menu-list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+  }
+  .menu-row {
+    height: 56px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    cursor: pointer;
+    font-size: calc(17px + var(--f-delta));
+    color: var(--text);
+  }
+  .menu-row.home-app { height: 66px; font-size: calc(19px + var(--f-delta)); }
+  .menu-row.compact { height: 48px; font-size: calc(15px + var(--f-delta)); }
+  .menu-row:hover { background: var(--panel-alt); }
+  .menu-row.selected { background: var(--sel-bg); }
+  .menu-row.focused {
+    background: var(--focus-bg);
+    color: var(--focus-fg);
+    font-weight: 600;
+  }
+  .menu-row .row-l {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .menu-row .row-key {
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(14px + var(--f-delta));
+    color: var(--dim);
+    width: 18px;
+    text-align: center;
+    flex: 0 0 18px;
+  }
+  .menu-row.focused .row-key { color: var(--focus-muted); }
+  .menu-row .row-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .menu-row .row-meta {
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(13px + var(--f-delta));
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .menu-row.focused .row-meta { color: var(--focus-muted); }
+
+  /* ==================== FILE MANAGER V2 BREADCRUMB BAR ==================== */
+  .fm-topbar {
+    height: 42px;
+    flex: 0 0 42px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .fm-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(13px + var(--f-delta));
+    overflow: hidden;
+  }
+  .fm-crumb {
+    padding: 4px 8px;
+    cursor: pointer;
+    color: var(--muted);
+    border: 1px solid transparent;
+  }
+  .fm-crumb:hover { border-color: var(--border-strong); color: var(--text); }
+  .fm-crumb.cur { color: var(--text); font-weight: 600; }
+  .fm-sep { color: var(--dim); }
+  .fm-right-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .scope-btn {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    padding: 5px 10px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .scope-btn:hover { background: var(--focus-bg); color: var(--focus-fg); }
+
+  /* ==================== DETAIL / TABLE / EDITOR / TERMINAL ==================== */
+  .detail-body {
+    flex: 1 1 auto;
+    padding: 20px 24px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .kv-table { width: 100%; border-collapse: collapse; }
+  .kv-table tr { border-bottom: 1px solid var(--border); }
+  .kv-table td { padding: 11px 0; font-size: calc(15px + var(--f-delta)); }
+  .kv-table td.k { color: var(--muted); width: 210px; }
+  .kv-table td.v { font-family: 'JetBrainsMono', monospace; color: var(--text); text-align: right; }
+
+  .subbar {
+    height: 42px;
+    flex: 0 0 42px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+  }
+  .tab-btn {
+    height: 100%;
+    padding: 0 16px;
+    background: transparent;
+    border: none;
+    border-right: 1px solid var(--border);
+    color: var(--muted);
+    font-family: 'Inter', sans-serif;
+    font-size: calc(14px + var(--f-delta));
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab-btn.active { background: var(--focus-bg); color: var(--focus-fg); }
+  .tab-btn:hover:not(.active) { background: var(--panel-alt); color: var(--text); }
+  .subbar .spacer { flex: 1; }
+  .subbar .meta-mono {
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(13px + var(--f-delta));
+    color: var(--muted);
+    padding: 0 12px;
+  }
+
+  .cell-bar {
+    height: 40px;
+    flex: 0 0 40px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: stretch;
+    background: var(--panel);
+  }
+  .cell-ref {
+    width: 64px;
+    border-right: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'JetBrainsMono', monospace;
+    font-weight: 600;
+    font-size: calc(14px + var(--f-delta));
+    color: var(--accent);
+  }
+  .cell-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(15px + var(--f-delta));
+    padding: 0 14px;
+    user-select: text;
+  }
+  .sheet-wrap { flex: 1; overflow: auto; }
+  table.sheet { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  table.sheet th, table.sheet td {
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+    font-size: calc(15px + var(--f-delta));
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  table.sheet th {
+    background: var(--surface);
+    color: var(--muted);
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(12px + var(--f-delta));
+    height: 32px;
+    padding: 4px 14px;
+  }
+  table.sheet th.row-num, table.sheet td.row-num {
+    width: 48px;
+    text-align: center;
+    color: var(--dim);
+    background: var(--surface);
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(12px + var(--f-delta));
+  }
+  table.sheet tr.header-row td:not(.row-num) { font-weight: 600; background: var(--panel-alt); }
+  table.sheet td.cell-focus { background: var(--focus-bg) !important; color: var(--focus-fg) !important; font-weight: 600; }
+  .md-editor {
+    flex: 1;
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: none;
+    outline: none;
+    padding: 18px 22px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(15px + var(--f-delta));
+    line-height: 1.6;
+    resize: none;
+    user-select: text;
+  }
+
+  .term-out {
+    flex: 1;
+    background: #050505;
+    color: #d8d8d8;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(14px + var(--f-delta));
+    line-height: 1.5;
+    padding: 14px 18px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+  .term-out .tx { color: var(--accent); }
+  .term-out .sys { color: var(--dim); }
+  .term-out .rex-bar {
+    display: flex;
+    justify-content: space-between;
+    padding: 4px 10px;
+    margin-bottom: 10px;
+    background: #141414;
+    border: 1px solid #2c2c2c;
+    color: #a6c48a;
+    font-size: 12px;
+  }
+  .term-prompt {
+    height: 42px;
+    flex: 0 0 42px;
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    align-items: stretch;
+  }
+  .term-prompt .ps {
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    font-family: 'JetBrainsMono', monospace;
+    color: var(--accent);
+    border-right: 1px solid var(--border);
+  }
+  .term-prompt input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-family: 'JetBrainsMono', monospace;
+    font-size: calc(14px + var(--f-delta));
+    padding: 0 14px;
+    user-select: text;
+  }
+
+  /* ==================== VIDEO / UVC / KVM VIEWFINDER ==================== */
+  .viewfinder {
+    flex: 1;
+    background: #050505;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    cursor: crosshair;
+  }
+  .vf-canvas { width: 100%; height: 100%; display: block; }
+  .vf-hud {
+    position: absolute;
+    top: 14px;
+    left: 16px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 13px;
+    color: #d8d8d8;
+    background: rgba(8, 8, 8, 0.80);
+    border: 1px solid #333;
+    padding: 4px 10px;
+    pointer-events: none;
+  }
+  .vf-hud.right { left: auto; right: 16px; }
+  .kvm-cursor {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    border: 1px solid #c89e5a;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    display: none;
+  }
+
+  /* ==================== BOTTOM KEYBAR (34px, stays visible above Alt+Z scrim!) ==================== */
+  .keybar {
+    height: 34px;
+    flex: 0 0 34px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 12px;
+    color: var(--muted);
+    z-index: 45;
+  }
+  .keybar .hints { display: flex; gap: 18px; align-items: center; }
+  .keybar kbd {
+    background: var(--panel-alt);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    padding: 1px 5px;
+    margin-right: 5px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 11px;
+  }
+
+  /* ==================== ALT+Z DUAL-TAB OVERLAY (Scheme A) ==================== */
+  /* Covers content area only (between 44px statusbar & 34px keybar) so tooltip stays visible! */
+  .ctx-scrim {
+    position: absolute;
+    top: 44px;
+    left: 0;
+    right: 0;
+    bottom: 34px;
+    background: var(--scrim);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 40;
+  }
+  .ctx-scrim.open { display: flex; }
+
+  .ctx-panel {
+    width: 820px;
+    height: 540px;
+    background: var(--ctx-bg);
+    border: 1px solid var(--ctx-border);
+    box-shadow: 0 20px 60px rgba(0,0,0,0.82);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  /* Dual-tab title bar (shown inside apps; omitted on pure Settings-only Home Alt+Z?
+     Wait: firmware shows title bar "GADGET3000" / dual tabs `[ APP ] [ Settings ]` with NO extra "Settings / Esc Close" strip!) */
+  .ctx-tabbar {
+    height: 42px;
+    flex: 0 0 42px;
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--ctx-border);
+    display: flex;
+    align-items: stretch;
+  }
+  .ctx-tab {
+    padding: 0 20px;
+    border: none;
+    border-right: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-family: 'Inter', sans-serif;
+    font-size: calc(14px + var(--f-delta));
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+  }
+  .ctx-tab.active {
+    background: var(--focus-bg);
+    color: var(--focus-fg);
+  }
+  .ctx-tabbar-title {
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    font-size: calc(13px + var(--f-delta));
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .ctx-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+  .ctx-list {
+    width: 100%;
+    overflow-y: auto;
+  }
+  .ctx-item {
+    height: 48px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    font-size: calc(15px + var(--f-delta));
+    color: var(--text);
+  }
+  .ctx-item:hover { background: var(--panel-alt); }
+  .ctx-item.focused { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .ctx-item.danger { color: var(--err); }
+  .ctx-item.danger.focused { background: var(--err); color: #fff; }
+  .ctx-item .ci-v { font-family: 'JetBrainsMono', monospace; font-size: 13px; color: var(--muted); }
+  .ctx-item.focused .ci-v { color: var(--focus-muted); }
+
+  /* Embedded Settings 2-column inside Alt+Z panel */
+  .set-cats {
+    width: 230px;
+    flex: 0 0 230px;
+    border-right: 1px solid var(--border);
+    background: var(--surface);
+    overflow-y: auto;
+  }
+  .set-cat-row {
+    height: 46px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: calc(14px + var(--f-delta));
+    color: var(--text);
+    cursor: pointer;
+  }
+  .set-cat-row:hover { background: var(--panel-alt); }
+  .set-cat-row.selected { background: var(--sel-bg); }
+  .set-cat-row.focused { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .set-cat-row .ck {
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 12px;
+    color: var(--dim);
+    width: 14px;
+  }
+  .set-cat-row.focused .ck { color: var(--focus-muted); }
+
+  .set-opts {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    background: var(--ctx-bg);
+  }
+  .set-row {
+    height: 48px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: calc(14px + var(--f-delta));
+    cursor: pointer;
+    color: var(--text);
+  }
+  .set-row.info { cursor: default; }
+  .set-row:not(.info):hover { background: var(--panel-alt); }
+  .set-row.focused { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .set-row .sr-v { font-family: 'JetBrainsMono', monospace; color: var(--muted); font-size: 13px; }
+  .set-row.focused .sr-v { color: var(--focus-muted); }
+
+  /* Peripherals Popover */
+  .periph-pop {
+    position: absolute;
+    top: 46px;
+    right: 118px;
+    width: 260px;
+    background: var(--ctx-bg);
+    border: 1px solid var(--ctx-border);
+    z-index: 35;
+    display: none;
+  }
+  .periph-pop.open { display: block; }
+  .periph-pop .pp-row {
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    font-size: 13px;
+    font-family: 'JetBrainsMono', monospace;
+  }
+  .periph-pop .pp-row:last-child { border-bottom: none; }
+
+  /* Toast */
+  .toast {
+    position: absolute;
+    bottom: 46px;
+    right: 18px;
+    background: var(--focus-bg);
+    color: var(--focus-fg);
+    padding: 7px 14px;
+    font-family: 'JetBrainsMono', monospace;
+    font-size: 13px;
+    font-weight: 600;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s;
+    z-index: 50;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<!-- Outside-the-bezel simulator controls -->
+<div class="host-bar">
+  <div class="group">
+    <span>GADGET3000 v0.1.0 (1280×720)</span>
+    <span>|</span>
+    <button id="btnThemeGray" class="active" onclick="setTheme('gray')">Gray</button>
+    <button id="btnThemeAqua" onclick="setTheme('aqua')">Aqua</button>
+    <button onclick="cycleFont()">Font: <span id="hostFontLbl">Normal</span></button>
+    <button id="btnDim" onclick="toggleDim()">DIM: Off</button>
+  </div>
+  <div class="group">
+    <span>SIM:</span>
+    <button onclick="cyclePeriph()">USB: <span id="hostPeriphLbl">2 (+)</span></button>
+    <button onclick="cycleNC()">Cloud: <span id="hostNcLbl">Idle</span></button>
+    <button onclick="toggleBtConn()">BT: <span id="hostBtLbl">Conn</span></button>
+    <button onclick="toggleBat()">Bat: <span id="hostBatLbl">84%</span></button>
+    <button onclick="openAltZ()">Alt+Z Menu</button>
+  </div>
+</div>
+
+<!-- Exact 1280x720 M5Stack Tab5 Screen -->
+<div class="bezel" id="screen" data-theme="gray">
+
+  <!-- TOP STATUS BAR (44px) -->
+  <div class="statusbar">
+    <div class="sb-left">
+      <span class="back-hit" id="sbBreadcrumb" onclick="goHome()">GADGET3000</span>
+    </div>
+    <div class="sb-center" id="sbClock">16:57</div>
+    <div class="sb-right">
+      <!-- IME SVG Badge (A / 拼 / 五) -->
+      <span class="sb-ime" id="sbIME" onclick="cycleIME()" title="IME Mode (Click to cycle)">A</span>
+      <!-- Nextcloud Sync (V2: regular cloud / iOS5 spinner / cloud+X / dim when Auto Sync off) -->
+      <span class="sb-item clickable" id="sbNC" onclick="cycleNC()" title="Nextcloud"></span>
+      <!-- USB Peripherals (excludes Tab5 Keyboard; single icon + '+' if >1) -->
+      <span class="sb-item clickable" id="sbPeriph" onclick="togglePeriphPop()" title="USB Peripherals"></span>
+      <!-- Bluetooth (dim when disconnected, regular color when connected) -->
+      <span class="sb-item clickable" id="sbBT" onclick="toggleBtConn()" title="Bluetooth">
+        <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 7l10 10-5 5V2l5 5L7 17"/>
+        </svg>
+      </span>
+      <!-- Wi-Fi (V2 iOS-style 3 arcs + dot) -->
+      <span class="sb-item" id="sbWifi" title="Wi-Fi">
+        <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+          <path d="M4.5 10.2a11.2 11.2 0 0 1 15 0"/>
+          <path d="M7.6 13.5a6.8 6.8 0 0 1 8.8 0"/>
+          <circle cx="12" cy="17.5" r="1.4" fill="currentColor" stroke="none"/>
+        </svg>
+      </span>
+      <!-- Battery (regular color unless low <=20%; bolt shown whenever external power present) -->
+      <span class="sb-item" id="sbBat"></span>
+    </div>
+  </div>
+
+  <!-- USB Peripherals Popover -->
+  <div class="periph-pop" id="periphPop"></div>
+
+  <!-- DYNAMIC VIEWPORT (642px) -->
+  <div class="main" id="main"></div>
+
+  <!-- ALT+Z DUAL-TAB OVERLAY (between statusbar and keybar, tooltip stays visible!) -->
+  <div class="ctx-scrim" id="ctxScrim" onclick="if(event.target===this)closeAltZ()">
+    <div class="ctx-panel" id="ctxPanel"></div>
+  </div>
+
+  <!-- BOTTOM KEYBAR (34px) -->
+  <div class="keybar">
+    <div class="hints" id="keyHints"></div>
+    <div id="keyRight">La Unifi (10.0.0.181)</div>
+  </div>
+
+  <!-- TOAST -->
+  <div class="toast" id="toast"></div>
+</div>
+
+<script>
+/* =====================================================================
+   V2 Status Icons (matching clock color, crisp monochrome SVGs)
+   ===================================================================== */
+const PERIPH_ICONS = {
+  keyboard: '<svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="20" height="12"/><path d="M6 10h2M10 10h2M14 10h2M18 10h0M7 14h10"/></svg>',
+  uvc:      '<svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="14" height="12"/><path d="M16 10l6-3v10l-6-3z"/></svg>',
+  serial:   '<svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4"/></svg>',
+  mouse:    '<svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="3" width="12" height="18"/><path d="M12 3v7"/></svg>',
+};
+
+const NC_CLOUD_SVG = '<svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6.5 18.5h11a4 4 0 0 0 .5-7.95A5.5 5.5 0 0 0 7.2 9a3.5 3.5 0 0 0-.7 9.5z"/></svg>';
+const NC_ERR_SVG = '<svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6.5 18.5h11a4 4 0 0 0 .5-7.95A5.5 5.5 0 0 0 7.2 9a3.5 3.5 0 0 0-.7 9.5z"/><path d="M10 12l4 4M14 12l-4 4"/></svg>';
+const NC_SPIN_SVG = (() => {
+  const spokes = Array.from({length: 12}, (_, i) => {
+    const a = i * 30;
+    const op = (0.18 + (i / 11) * 0.82).toFixed(2);
+    return `<line x1="12" y1="3.5" x2="12" y2="7.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="${op}" transform="rotate(${a} 12 12)"/>`;
+  }).join('');
+  return `<svg class="sb-icon ios5-spinner" viewBox="0 0 24 24">${spokes}</svg>`;
+})();
+
+/* =====================================================================
+   Current Gadget3000 Firmware State (v0.1.0)
+   ===================================================================== */
+const HOME_ITEMS = [
+  { id: 'markdown', key: '1', title: 'Markdown & Tables' },
+  { id: 'serial',   key: '2', title: 'Serial Console' },
+  { id: 'ssh',      key: '3', title: 'Secure Shell' },
+  { id: 'files',    key: '4', title: 'File Manager' },
+  { id: 'media',    key: '5', title: 'Media Streaming' },
+  { id: 'kvm',      key: '6', title: 'KVM' },
+];
+
+const SET_CATS = [
+  { key: '1', name: 'Network' },
+  { key: '2', name: 'Date & Time' },
+  { key: '3', name: 'Display' },
+  { key: '4', name: 'Sound' },
+  { key: '5', name: 'USB & Periph.' },
+  { key: '6', name: 'Language' },
+  { key: '7', name: 'Nextcloud' },
+  { key: '8', name: 'Bluetooth' },
+  { key: '9', name: 'About' },
+];
+
+const state = {
+  view: 'home',           // home | markdown | serial | ssh | files | media | uvc | kvm
+  homeIdx: 0,
+  homePane: 'left',       // left | right
+  homeSubIdx: 0,
+
+  // Hardware & status bar simulation
+  theme: 'gray',
+  fontLarge: false,       // Normal (+6) / Large (+9)
+  dimmed: false,
+  imeIdx: 0,              // 0=A, 1=拼, 2=五
+  imeScheme: 0,           // 0=Pinyin, 1=Wubi86
+  periphMode: 2,          // 0=none, 1=1(USB KBD), 2=2(NanoKVM UVC+Serial), 3=4
+  ncMode: 0,              // 0=idle, 1=syncing(iOS5), 2=error, 3=auto_sync_off(dim)
+  ncAutoSync: true,
+  btConnected: true,
+  btRemoteName: 'Ugoos UR02',
+  btRemoteBat: 92,
+  wifiOn: true,
+  batMode: 0,             // 0=84%, 1=Charging 100%, 2=Low 14%, 3=USB Power
+  brightness: 85,
+  dimAfterMin: 5,
+  sleepAfterMin: 10,
+  turnOffAfterMin: 0,
+  soundEnabled: true,
+  soundVolume: 40,
+  usbcMode: 0,            // 0=Serial/JTAG, 1=OTG Host
+  ntpOn: true,
+  use24h: true,
+  tz: 'CST (UTC+8)',
+  ncUrl: 'https://cloud.example.com',
+  ncUser: 'gadget',
+  ncDir: '/Gadget3000',
+
+  // Markdown & Tables (up to 9 recent files)
+  mdRecent: ['inventory.md', 'rack-notes.md', 'field_log.md', 'todo.md'],
+  mdMode: 'table',
+  mdFile: 'inventory.md',
+  table: [
+    ['Item', 'Model', 'Interface', 'Status'],
+    ['Core', 'M5Stack Tab5', 'ESP32-P4', 'OK'],
+    ['Radio', 'ESP32-C6', 'SDIO 20MHz', '10.0.0.181'],
+    ['KVM', 'NanoKVM-USB', 'TinyUSB TT', 'UVC + CH9329'],
+    ['Remote', 'Ugoos UR02', 'BLE HID', '92%'],
+    ['Config', 'config.json', 'SD Primary', 'NVS: Wi-Fi only'],
+  ],
+  cellR: 1, cellC: 0,
+
+  // Serial Console
+  serTrans: 'USB',
+  serBaud: '115200',
+  serEol: 'CRLF',
+  serLive: true,
+  serHex: false,
+  serBleProf: 'HM-10 (FFE1)',
+  serConn: true,
+  serLog: [
+    { t: 'sys', s: '[USB Serial 115200 8N1 — Live mode]' },
+    { t: 'rx',  s: 'ESP-ROM:esp32p4-eco2-20240710' },
+    { t: 'tx',  s: '> status' },
+    { t: 'rx',  s: '@OK heap=24180KB sd=/sdcard/Gadget3000' },
+  ],
+
+  // Secure Shell + Rex (sortable with Ctrl+[/])
+  sshHosts: [
+    { name: 'mac-mini', host: '10.0.0.12', port: 22, user: 'n',     mode: 'rex' },
+    { name: 'prod-gw',  host: '10.0.0.1',  port: 22, user: 'root',  mode: 'ssh' },
+    { name: 'lab-pi5',  host: '10.0.0.42', port: 22, user: 'pi',    mode: 'ssh' },
+  ],
+  sshIdx: 0,
+  sshLive: true,
+  sshTerm: 'vt100',
+  sshKa: '30s',
+  sshTo: '10s',
+  sshConnected: false,
+  sshLog: [],
+
+  // File Manager V2 (/Gadget3000 default + manual SD / toggle)
+  fmRootMode: false,
+  fmPath: '/Gadget3000',
+  fmIdx: 0,
+  fmTree: {
+    '/Gadget3000': [
+      { name: 'notes', dir: true, size: '4 items' },
+      { name: 'dcim',  dir: true, size: '12 items' },
+      { name: 'logs',  dir: true, size: '2 items' },
+      { name: 'ssh',   dir: true, size: '2 items' },
+      { name: 'config.json', dir: false, size: '2.1 KB', preview: '{\n  "version": 1,\n  "settings": {\n    "timezone": "CST-8",\n    "brightness": 85,\n    "dim_after_min": 5,\n    "sleep_after_min": 10,\n    "poweroff_after_min": 0\n  },\n  "wifi": { "enabled": true, "ssid": "La Unifi" }\n}' },
+    ],
+    '/Gadget3000/notes': [
+      { name: 'inventory.md', dir: false, size: '1.2 KB', preview: '| Item | Model | Interface | Status |\n| --- | --- | --- | --- |\n| Core | M5Stack Tab5 | ESP32-P4 | OK |\n| KVM | NanoKVM-USB | TinyUSB TT | UVC + CH9329 |' },
+      { name: 'rack-notes.md', dir: false, size: '840 B', preview: '# Rack 04 Checklist\n\n- Switch port 12 -> VLAN 20\n- Fiber uplink verified -4.2 dBm\n- UPS battery replacement due Q3' },
+      { name: 'field_log.md', dir: false, size: '612 B', preview: '# Field Log\n\n- Verified Rex owner takeover\n- Tab5Launcher slimmed to 1.26 MB' },
+    ],
+    '/Gadget3000/dcim': [
+      { name: 'KVM_20261227_1510.jpg', dir: false, size: '92.4 KB', isImg: true },
+      { name: 'UVC_20261226_1804.jpg', dir: false, size: '78.1 KB', isImg: true },
+    ],
+    '/Gadget3000/logs': [
+      { name: 'serial_20261227.log', dir: false, size: '4.8 KB', preview: '[15:10:02] Tab5 keyboard ready (fw 0x01)\n[15:10:03] Tab5Launcher home ready (1280x720)\n[15:10:08] Starting Gadget3000 v0.1.0\n[15:10:09] Loaded config from /sdcard/Gadget3000/config.json' },
+    ],
+    '/Gadget3000/ssh': [
+      { name: 'id_ecdsa.pub', dir: false, size: '104 B', preview: 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY... gadget3000@tab5' },
+    ],
+    '/': [
+      { name: 'Gadget3000', dir: true, size: '5 items' },
+      { name: 'tab5app',    dir: true, size: '3 items' },
+      { name: 'wifi.txt',   dir: false, size: '38 B', preview: 'La Unifi\n********' },
+    ],
+    '/tab5app': [
+      { name: 'gadget3000.bin', dir: false, size: '6.08 MB', preview: '(Binary firmware image)' },
+      { name: 'mpdtab.bin',     dir: false, size: '2.64 MB', preview: '(Binary firmware image)' },
+    ],
+  },
+
+  // Media Streaming (includes folded USB Video Class!)
+  streams: [
+    { name: 'Bench Cam',   url: 'http://10.0.0.12:8090/mjpeg', codec: 'MJPEG' },
+    { name: 'Front Door',  url: 'http://10.0.0.51:8080/mjpeg', codec: 'MJPEG' },
+    { name: 'Server Rack', url: 'tcp://10.0.0.55:5000',        codec: 'H.264' },
+  ],
+  streamIdx: 0,
+  streamPlaying: true,
+  uvcRes: '1280x720',
+  uvcModes: ['1280x720', '800x600', '640x480'],
+  uvcShots: 12,
+
+  // KVM (NanoKVM-USB: UVC + CH9329)
+  kvmMouseAbs: true,
+  kvmBaud: '57600',
+  kvmRes: '1280x720',
+
+  // Alt+Z Dual-Tab Overlay State
+  ctxOpen: false,
+  ctxDual: false,         // false on Home (Settings-only), true inside Apps ([APP] | [Settings])
+  ctxOnSettings: false,
+  ctxAppItems: [],
+  ctxAppIdx: 0,
+  setCatIdx: 0,
+  setOptIdx: 0,
+  setCol: 0,              // 0=categories, 1=options
+};
+
+/* =====================================================================
+   Helpers & Status Bar
+   ===================================================================== */
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 1800);
+}
+
+function getUsbPeripherals() {
+  if (state.periphMode === 0) return [];
+  if (state.periphMode === 1) return [{ kind: 'keyboard', name: 'Keychron USB Keyboard' }];
+  if (state.periphMode === 2) return [
+    { kind: 'uvc',    name: 'NanoKVM-USB UVC (MS2130)' },
+    { kind: 'serial', name: 'NanoKVM-USB HID (CH340)' },
+  ];
+  return [
+    { kind: 'keyboard', name: 'Keychron USB Keyboard' },
+    { kind: 'uvc',      name: 'NanoKVM-USB UVC' },
+    { kind: 'serial',   name: 'CH340 USB Serial' },
+    { kind: 'mouse',    name: 'USB HID Mouse' },
+  ];
+}
+
+function renderStatusBar() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  document.getElementById('sbClock').textContent = `${hh}:${mm}`;
+
+  const titles = {
+    home: 'GADGET3000',
+    markdown: 'MARKDOWN & TABLES',
+    serial: 'SERIAL CONSOLE',
+    ssh: 'SECURE SHELL',
+    files: 'FILE MANAGER',
+    media: 'MEDIA STREAMING',
+    uvc: 'USB VIDEO CLASS',
+    kvm: 'KVM',
+  };
+  const bc = document.getElementById('sbBreadcrumb');
+  bc.innerHTML = state.view === 'home'
+    ? 'GADGET3000'
+    : `<span class="crumb-dim">GADGET3000 /</span> ${titles[state.view]}`;
+
+  // IME SVG badge
+  const imeLabels = ['A', '拼', '五'];
+  document.getElementById('sbIME').textContent = imeLabels[state.imeIdx];
+
+  // Nextcloud V2 icon
+  const ncEl = document.getElementById('sbNC');
+  if (!state.ncAutoSync || state.ncMode === 3) {
+    ncEl.className = 'sb-item clickable st-dim';
+    ncEl.innerHTML = NC_CLOUD_SVG;
+  } else if (state.ncMode === 1) {
+    ncEl.className = 'sb-item clickable';
+    ncEl.innerHTML = NC_SPIN_SVG;
+  } else if (state.ncMode === 2) {
+    ncEl.className = 'sb-item clickable st-err';
+    ncEl.innerHTML = NC_ERR_SVG;
+  } else {
+    ncEl.className = 'sb-item clickable';
+    ncEl.innerHTML = NC_CLOUD_SVG;
+  }
+
+  // USB Peripherals (Tab5 Keyboard excluded from count!)
+  const plist = getUsbPeripherals();
+  const pEl = document.getElementById('sbPeriph');
+  if (plist.length === 0) {
+    pEl.style.display = 'none';
+  } else {
+    pEl.style.display = 'inline-flex';
+    pEl.innerHTML = PERIPH_ICONS[plist[0].kind] + (plist.length > 1 ? '<span class="sb-plus">+</span>' : '');
+  }
+  document.getElementById('periphPop').innerHTML =
+    `<div class="pp-row"><span>Tab5 Keyboard</span><span style="color:var(--muted)">I2C</span></div>` +
+    plist.map(p => `<div class="pp-row"><span>${p.name}</span><span>USB</span></div>`).join('');
+
+  // Bluetooth (dim when disconnected, regular color when connected)
+  document.getElementById('sbBT').className = 'sb-item clickable ' + (state.btConnected ? '' : 'st-dim');
+
+  // Wi-Fi
+  document.getElementById('sbWifi').className = 'sb-item ' + (state.wifiOn ? '' : 'st-dim');
+
+  // Battery (regular color unless low <=20%; charging bolt shown even at 100%!)
+  const batEl = document.getElementById('sbBat');
+  if (state.batMode === 3) {
+    batEl.className = 'sb-item st-dim';
+    batEl.innerHTML = '<span>USB</span>';
+  } else {
+    const pct = state.batMode === 0 ? 84 : state.batMode === 1 ? 100 : 14;
+    const chg = (state.batMode === 1);
+    const low = (pct <= 20 && !chg);
+    const fillW = Math.max(2, Math.round((pct / 100) * 14));
+    batEl.className = 'sb-item' + (low ? ' st-low' : '');
+    const bolt = chg ? '<path d="M11.5 6.5L8.5 12h3l-1 5.5 4-6h-3l1-5z" fill="var(--bar-bg)" stroke="currentColor" stroke-width="0.9"/>' : '';
+    batEl.innerHTML = `
+      <svg class="sb-icon" style="width:24px" viewBox="0 0 26 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <rect x="2" y="6.5" width="18" height="11"/>
+        <path d="M22 9.5v5" stroke-width="2.2"/>
+        <rect x="4" y="8.5" width="${fillW}" height="7" fill="currentColor" stroke="none"/>
+        ${bolt}
+      </svg>
+      <span>${pct}%</span>`;
+  }
+}
+
+function togglePeriphPop() { document.getElementById('periphPop').classList.toggle('open'); }
+
+const KEY_SVG_MAP = {
+  '↑↓': ['key_up_down.svg', 42],
+  '←→': ['key_left_right.svg', 42],
+  '↑↓←→': ['key_arrows.svg', 30],
+  '←': ['key_left.svg', 22],
+  '↵': ['key_enter.svg', 32],
+  'Esc': ['key_esc.svg', 34],
+  'Tab': ['key_tab.svg', 32],
+  'Space': ['key_space.svg', 44],
+  'Alt+Z': ['key_alt_z.svg', 58],
+  'Alt+Q': ['key_alt_q.svg', 58],
+  'Alt+[]': ['key_alt_brackets.svg', 72],
+  'Ctrl+[]': ['key_ctrl_brackets.svg', 78],
+  '[/]': ['key_brackets.svg', 42],
+  '1-6': ['key_num.svg', 36],
+};
+
+function setHints(pairs) {
+  document.getElementById('keyHints').innerHTML = pairs.map(([k, l]) => {
+    const m = KEY_SVG_MAP[k];
+    if (m) {
+      const iconUrl = (location.protocol === 'file:')
+        ? `../../assets/icons/keys/${m[0]}`
+        : `/assets/icons/keys/${m[0]}`;
+      return `<span style="display:inline-flex;align-items:center;gap:6px"><i style="display:inline-block;width:${m[1]}px;height:20px;background:var(--text);-webkit-mask:url('${iconUrl}') no-repeat center/contain;mask:url('${iconUrl}') no-repeat center/contain"></i>${l}</span>`;
+    }
+    return `<span><kbd>${k}</kbd>${l}</span>`;
+  }).join('');
+}
+
+/* =====================================================================
+   Home Sub-Menus (exact match with main/ui/ui_launcher.c)
+   ===================================================================== */
+function getHomeSubItems(appId) {
+  if (appId === 'markdown') {
+    return [
+      ...state.mdRecent.slice(0, 9).map((f, i) => ({
+        sec: 'RECENT', key: String(i + 1), label: f, right: '',
+        fn: () => { state.mdFile = f; openView('markdown'); }
+      })),
+      { sec: 'FILE', key: 'T', label: 'New Table',    right: '', fn: () => { state.mdMode = 'table'; openView('markdown'); } },
+      { sec: 'FILE', key: 'N', label: 'New Markdown', right: '', fn: () => { state.mdMode = 'markdown'; openView('markdown'); } },
+      { sec: 'FILE', key: 'O', label: 'Open File',    right: '', fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/notes'; state.fmIdx = 0; openView('files'); } },
+    ];
+  }
+  if (appId === 'serial') {
+    return [
+      { sec: 'CONNECT',    key: '1', label: 'USB Serial',  right: `${state.serBaud} 8N1`, fn: () => { state.serTrans = 'USB'; openView('serial'); } },
+      { sec: 'CONNECT',    key: '2', label: 'BLE Serial',  right: state.serBleProf, fn: () => { state.serTrans = 'BLE'; openView('serial'); } },
+      { sec: 'CONNECT',    key: '3', label: 'Open Logs',   right: '/Gadget3000/logs', fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/logs'; state.fmIdx = 0; openView('files'); } },
+      { sec: 'SETTINGS',   key: '',  label: 'Send Mode',   right: state.serLive ? 'Live' : 'Line', fn: () => { state.serLive = !state.serLive; render(); } },
+      { sec: 'SETTINGS',   key: '',  label: 'Line Ending', right: state.serEol, fn: () => { const a=['CR','CRLF','LF','None']; state.serEol=a[(a.indexOf(state.serEol)+1)%a.length]; render(); } },
+      { sec: 'USB SERIAL', key: '',  label: 'Baud Rate',   right: state.serBaud, fn: () => { const b=['9600','57600','115200','460800','921600']; state.serBaud=b[(b.indexOf(state.serBaud)+1)%b.length]; render(); } },
+      { sec: 'BLE SERIAL', key: '',  label: 'BLE Profile', right: state.serBleProf, fn: () => { const p=['HM-10 (FFE1)','BT580 (FFF6)','Nordic (NUS)']; state.serBleProf=p[(p.indexOf(state.serBleProf)+1)%p.length]; render(); } },
+    ];
+  }
+  if (appId === 'ssh') {
+    return [
+      ...state.sshHosts.map((h, i) => ({
+        sec: 'HOSTS', key: i < 9 ? String(i + 1) : '', label: h.name,
+        right: `${h.mode === 'rex' ? 'REX  ' : ''}${h.user}@${h.host}:${h.port}`,
+        sortable: 'ssh', idx: i,
+        fn: () => { state.sshIdx = i; connectSSH(); openView('ssh'); }
+      })),
+      { sec: 'CONNECTION', key: 'N', label: 'New Host',       right: '+', fn: () => { state.sshHosts.push({ name: 'host-'+(state.sshHosts.length+1), host: '10.0.0.99', port: 22, user: 'root', mode: 'ssh' }); toast('Added host'); render(); } },
+      { sec: 'SETTINGS',   key: '',  label: 'Send Mode',      right: state.sshLive ? 'Live' : 'Line', fn: () => { state.sshLive = !state.sshLive; render(); } },
+      { sec: 'SETTINGS',   key: '',  label: 'SSH Public Key', right: 'ECDSA-256', fn: () => toast('id_ecdsa.pub copied / viewable') },
+      { sec: 'SETTINGS',   key: '',  label: 'Terminal',       right: state.sshTerm, fn: () => { const t=['dumb','vt100','xterm']; state.sshTerm=t[(t.indexOf(state.sshTerm)+1)%t.length]; render(); } },
+      { sec: 'SETTINGS',   key: '',  label: 'Keepalive',      right: state.sshKa },
+      { sec: 'SETTINGS',   key: '',  label: 'Timeout',        right: state.sshTo },
+    ];
+  }
+  if (appId === 'files') {
+    return [
+      { sec: 'GADGET3000', key: '1', label: 'Gadget3000', right: '/Gadget3000',       fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000'; state.fmIdx = 0; openView('files'); } },
+      { sec: 'GADGET3000', key: '2', label: 'Notes',      right: '/Gadget3000/notes', fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/notes'; state.fmIdx = 0; openView('files'); } },
+      { sec: 'GADGET3000', key: '3', label: 'Photos',     right: '/Gadget3000/dcim',  fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/dcim'; state.fmIdx = 0; openView('files'); } },
+      { sec: 'GADGET3000', key: '4', label: 'Logs',       right: '/Gadget3000/logs',  fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/logs'; state.fmIdx = 0; openView('files'); } },
+      { sec: 'GADGET3000', key: '5', label: 'SSH',        right: '/Gadget3000/ssh',   fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/ssh'; state.fmIdx = 0; openView('files'); } },
+    ];
+  }
+  if (appId === 'media') {
+    return [
+      ...state.streams.map((s, i) => ({
+        sec: 'CONNECTIONS', key: i < 9 ? String(i + 1) : '', label: s.name, right: s.codec,
+        sortable: 'media', idx: i,
+        fn: () => { state.streamIdx = i; state.streamPlaying = true; openView('media'); }
+      })),
+      { sec: 'CONNECTIONS', key: 'U', label: 'USB Video Class',    right: state.uvcRes, fn: () => openView('uvc') },
+      { sec: 'MEDIA',       key: 'N', label: 'New Network Stream', right: '+', fn: () => { state.streams.push({ name: 'Stream '+(state.streams.length+1), url: 'http://10.0.0.60/mjpeg', codec: 'MJPEG' }); toast('Added stream'); render(); } },
+      { sec: 'MEDIA',       key: 'O', label: 'Open Photos',        right: '/Gadget3000/dcim', fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/dcim'; state.fmIdx = 0; openView('files'); } },
+    ];
+  }
+  // KVM (NanoKVM-USB)
+  return [
+    { sec: 'NANOKVM-USB', key: '1', label: 'Open KVM',      right: state.periphMode >= 2 ? 'UVC + HID' : 'No USB', fn: () => openView('kvm') },
+    { sec: 'NANOKVM-USB', key: '2', label: 'Open Captures', right: '/Gadget3000/dcim', fn: () => { state.fmRootMode = false; state.fmPath = '/Gadget3000/dcim'; state.fmIdx = 0; openView('files'); } },
+    { sec: 'SETTINGS',    key: '',  label: 'Mouse Mode',    right: state.kvmMouseAbs ? 'Absolute' : 'Relative', fn: () => { state.kvmMouseAbs = !state.kvmMouseAbs; render(); } },
+    { sec: 'SETTINGS',    key: '',  label: 'Baud Rate',     right: state.kvmBaud, fn: () => { const b=['57600','9600','115200']; state.kvmBaud=b[(b.indexOf(state.kvmBaud)+1)%b.length]; render(); } },
+  ];
+}
+
+function runHomeSub(i) {
+  const subs = getHomeSubItems(HOME_ITEMS[state.homeIdx].id);
+  if (subs[i] && subs[i].fn) subs[i].fn();
+}
+
+function renderHome() {
+  const cur = HOME_ITEMS[state.homeIdx];
+  const subs = getHomeSubItems(cur.id);
+  if (state.homeSubIdx >= subs.length) state.homeSubIdx = 0;
+
+  const canSort = state.homePane === 'right' && subs[state.homeSubIdx] && subs[state.homeSubIdx].sortable;
+  const hints = [['↑↓', 'Select'], ['←→', 'Pane'], ['↵', 'Open']];
+  if (canSort) hints.push(['Ctrl+[]', 'Reorder']);
+  hints.push(['Alt+Z', 'Settings']);
+  setHints(hints);
+
+  document.getElementById('main').innerHTML = `
+    <div class="split">
+      <div class="pane-left">
+        <div class="menu-list">
+          ${HOME_ITEMS.map((it, i) => `
+            <div class="menu-row home-app ${i===state.homeIdx?(state.homePane==='left'?'focused':'selected'):''}"
+                 onclick="if(state.homeIdx===${i}&&state.homePane==='left'){state.homePane='right';state.homeSubIdx=0;render()}else{state.homeIdx=${i};state.homePane='left';state.homeSubIdx=0;render()}">
+              <div class="row-l"><span class="row-key">${it.key}</span><span class="row-title">${it.title}</span></div>
+              <span class="row-meta">&gt;</span>
+            </div>`).join('')}
+        </div>
+      </div>
+      <div class="pane-right">
+        <div class="menu-list">
+          ${subs.map((it, i) => {
+            const hdr = (i === 0 || subs[i - 1].sec !== it.sec) ? `<div class="sec-hdr">${it.sec}</div>` : '';
+            return hdr + `
+              <div class="menu-row ${state.homePane==='right'&&i===state.homeSubIdx?'focused':''}"
+                   onclick="state.homePane='right';state.homeSubIdx=${i};runHomeSub(${i})">
+                <div class="row-l">
+                  ${it.key ? `<span class="row-key">${it.key}</span>` : ''}
+                  <span class="row-title">${it.label}</span>
+                </div>
+                <span class="row-meta">${it.right}</span>
+              </div>`;
+          }).join('')}
+        </div>
+      </div>
+    </div>`;
+}
+
+/* =====================================================================
+   Apps
+   ===================================================================== */
+function renderMarkdown() {
+  setHints([['↑↓←→', 'Cell'], ['↵', 'Edit'], ['Tab', 'Table/MD'], ['Alt+Z', 'Menu'], ['Alt+Q', 'Exit']]);
+  const cols = state.table[0].length;
+  const colHdr = Array.from({length: cols}, (_, i) => String.fromCharCode(65 + i));
+  const ref = `${colHdr[state.cellC]}${state.cellR + 1}`;
+  const mdText = state.table.map((r, ri) => {
+    const line = '| ' + r.join(' | ') + ' |';
+    return ri === 0 ? line + '\n| ' + r.map(() => '---').join(' | ') + ' |' : line;
+  }).join('\n');
+
+  document.getElementById('main').innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%">
+      <div class="subbar">
+        <button class="tab-btn ${state.mdMode==='table'?'active':''}" onclick="state.mdMode='table';render()">Table</button>
+        <button class="tab-btn ${state.mdMode==='markdown'?'active':''}" onclick="state.mdMode='markdown';render()">Markdown</button>
+        <span class="spacer"></span>
+        <span class="meta-mono">/Gadget3000/notes/${state.mdFile}</span>
+        <button class="tab-btn" onclick="openAltZ()">Alt+Z</button>
+      </div>
+      ${state.mdMode === 'table' ? `
+        <div class="cell-bar">
+          <div class="cell-ref">${ref}</div>
+          <input class="cell-input" id="cellIn" value="${state.table[state.cellR][state.cellC]}"
+                 oninput="state.table[state.cellR][state.cellC]=this.value;updateActiveCellText()"
+                 onkeydown="if(event.key==='Enter'){this.blur();event.stopPropagation();}">
+        </div>
+        <div class="sheet-wrap">
+          <table class="sheet">
+            <thead><tr><th class="row-num">#</th>${colHdr.map(c => `<th>${c}</th>`).join('')}</tr></thead>
+            <tbody>
+              ${state.table.map((row, ri) => `
+                <tr class="${ri===0?'header-row':''}">
+                  <td class="row-num">${ri+1}</td>
+                  ${row.map((val, ci) => `<td id="c_${ri}_${ci}" class="${ri===state.cellR&&ci===state.cellC?'cell-focus':''}"
+                    onclick="state.cellR=${ri};state.cellC=${ci};render()">${val}</td>`).join('')}
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>` : `
+        <textarea class="md-editor">${mdText}</textarea>`}
+    </div>`;
+}
+function updateActiveCellText() {
+  const td = document.getElementById(`c_${state.cellR}_${state.cellC}`);
+  if (td) td.textContent = state.table[state.cellR][state.cellC];
+}
+
+function renderSerial() {
+  setHints([['↵', 'Send'], ['Tab', 'USB/BLE'], ['Alt+Z', 'Menu'], ['Alt+Q', 'Exit']]);
+  document.getElementById('main').innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%">
+      <div class="subbar">
+        <button class="tab-btn ${state.serTrans==='USB'?'active':''}" onclick="state.serTrans='USB';render()">USB</button>
+        <button class="tab-btn ${state.serTrans==='BLE'?'active':''}" onclick="state.serTrans='BLE';render()">BLE</button>
+        <span class="meta-mono">${state.serTrans==='USB'?state.serBaud+' 8N1':state.serBleProf}</span>
+        <span class="meta-mono">${state.serLive?'LIVE':'LINE'} · ${state.serHex?'HEX':'ASCII'}</span>
+        <span class="spacer"></span>
+        <span class="meta-mono ${state.serConn?'st-ok':'st-dim'}">${state.serConn?'CONNECTED':'IDLE'}</span>
+        <button class="tab-btn" onclick="openAltZ()">Alt+Z</button>
+      </div>
+      <div class="term-out">${state.serLog.map(l => `<div class="${l.t}">${state.serHex ? toHex(l.s) : l.s}</div>`).join('')}</div>
+      <div class="term-prompt">
+        <span class="ps">${state.serLive ? 'LIVE>' : 'TX>'}</span>
+        <input id="serIn" onkeydown="if(event.key==='Enter'){sendSerial(this.value);this.value='';event.stopPropagation();}">
+      </div>
+    </div>`;
+}
+function toHex(str) { return Array.from(str).map(c => c.charCodeAt(0).toString(16).padStart(2,'0').toUpperCase()).join(' '); }
+function sendSerial(v) {
+  if (!v) return;
+  state.serLog.push({ t: 'tx', s: '> ' + v }, { t: 'rx', s: 'OK' });
+  render();
+  const el = document.getElementById('serIn'); if (el) el.focus();
+}
+
+function connectSSH() {
+  state.sshConnected = true;
+  const h = state.sshHosts[state.sshIdx];
+  if (h.mode === 'rex') {
+    state.sshLog = [
+      { t: 'rex', s: `REX  ${h.user}@${h.host}:${h.port}  |  Pane 1/2  |  OWNER (Active)` },
+      { t: 'sys', s: `Connected to Rex daemon via SSH-2.0 — took ownership` },
+      { t: 'rx',  s: `n@mac-mini ~/ws/Gadget3000 % git status -sb\n## main...origin/main\n` },
+    ];
+  } else {
+    state.sshLog = [
+      { t: 'sys', s: `Connected to ${h.user}@${h.host}:${h.port} (SSH-2.0, ${state.sshTerm})` },
+      { t: 'rx',  s: `Welcome to ${h.name} (Linux 6.8 aarch64)` },
+    ];
+  }
+}
+
+function renderSSH() {
+  const h = state.sshHosts[state.sshIdx];
+  const isRex = h && h.mode === 'rex';
+  const hints = isRex
+    ? [['Alt+[]', 'Pane'], ['Alt+Z', 'Menu'], ['Alt+Q', 'Exit']]
+    : [['↑↓', 'Host'], ['↵', state.sshConnected ? 'Send' : 'Connect'], ['Alt+Z', 'Menu'], ['Alt+Q', 'Exit']];
+  setHints(hints);
+
+  document.getElementById('main').innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%">
+      <div class="subbar">
+        <span class="meta-mono" style="color:var(--text);font-weight:600">${isRex ? 'REX' : 'SSH'}</span>
+        <span class="meta-mono">${h.user}@${h.host}:${h.port}</span>
+        <span class="spacer"></span>
+        <span class="meta-mono ${state.sshConnected?'st-ok':''}">${state.sshConnected?(isRex?'REX OWNER':'SSH2 CONNECTED'):'READY'}</span>
+        <button class="tab-btn" onclick="openAltZ()">Alt+Z</button>
+      </div>
+      <div class="term-out">
+        ${state.sshLog.map(l => l.t === 'rex'
+          ? `<div class="rex-bar"><span>${l.s}</span><span>Alt+[ / ] switch pane</span></div>`
+          : `<div class="${l.t}">${l.s}</div>`).join('')}
+      </div>
+      <div class="term-prompt">
+        <span class="ps">${h.user}@${h.name}$</span>
+        <input id="sshIn" onkeydown="if(event.key==='Enter'){sendSSH(this.value);this.value='';event.stopPropagation();}">
+      </div>
+    </div>`;
+}
+function sendSSH(v) {
+  if (!v) return;
+  const h = state.sshHosts[state.sshIdx];
+  state.sshLog.push({ t: 'tx', s: `${h.user}@${h.name}:~$ ${v}` }, { t: 'rx', s: `exec: ${v}` });
+  render();
+  const el = document.getElementById('sshIn'); if (el) el.focus();
+}
+
+function fmEntries() {
+  const base = state.fmTree[state.fmPath] || [];
+  const root = state.fmRootMode ? '/' : '/Gadget3000';
+  if (state.fmPath !== root) {
+    return [{ name: '..', dir: true, isUp: true, size: 'Parent' }, ...base];
+  }
+  return base;
+}
+
+function fmGoUp() {
+  const root = state.fmRootMode ? '/' : '/Gadget3000';
+  if (state.fmPath === root) return false;
+  const idx = state.fmPath.lastIndexOf('/');
+  state.fmPath = idx <= 0 ? '/' : state.fmPath.slice(0, idx);
+  if (!state.fmRootMode && !state.fmPath.startsWith('/Gadget3000')) state.fmPath = '/Gadget3000';
+  state.fmIdx = 0;
+  return true;
+}
+
+function fmOpenSelected() {
+  const list = fmEntries();
+  const f = list[state.fmIdx];
+  if (!f) return;
+  if (f.isUp) { fmGoUp(); render(); return; }
+  if (f.dir) {
+    state.fmPath = state.fmPath === '/' ? '/' + f.name : state.fmPath + '/' + f.name;
+    state.fmIdx = 0;
+    render();
+  } else if (f.name.endsWith('.md')) {
+    state.mdFile = f.name;
+    openView('markdown');
+  } else {
+    toast('Opened ' + f.name);
+  }
+}
+
+function renderFiles() {
+  setHints([['↑↓', 'Select'], ['↵', 'Open'], ['←', 'Up'], ['Alt+Z', 'Menu'], ['Esc', 'Home']]);
+  const list = fmEntries();
+  if (state.fmIdx >= list.length) state.fmIdx = 0;
+  const f = list[state.fmIdx] || { name: '(empty)', size: '' };
+
+  const segs = state.fmPath === '/' ? ['/'] : ['/', ...state.fmPath.split('/').filter(Boolean)];
+  const crumbsHtml = segs.map((s, i) => {
+    const p = i === 0 ? '/' : '/' + segs.slice(1, i + 1).join('/');
+    const allowed = state.fmRootMode || p.startsWith('/Gadget3000');
+    if (!allowed) return '';
+    return `<span class="fm-crumb ${i===segs.length-1?'cur':''}" onclick="state.fmPath='${p}';state.fmIdx=0;render()">${s === '/' ? 'SD /' : s}</span>` +
+           (i < segs.length - 1 ? '<span class="fm-sep">&gt;</span>' : '');
+  }).join('');
+
+  document.getElementById('main').innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%">
+      <div class="fm-topbar">
+        <div class="fm-crumbs">${crumbsHtml}</div>
+        <div class="fm-right-ctrl">
+          <span>${list.length} ITEMS</span>
+          <button class="scope-btn" onclick="state.fmRootMode=!state.fmRootMode;state.fmPath=state.fmRootMode?'/':'/Gadget3000';state.fmIdx=0;render()">
+            ${state.fmRootMode ? 'Scope: SD /' : 'Scope: /Gadget3000'}
+          </button>
+        </div>
+      </div>
+      <div class="split" style="flex:1;min-height:0">
+        <div class="pane-left fm">
+          <div class="menu-list">
+            ${list.map((x, i) => `
+              <div class="menu-row compact ${i===state.fmIdx?'focused':''}"
+                   onclick="if(state.fmIdx===${i}){fmOpenSelected()}else{state.fmIdx=${i};render()}">
+                <span class="row-title">${x.isUp ? '↩ ..' : (x.dir ? '/ ' : '') + x.name}</span>
+                <span class="row-meta">${x.size}</span>
+              </div>`).join('')}
+          </div>
+        </div>
+        <div class="pane-right">
+          <div class="pane-hdr"><span>${f.name}</span><span class="hdr-val">${f.size}</span></div>
+          ${f.preview ? `<div class="term-out">${f.preview}</div>`
+            : f.isImg ? `<div class="viewfinder"><canvas class="vf-canvas" id="fmImg" width="780" height="540"></canvas></div>`
+            : `<div class="detail-body"><table class="kv-table"><tr><td class="k">Type</td><td class="v">${f.isUp?'Parent Directory':'Directory'}</td></tr><tr><td class="k">Location</td><td class="v">${state.fmPath}</td></tr><tr><td class="k">Entries</td><td class="v">${f.size}</td></tr></table></div>`}
+        </div>
+      </div>
+    </div>`;
+  if (f.isImg) drawSyntheticFeed('fmImg', f.name);
+}
+
+function renderMedia() {
+  setHints([['↑↓', 'Connection'], ['↵', 'Play/Stop'], ['Space', 'Snapshot'], ['Alt+Z', 'Menu'], ['Esc', 'Home']]);
+  const s = state.streams[state.streamIdx];
+  document.getElementById('main').innerHTML = `
+    <div class="split">
+      <div class="pane-left narrow">
+        <div class="pane-hdr"><span>CONNECTIONS</span><span class="hdr-val">${state.streams.length + 1}</span></div>
+        <div class="menu-list">
+          ${state.streams.map((x, i) => `
+            <div class="menu-row compact ${i===state.streamIdx?'focused':''}" onclick="state.streamIdx=${i};render()">
+              <span class="row-title">${x.name}</span>
+              <span class="row-meta">${x.codec}</span>
+            </div>`).join('')}
+          <div class="menu-row compact" onclick="openView('uvc')">
+            <span class="row-title">USB Video Class</span>
+            <span class="row-meta">${state.uvcRes}</span>
+          </div>
+        </div>
+      </div>
+      <div class="pane-right">
+        <div class="pane-hdr">
+          <span>${s.name} (${s.url})</span>
+          <span class="hdr-val ${state.streamPlaying?'st-ok':''}">${state.streamPlaying?`${s.codec} 30 FPS`:'STOPPED'}</span>
+        </div>
+        <div class="viewfinder">
+          <canvas class="vf-canvas" id="mediaCanvas" width="960" height="580"></canvas>
+          <div class="vf-hud">${s.name.toUpperCase()} · ${s.codec} 30 FPS</div>
+        </div>
+      </div>
+    </div>`;
+  drawSyntheticFeed('mediaCanvas', s.name.toUpperCase());
+}
+
+function renderUVC() {
+  setHints([['Space', 'Snapshot'], ['Alt+Z', 'Menu'], ['Esc', 'Home']]);
+  document.getElementById('main').innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%">
+      <div class="viewfinder">
+        <canvas class="vf-canvas" id="uvcCanvas" width="1280" height="642"></canvas>
+        <div class="vf-hud">USB VIDEO CLASS · ${state.uvcRes} MJPEG · 30 FPS</div>
+        <div class="vf-hud right">/Gadget3000/dcim (${state.uvcShots})</div>
+      </div>
+    </div>`;
+  drawSyntheticFeed('uvcCanvas', `USB VIDEO CLASS (${state.uvcRes})`);
+}
+
+function renderKVM() {
+  setHints([['Alt+Z', 'Menu'], ['Alt+Q', 'Exit']]);
+  document.getElementById('main').innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%">
+      <div class="viewfinder" id="kvmVf" onclick="kvmTouch(event)">
+        <canvas class="vf-canvas" id="kvmCanvas" width="1280" height="642"></canvas>
+        <div class="kvm-cursor" id="kvmCursor"></div>
+        <div class="vf-hud">KVM · ${state.kvmRes} MJPEG · 30 FPS (HW JPEG+PPA)</div>
+        <div class="vf-hud right">CH9329 HID · ${state.kvmMouseAbs ? 'ABS' : 'REL'} · ${state.kvmBaud}</div>
+      </div>
+    </div>`;
+  drawSyntheticFeed('kvmCanvas', 'NANOKVM-USB TARGET DISPLAY (Click = Absolute Mouse, Esc -> Target)');
+}
+
+function kvmTouch(ev) {
+  const vf = document.getElementById('kvmVf');
+  const cur = document.getElementById('kvmCursor');
+  if (!vf || !cur) return;
+  const r = vf.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+  const ny = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
+  cur.style.left = (nx * 100) + '%';
+  cur.style.top  = (ny * 100) + '%';
+  cur.style.display = 'block';
+  toast(`CH9329 Mouse ABS (${Math.round(nx*4095)}, ${Math.round(ny*4095)})`);
+}
+
+function drawSyntheticFeed(id, label) {
+  const c = document.getElementById(id);
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  ctx.fillStyle = '#070707';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = '#181818';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < w; x += 64) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+  for (let y = 0; y < h; y += 64) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+  ctx.strokeStyle = '#333';
+  ctx.beginPath();
+  ctx.moveTo(w/2 - 28, h/2); ctx.lineTo(w/2 + 28, h/2);
+  ctx.moveTo(w/2, h/2 - 28); ctx.lineTo(w/2, h/2 + 28);
+  ctx.stroke();
+  ctx.fillStyle = '#666';
+  ctx.font = '14px JetBrainsMono, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, w / 2, h / 2 + 54);
+}
+
+/* =====================================================================
+   Settings Data (exact match with main/apps/app_settings.c)
+   ===================================================================== */
+function fmtMin(m) {
+  if (m === 0) return 'Off';
+  if (m >= 60 && m % 60 === 0) return `${m / 60}h`;
+  if (m > 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return `${m}m`;
+}
+
+function getSettingsRows(catIdx) {
+  switch (catIdx) {
+    case 0: return [ // Network
+      { k: 'Wi-Fi',      v: state.wifiOn ? '10.0.0.181' : 'Off', fn: () => { state.wifiOn = !state.wifiOn; } },
+      { k: 'SSID',       v: 'La Unifi' },
+      { k: 'Password',   v: '••••••••' },
+      { k: 'Connect',    v: '', fn: () => toast('Connecting to La Unifi...') },
+      { k: 'Disconnect', v: '', fn: () => toast('Disconnected') },
+      { k: 'Scan',       v: '', fn: () => toast('Scanned 8 networks') },
+    ];
+    case 1: return [ // Date & Time
+      { k: 'NTP',      v: state.ntpOn ? 'On' : 'Off', fn: () => { state.ntpOn = !state.ntpOn; } },
+      { k: '24-Hour',  v: state.use24h ? 'On' : 'Off', fn: () => { state.use24h = !state.use24h; } },
+      { k: 'Timezone', v: state.tz, fn: () => { state.tz = state.tz === 'CST (UTC+8)' ? 'UTC' : 'CST (UTC+8)'; } },
+      { k: 'Sync Now', v: '', fn: () => toast('NTP synced -> RX8130CE RTC') },
+      { k: 'Date',     v: '2026-12-27' },
+      { k: 'Time',     v: document.getElementById('sbClock').textContent },
+    ];
+    case 2: return [ // Display (no progress bar on Brightness, Dim/Sleep/Turn Off After)
+      { k: 'Theme',          v: state.theme === 'gray' ? 'Gray' : 'Aqua', fn: () => setTheme(state.theme === 'gray' ? 'aqua' : 'gray') },
+      { k: 'Font Size',      v: state.fontLarge ? 'Large' : 'Normal', fn: () => cycleFont() },
+      { k: 'Brightness',     v: `${state.brightness}%`, fn: () => { state.brightness = state.brightness >= 100 ? 40 : state.brightness + 15; } },
+      { k: 'Dim After',      v: fmtMin(state.dimAfterMin), fn: () => { state.dimAfterMin = (state.dimAfterMin + 1) % 121; } },
+      { k: 'Sleep After',    v: fmtMin(state.sleepAfterMin), fn: () => { state.sleepAfterMin = (state.sleepAfterMin + 1) % 241; } },
+      { k: 'Turn Off After', v: fmtMin(state.turnOffAfterMin), fn: () => { state.turnOffAfterMin = (state.turnOffAfterMin + 1) % 481; } },
+    ];
+    case 3: return [ // Sound
+      { k: 'UI Sound', v: state.soundEnabled ? 'On' : 'Off', fn: () => { state.soundEnabled = !state.soundEnabled; } },
+      { k: 'Volume',   v: `${state.soundVolume}%`, fn: () => { state.soundVolume = (state.soundVolume + 20) % 120; } },
+      { k: 'Test',     v: '', fn: () => toast('Played ES8388 UI chime') },
+      { k: 'Output',   v: 'Speaker', info: true },
+    ];
+    case 4: { // USB & Periph. (no Reboot; plain Tab5 Keyboard without green Connected)
+      const plist = getUsbPeripherals();
+      return [
+        { k: 'USB-C Mode',    v: state.usbcMode === 0 ? 'Serial/JTAG' : 'OTG Host', fn: () => { state.usbcMode = 1 - state.usbcMode; } },
+        { k: 'Tab5 Keyboard', v: '', info: true },
+        ...(plist.length === 0
+          ? [{ k: 'Peripherals', v: 'None', info: true }]
+          : plist.map(p => ({ k: p.name, v: '1', info: true }))),
+      ];
+    }
+    case 5: return [ // Language
+      { k: 'Language',    v: 'English' },
+      { k: 'Chinese IME', v: state.imeScheme === 0 ? 'Pinyin (拼)' : 'Wubi86 (五)', fn: () => { state.imeScheme = 1 - state.imeScheme; if (state.imeIdx > 0) state.imeIdx = state.imeScheme + 1; renderStatusBar(); } },
+    ];
+    case 6: return [ // Nextcloud (Auto Sync On/Off)
+      { k: 'Auto Sync', v: state.ncAutoSync ? 'On' : 'Off', fn: () => { state.ncAutoSync = !state.ncAutoSync; renderStatusBar(); } },
+      { k: 'Server',    v: state.ncUrl },
+      { k: 'Username',  v: state.ncUser },
+      { k: 'Password',  v: '••••••••' },
+      { k: 'Folder',    v: state.ncDir },
+      { k: 'Test',      v: '', fn: () => toast('WebDAV PROPFIND 207 OK') },
+      { k: 'Sync Now',  v: '', fn: () => { state.ncMode = 1; renderStatusBar(); toast('Syncing...'); setTimeout(() => { state.ncMode = 0; renderStatusBar(); toast('Synced'); }, 1200); } },
+    ];
+    case 7: return [ // Bluetooth
+      { k: 'Bluetooth',     v: state.btConnected ? 'Connected' : 'On', fn: () => { state.btConnected = !state.btConnected; renderStatusBar(); } },
+      { k: 'Scan',          v: '', fn: () => toast('Scanning BLE devices...') },
+      { k: 'Disconnect',    v: '', fn: () => { state.btConnected = false; renderStatusBar(); toast('Disconnected'); } },
+      { k: 'Forget Remote', v: state.btConnected ? `${state.btRemoteName} ${state.btRemoteBat}%` : `${state.btRemoteName} (Saved)`, fn: () => toast('Cleared saved remote') },
+    ];
+    default: return [ // About (Go to Tab5Launcher + SD Card status here!)
+      { k: 'Go to Tab5Launcher', v: '', fn: () => toast('Booting -> Tab5Launcher (app0)') },
+      { k: 'Reboot',  v: '', fn: () => toast('Rebooting ESP32-P4...') },
+      { k: 'Version', v: '0.1.0', info: true },
+      { k: 'SD Card', v: 'Mounted (22.2 / 64.0 GB)', info: true },
+      { k: 'Memory',  v: 'PSRAM 24180 KB / SRAM 138 KB', info: true },
+      { k: 'Power',   v: state.batMode === 3 ? 'USB' : (state.batMode === 1 ? '8.36 V (100%) CHG' : '7.92 V (84%)'), info: true },
+      { k: 'Uptime',  v: '01:14:32', info: true },
+    ];
+  }
+}
+
+/* =====================================================================
+   Alt+Z Dual-Tab Overlay (Scheme A)
+   ===================================================================== */
+function buildAppCtxItems() {
+  if (state.view === 'markdown') {
+    return [
+      { label: state.mdMode === 'table' ? 'Switch to Markdown' : 'Switch to Table', val: 'Tab', fn: () => { state.mdMode = state.mdMode==='table'?'markdown':'table'; } },
+      { label: 'Add Row', fn: () => { state.table.push(state.table[0].map(() => '')); } },
+      { label: 'Delete Row', fn: () => { if (state.table.length > 2) state.table.pop(); } },
+      { label: 'Add Column', fn: () => { state.table.forEach((r, i) => r.push(i===0?`Col ${r.length+1}`:'')); } },
+      { label: 'Save to SD', val: 'Ctrl+S', fn: () => toast('Saved ' + state.mdFile) },
+    ];
+  }
+  if (state.view === 'serial') {
+    return [
+      { label: state.serConn ? 'Disconnect' : 'Connect', fn: () => { state.serConn = !state.serConn; } },
+      { label: 'Transport', val: state.serTrans, fn: () => { state.serTrans = state.serTrans==='USB'?'BLE':'USB'; } },
+      { label: 'Baud Rate', val: state.serBaud, fn: () => { const b=['9600','57600','115200','460800','921600']; state.serBaud=b[(b.indexOf(state.serBaud)+1)%b.length]; } },
+      { label: 'Send Mode', val: state.serLive ? 'Live' : 'Line', fn: () => { state.serLive = !state.serLive; } },
+      { label: 'Display', val: state.serHex ? 'HEX' : 'ASCII', fn: () => { state.serHex = !state.serHex; } },
+      { label: 'Save Log to SD', fn: () => toast('Saved /Gadget3000/logs/serial.log') },
+      { label: 'Clear Buffer', danger: true, fn: () => { state.serLog = []; } },
+    ];
+  }
+  if (state.view === 'ssh') {
+    return [
+      { label: 'Take Over Ownership', val: 'Rex', fn: () => toast('Rex ownership taken') },
+      { label: 'Next Pane', val: 'Alt+]', fn: () => toast('Switched Rex pane') },
+      { label: 'Send Mode', val: state.sshLive ? 'Live' : 'Line', fn: () => { state.sshLive = !state.sshLive; } },
+      { label: 'Disconnect & Exit', danger: true, fn: () => { state.sshConnected = false; goHome(); } },
+    ];
+  }
+  if (state.view === 'files') {
+    return [
+      { label: state.fmRootMode ? 'Switch to /Gadget3000' : 'Switch to SD Root (/)', fn: () => { state.fmRootMode = !state.fmRootMode; state.fmPath = state.fmRootMode ? '/' : '/Gadget3000'; state.fmIdx = 0; } },
+      { label: 'New Folder', fn: () => toast('Created folder') },
+      { label: 'Rename', fn: () => toast('Renamed item') },
+      { label: 'Delete', danger: true, fn: () => toast('Deleted item') },
+    ];
+  }
+  if (state.view === 'media') {
+    return [
+      { label: state.streamPlaying ? 'Stop Stream' : 'Play Stream', val: '↵', fn: () => { state.streamPlaying = !state.streamPlaying; } },
+      { label: 'Snapshot to SD', val: 'Space', fn: () => toast('Saved /Gadget3000/dcim/CAM_snap.jpg') },
+      { label: 'Open USB Video Class', fn: () => openView('uvc') },
+    ];
+  }
+  if (state.view === 'uvc') {
+    return [
+      { label: 'Capture Photo', val: 'Space', fn: () => { state.uvcShots++; toast('Saved UVC photo to /Gadget3000/dcim'); } },
+      ...state.uvcModes.map(m => ({ label: `Resolution: ${m}`, val: state.uvcRes === m ? 'Active' : '', fn: () => { state.uvcRes = m; } })),
+    ];
+  }
+  if (state.view === 'kvm') {
+    return [
+      { label: 'Send Ctrl+Alt+Del', fn: () => toast('CH9329 -> Ctrl+Alt+Del') },
+      { label: 'Send Alt+Tab',      fn: () => toast('CH9329 -> Alt+Tab') },
+      { label: 'Send Alt+F4',       fn: () => toast('CH9329 -> Alt+F4') },
+      { label: 'Send Win / Meta',   fn: () => toast('CH9329 -> Super') },
+      { label: 'Mouse Mode', val: state.kvmMouseAbs ? 'Absolute' : 'Relative', fn: () => { state.kvmMouseAbs = !state.kvmMouseAbs; } },
+      { label: 'Capture Screenshot', fn: () => toast('Saved /Gadget3000/dcim/KVM_snap.jpg') },
+      { label: 'Reset CH9329 HID',   fn: () => toast('CH9329 RESET sent') },
+      { label: 'Exit KVM', danger: true, fn: () => goHome() },
+    ];
+  }
+  return [];
+}
+
+function openAltZ() {
+  state.ctxOpen = true;
+  state.ctxDual = (state.view !== 'home');
+  state.ctxOnSettings = !state.ctxDual;
+  state.ctxAppItems = buildAppCtxItems();
+  state.ctxAppIdx = 0;
+  state.setCol = 0;
+  state.setOptIdx = 0;
+  document.getElementById('ctxScrim').classList.add('open');
+  renderAltZ();
+}
+
+function closeAltZ() {
+  state.ctxOpen = false;
+  document.getElementById('ctxScrim').classList.remove('open');
+  render();
+}
+
+function renderAltZ() {
+  const panel = document.getElementById('ctxPanel');
+  const appLabelMap = {
+    markdown: 'Markdown & Tables', serial: 'Serial Console', ssh: 'Secure Shell',
+    files: 'File Manager', media: 'Media Streaming', uvc: 'USB Video Class', kvm: 'KVM',
+  };
+
+  // Update bottom keybar hints while Alt+Z / Settings is open!
+  if (!state.ctxOnSettings) {
+    setHints([['↑↓', 'Select'], ['↵', 'Confirm'], ['Tab', 'Settings'], ['Esc', 'Close']]);
+  } else if (state.setCol === 0) {
+    const h = [['↑↓', 'Category'], ['↵', 'Open']];
+    if (state.ctxDual) h.push(['Tab', 'App']);
+    h.push(['Esc', 'Close']);
+    setHints(h);
+  } else {
+    setHints([['↑↓', 'Option'], ['↵', 'Change'], ['←', 'Categories'], ['Esc', 'Close']]);
+  }
+
+  // Scheme A header: dual tabs inside app; single title bar "SETTINGS" on Home (no redundant Esc Close!)
+  const headerHtml = state.ctxDual
+    ? `<div class="ctx-tabbar">
+         <button class="ctx-tab ${!state.ctxOnSettings?'active':''}" onclick="state.ctxOnSettings=false;renderAltZ()">${appLabelMap[state.view]}</button>
+         <button class="ctx-tab ${state.ctxOnSettings?'active':''}" onclick="state.ctxOnSettings=true;state.setCol=0;renderAltZ()">Settings</button>
+       </div>`
+    : `<div class="ctx-tabbar"><div class="ctx-tabbar-title">SETTINGS</div></div>`;
+
+  let bodyHtml = '';
+  if (!state.ctxOnSettings) {
+    bodyHtml = `<div class="ctx-list">
+      ${state.ctxAppItems.map((it, i) => `
+        <div class="ctx-item ${i===state.ctxAppIdx?'focused':''} ${it.danger?'danger':''}"
+             onclick="runCtxAppItem(${i})">
+          <span>${it.label}</span>
+          <span class="ci-v">${it.val || ''}</span>
+        </div>`).join('')}
+    </div>`;
+  } else {
+    const rows = getSettingsRows(state.setCatIdx);
+    const selectableCount = rows.filter(r => !r.info).length;
+    if (state.setOptIdx >= selectableCount) state.setOptIdx = Math.max(0, selectableCount - 1);
+    let selIdx = 0;
+    bodyHtml = `
+      <div class="set-cats">
+        ${SET_CATS.map((c, i) => `
+          <div class="set-cat-row ${i===state.setCatIdx ? (state.setCol===0?'focused':'selected') : ''}"
+               onclick="state.setCatIdx=${i};state.setOptIdx=0;state.setCol=0;renderAltZ()">
+            <span class="ck">${c.key}</span>
+            <span>${c.name}</span>
+          </div>`).join('')}
+      </div>
+      <div class="set-opts">
+        ${rows.map((r) => {
+          if (r.info) {
+            return `<div class="set-row info"><span>${r.k}</span><span class="sr-v ${r.ok?'st-ok':''}">${r.v}</span></div>`;
+          }
+          const idx = selIdx++;
+          return `<div class="set-row ${state.setCol===1&&idx===state.setOptIdx?'focused':''}"
+                       onclick="state.setCol=1;state.setOptIdx=${idx};runSettingsOpt(${idx})">
+                    <span>${r.k}</span>
+                    <span class="sr-v">${r.v}</span>
+                  </div>`;
+        }).join('')}
+      </div>`;
+  }
+
+  panel.innerHTML = `${headerHtml}<div class="ctx-body">${bodyHtml}</div>`;
+}
+
+function runCtxAppItem(i) {
+  const it = state.ctxAppItems[i];
+  closeAltZ();
+  if (it && it.fn) it.fn();
+  render();
+}
+
+function runSettingsOpt(idx) {
+  const rows = getSettingsRows(state.setCatIdx).filter(r => !r.info);
+  if (rows[idx] && rows[idx].fn) rows[idx].fn();
+  renderStatusBar();
+  renderAltZ();
+}
+
+/* =====================================================================
+   Navigation & Main Render
+   ===================================================================== */
+function openView(v) {
+  state.view = v;
+  document.getElementById('periphPop').classList.remove('open');
+  render();
+}
+function goHome() {
+  state.sshConnected = false;
+  openView('home');
+}
+
+function render() {
+  renderStatusBar();
+  if (state.view === 'home') renderHome();
+  else if (state.view === 'markdown') renderMarkdown();
+  else if (state.view === 'serial') renderSerial();
+  else if (state.view === 'ssh') renderSSH();
+  else if (state.view === 'files') renderFiles();
+  else if (state.view === 'media') renderMedia();
+  else if (state.view === 'uvc') renderUVC();
+  else if (state.view === 'kvm') renderKVM();
+}
+
+/* =====================================================================
+   Keyboard Dispatcher (Alt+Z, Alt+Q, Ctrl+[/] reorder, 1-6/9 shortcuts)
+   ===================================================================== */
+window.addEventListener('keydown', (e) => {
+  const activeTag = document.activeElement ? document.activeElement.tagName : '';
+  const typing = (activeTag === 'INPUT' || activeTag === 'TEXTAREA');
+
+  const isMenuChord = e.altKey && (e.code === 'KeyZ' || e.key === 'z' || e.key === 'Z' || e.key === 'Ω');
+  const isQuitChord = e.altKey && (e.code === 'KeyQ' || e.key === 'q' || e.key === 'Q' || e.key === 'œ');
+
+  if (state.dimmed) { toggleDim(); e.preventDefault(); return; }
+
+  if (state.ctxOpen) {
+    e.preventDefault();
+    if (e.key === 'Escape' || isMenuChord) { closeAltZ(); return; }
+    if (e.key === 'Tab' && state.ctxDual) {
+      state.ctxOnSettings = !state.ctxOnSettings;
+      state.setCol = 0;
+      renderAltZ();
+      return;
+    }
+    if (!state.ctxOnSettings) {
+      if (e.key === 'ArrowDown') { state.ctxAppIdx = (state.ctxAppIdx + 1) % state.ctxAppItems.length; renderAltZ(); }
+      else if (e.key === 'ArrowUp') { state.ctxAppIdx = (state.ctxAppIdx - 1 + state.ctxAppItems.length) % state.ctxAppItems.length; renderAltZ(); }
+      else if (e.key === 'Enter') { runCtxAppItem(state.ctxAppIdx); }
+    } else {
+      const opts = getSettingsRows(state.setCatIdx).filter(r => !r.info);
+      if (state.setCol === 0) {
+        if (e.key >= '1' && e.key <= '9') { state.setCatIdx = Number(e.key) - 1; state.setOptIdx = 0; state.setCol = 1; renderAltZ(); }
+        else if (e.key === 'ArrowDown') { state.setCatIdx = (state.setCatIdx + 1) % SET_CATS.length; state.setOptIdx = 0; renderAltZ(); }
+        else if (e.key === 'ArrowUp') { state.setCatIdx = (state.setCatIdx - 1 + SET_CATS.length) % SET_CATS.length; state.setOptIdx = 0; renderAltZ(); }
+        else if (e.key === 'Enter' || e.key === 'ArrowRight') { state.setCol = 1; state.setOptIdx = 0; renderAltZ(); }
+      } else {
+        if (e.key === 'ArrowLeft') { state.setCol = 0; renderAltZ(); }
+        else if (e.key === 'ArrowDown' && opts.length) { state.setOptIdx = (state.setOptIdx + 1) % opts.length; renderAltZ(); }
+        else if (e.key === 'ArrowUp' && opts.length) { state.setOptIdx = (state.setOptIdx - 1 + opts.length) % opts.length; renderAltZ(); }
+        else if (e.key === 'Enter') { runSettingsOpt(state.setOptIdx); }
+      }
+    }
+    return;
+  }
+
+  if (isMenuChord) { e.preventDefault(); openAltZ(); return; }
+  if (isQuitChord && state.view !== 'home') { e.preventDefault(); goHome(); return; }
+
+  if (typing) {
+    if (e.key === 'Escape') { document.activeElement.blur(); e.preventDefault(); }
+    return;
+  }
+
+  if (state.view === 'home') {
+    const subs = getHomeSubItems(HOME_ITEMS[state.homeIdx].id);
+    if (state.homePane === 'left') {
+      if (e.key >= '1' && e.key <= '6') {
+        e.preventDefault();
+        state.homeIdx = Number(e.key) - 1;
+        state.homePane = 'right';
+        state.homeSubIdx = 0;
+        render();
+        return;
+      }
+      if (e.key === 'ArrowDown') { e.preventDefault(); state.homeIdx = (state.homeIdx + 1) % HOME_ITEMS.length; state.homeSubIdx = 0; render(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); state.homeIdx = (state.homeIdx - 1 + HOME_ITEMS.length) % HOME_ITEMS.length; state.homeSubIdx = 0; render(); }
+      else if (e.key === 'ArrowRight' || e.key === 'Enter') { e.preventDefault(); state.homePane = 'right'; state.homeSubIdx = 0; render(); }
+    } else {
+      // Ctrl+[ / Ctrl+] reorders SSH hosts & Media streams
+      if (e.ctrlKey && (e.key === '[' || e.key === ']')) {
+        const cur = subs[state.homeSubIdx];
+        if (cur && cur.sortable) {
+          e.preventDefault();
+          const arr = cur.sortable === 'ssh' ? state.sshHosts : state.streams;
+          const dir = e.key === '[' ? -1 : 1;
+          const ni = cur.idx + dir;
+          if (ni >= 0 && ni < arr.length) {
+            [arr[cur.idx], arr[ni]] = [arr[ni], arr[cur.idx]];
+            state.homeSubIdx += dir;
+            render();
+          }
+          return;
+        }
+      }
+      // Sub-menu quick keys (1..9, T, N, O, U)
+      const hit = subs.findIndex(x => x.key && x.key.toLowerCase() === e.key.toLowerCase());
+      if (hit >= 0) { e.preventDefault(); state.homeSubIdx = hit; runHomeSub(hit); return; }
+
+      if (e.key === 'ArrowLeft' || e.key === 'Escape') { e.preventDefault(); state.homePane = 'left'; render(); }
+      else if (e.key === 'ArrowDown' && subs.length) { e.preventDefault(); state.homeSubIdx = (state.homeSubIdx + 1) % subs.length; render(); }
+      else if (e.key === 'ArrowUp' && subs.length) { e.preventDefault(); state.homeSubIdx = (state.homeSubIdx - 1 + subs.length) % subs.length; render(); }
+      else if (e.key === 'Enter' || e.key === 'ArrowRight') { e.preventDefault(); runHomeSub(state.homeSubIdx); }
+    }
+    return;
+  }
+
+  // ESC stays inside Markdown / Serial / SSH / KVM (use Alt+Q to exit); exits File Manager / Media / UVC
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    if (state.view === 'kvm') { toast('ESC -> Target (use Alt+Q to exit KVM)'); return; }
+    if (state.view === 'files' || state.view === 'media' || state.view === 'uvc') { goHome(); return; }
+    return;
+  }
+
+  if (state.view === 'markdown') {
+    if (e.key === 'Tab') { e.preventDefault(); state.mdMode = state.mdMode==='table'?'markdown':'table'; render(); }
+    else if (state.mdMode === 'table') {
+      if (e.key === 'ArrowDown') { e.preventDefault(); state.cellR = Math.min(state.table.length - 1, state.cellR + 1); render(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); state.cellR = Math.max(0, state.cellR - 1); render(); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); state.cellC = Math.min(state.table[0].length - 1, state.cellC + 1); render(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); state.cellC = Math.max(0, state.cellC - 1); render(); }
+      else if (e.key === 'Enter') { e.preventDefault(); const inp = document.getElementById('cellIn'); if (inp) { inp.focus(); inp.select(); } }
+    }
+  } else if (state.view === 'serial') {
+    if (e.key === 'Tab') { e.preventDefault(); state.serTrans = state.serTrans==='USB'?'BLE':'USB'; render(); }
+    else if (e.key === 'Enter') { e.preventDefault(); const inp = document.getElementById('serIn'); if (inp) inp.focus(); }
+  } else if (state.view === 'ssh') {
+    if (e.key === 'Enter') { e.preventDefault(); const i = document.getElementById('sshIn'); if (i) i.focus(); }
+  } else if (state.view === 'files') {
+    const list = fmEntries();
+    if (e.key === 'ArrowDown' && list.length) { e.preventDefault(); state.fmIdx = (state.fmIdx + 1) % list.length; render(); }
+    else if (e.key === 'ArrowUp' && list.length) { e.preventDefault(); state.fmIdx = (state.fmIdx - 1 + list.length) % list.length; render(); }
+    else if (e.key === 'ArrowLeft' || e.key === 'Backspace') { e.preventDefault(); if (fmGoUp()) render(); }
+    else if (e.key === 'Enter') { e.preventDefault(); fmOpenSelected(); }
+    // ArrowRight intentionally does NOT open .md / .log files (matches firmware rule!)
+  } else if (state.view === 'media') {
+    if (e.key === 'ArrowDown') { e.preventDefault(); state.streamIdx = (state.streamIdx + 1) % state.streams.length; render(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); state.streamIdx = (state.streamIdx - 1 + state.streams.length) % state.streams.length; render(); }
+    else if (e.key === 'Enter') { e.preventDefault(); state.streamPlaying = !state.streamPlaying; render(); }
+    else if (e.key === ' ') { e.preventDefault(); toast('Saved /Gadget3000/dcim/CAM_snap.jpg'); }
+  } else if (state.view === 'uvc') {
+    if (e.key === ' ') { e.preventDefault(); state.uvcShots++; toast('Saved UVC photo'); render(); }
+  }
+});
+
+/* Host simulator helpers */
+function setTheme(t) {
+  state.theme = t;
+  document.getElementById('screen').setAttribute('data-theme', t);
+  document.getElementById('btnThemeGray').classList.toggle('active', t === 'gray');
+  document.getElementById('btnThemeAqua').classList.toggle('active', t === 'aqua');
+}
+function cycleFont() {
+  state.fontLarge = !state.fontLarge;
+  document.documentElement.style.setProperty('--f-delta', state.fontLarge ? '3px' : '0px');
+  document.getElementById('hostFontLbl').textContent = state.fontLarge ? 'Large' : 'Normal';
+  render();
+}
+function toggleDim() {
+  state.dimmed = !state.dimmed;
+  document.getElementById('screen').classList.toggle('dimmed', state.dimmed);
+  document.getElementById('btnDim').textContent = state.dimmed ? 'DIM: On' : 'DIM: Off';
+  document.getElementById('btnDim').classList.toggle('active', state.dimmed);
+}
+function cycleIME() {
+  state.imeIdx = (state.imeIdx + 1) % 3;
+  renderStatusBar();
+}
+function cyclePeriph() {
+  state.periphMode = (state.periphMode + 1) % 4;
+  document.getElementById('hostPeriphLbl').textContent = ['0 (Hidden)', '1 (KBD)', '2 (KVM+)', '4 (+)'][state.periphMode];
+  renderStatusBar();
+}
+function cycleNC() {
+  state.ncMode = (state.ncMode + 1) % 4;
+  state.ncAutoSync = (state.ncMode !== 3);
+  document.getElementById('hostNcLbl').textContent = ['Idle', 'Syncing', 'Error', 'Off'][state.ncMode];
+  renderStatusBar();
+}
+function toggleBtConn() {
+  state.btConnected = !state.btConnected;
+  document.getElementById('hostBtLbl').textContent = state.btConnected ? 'Conn' : 'Idle';
+  renderStatusBar();
+}
+function toggleBat() {
+  state.batMode = (state.batMode + 1) % 4;
+  document.getElementById('hostBatLbl').textContent = ['84%', 'CHG 100%', 'Low 14%', 'USB'][state.batMode];
+  renderStatusBar();
+}
+
+function fitViewport() {
+  const b = document.getElementById('screen');
+  const scale = Math.min(1, (window.innerWidth - 24) / 1280, (window.innerHeight - 62) / 720);
+  b.style.transform = `scale(${scale})`;
+}
+window.addEventListener('resize', fitViewport);
+fitViewport();
+render();
+setInterval(renderStatusBar, 10000);
+</script>
+</body>
+</html>

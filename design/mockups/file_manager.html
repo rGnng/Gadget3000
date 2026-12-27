@@ -1,0 +1,995 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Gadget3000 — File Manager Mockups (1280×720)</title>
+<style>
+  :root {
+    --bg: #000000;
+    --surface: #000000;
+    --panel: #000000;
+    --panel-alt: #101010;
+    --bar: #000000;
+    --bar-text: #BEBEBE;
+    --bar-muted: #767676;
+    --border: #222222;
+    --border-strong: #444444;
+    --text: #BEBEBE;
+    --text-muted: #7A7A7A;
+    --text-dim: #525252;
+    --sel-bg: #1A1A1A;
+    --focus-bg: #888888;
+    --focus-fg: #000000;
+    --focus-muted: #242424;
+    --success: #78A842;
+    --warn: #C89E5A;
+    --danger: #C45C64;
+    --ctx-bg: #080808;
+    --ctx-border: #444444;
+  }
+  .theme-aqua {
+    --bg: #E8EDF3;
+    --surface: #F7FAFD;
+    --panel: #F4F7FB;
+    --panel-alt: #E5ECF4;
+    --bar: #23598F;
+    --bar-text: #F2F7FC;
+    --bar-muted: #B8D0E8;
+    --border: #A1B3C8;
+    --border-strong: #6B85A3;
+    --text: #172D45;
+    --text-muted: #465970;
+    --text-dim: #6F8299;
+    --sel-bg: #D6E0EC;
+    --focus-bg: #1768BB;
+    --focus-fg: #FFFFFF;
+    --focus-muted: #CCE0F5;
+    --success: #236D43;
+    --warn: #865310;
+    --danger: #AF3043;
+    --ctx-bg: #EDF3FA;
+    --ctx-border: #6B85A3;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; border-radius: 0 !important; }
+  body {
+    background: #141414;
+    color: #D0D0D0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px 20px 36px;
+    user-select: none;
+  }
+  .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+
+  .ctrl-bar {
+    width: 1280px; max-width: 100%;
+    display: flex; flex-wrap: wrap; gap: 10px;
+    align-items: center; justify-content: space-between;
+    margin-bottom: 12px; padding: 10px 14px;
+    background: #1C1C1C; border: 1px solid #2E2E2E;
+  }
+  .ctrl-group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .ctrl-label { font-size: 11px; color: #777; text-transform: uppercase; letter-spacing: 0.08em; margin-right: 4px; }
+  .cbtn {
+    background: #242424; color: #BBB; border: 1px solid #383838;
+    padding: 6px 11px; font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+  .cbtn:hover { background: #303030; color: #FFF; }
+  .cbtn.active { background: #888; color: #000; border-color: #AAA; font-weight: 600; }
+
+  .desc-strip {
+    width: 1280px; max-width: 100%;
+    background: #191919; border: 1px solid #2A2A2A;
+    padding: 10px 14px; margin-bottom: 14px;
+    display: flex; justify-content: space-between; align-items: center; gap: 16px;
+    font-size: 13px; color: #AAA;
+  }
+  .desc-strip strong { color: #EEE; }
+  .desc-keys { font-size: 12px; color: #888; white-space: nowrap; }
+
+  .stage-wrap { width: 100%; display: flex; justify-content: center; overflow-x: auto; }
+  .device {
+    width: 1280px; height: 720px; flex-shrink: 0;
+    background: var(--bg); color: var(--text);
+    border: 2px solid #333;
+    position: relative; display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+  }
+
+  /* Status Bar (44px) */
+  .g3k-topbar {
+    height: 44px; background: var(--bar); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px; flex-shrink: 0;
+  }
+  .tb-left { display: flex; align-items: center; gap: 10px; font-size: 14px; letter-spacing: 0.06em; color: var(--bar-muted); }
+  .tb-app { color: var(--bar-text); letter-spacing: 0.02em; }
+  .tb-clock { font-size: 15px; color: var(--bar-muted); letter-spacing: 0.05em; }
+  .tb-right { display: flex; align-items: center; gap: 14px; font-size: 13px; color: var(--bar-text); }
+  .ime-badge { border: 1px solid var(--border-strong); width: 24px; height: 22px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; }
+  .tb-dim { color: var(--bar-muted); }
+
+  /* Content Area (642px) */
+  .g3k-content { flex: 1; display: flex; flex-direction: column; overflow: hidden; position: relative; background: var(--bg); }
+
+  /* Bottom Keybar (34px) */
+  .g3k-keybar {
+    height: 34px; background: var(--panel); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px; flex-shrink: 0;
+  }
+  .hints { display: flex; align-items: center; gap: 16px; }
+  .hint { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+  .keycap { border: 1px solid var(--border-strong); background: var(--panel-alt); color: var(--text); padding: 0 6px; font-size: 11px; line-height: 17px; }
+  .kb-right { font-size: 12px; color: var(--text-muted); }
+
+  /* Common File Manager UI */
+  .pathbar {
+    height: 36px; background: var(--panel-alt); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; flex-shrink: 0;
+  }
+  .path-crumbs { display: flex; align-items: center; gap: 4px; font-size: 14px; color: var(--text); min-width: 0; overflow: hidden; }
+  .path-crumbs .dim { color: var(--text-dim); }
+  .crumb-btn {
+    padding: 2px 5px; cursor: pointer; color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .crumb-btn:hover { background: var(--sel-bg); color: var(--text); }
+  .crumb-btn.cur { color: var(--text); font-weight: 600; cursor: default; }
+  .crumb-btn.cur:hover { background: transparent; }
+  .crumb-sep { color: var(--text-dim); font-size: 12px; }
+  .scope-pill {
+    border: 1px solid var(--border-strong);
+    padding: 2px 10px; font-size: 12px; color: var(--text);
+    background: var(--surface); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .scope-pill.root { border-color: var(--warn); color: var(--warn); }
+
+  .fm-body { flex: 1; display: flex; overflow: hidden; position: relative; }
+  .col { display: flex; flex-direction: column; overflow: hidden; height: 100%; }
+  .col-r { border-right: 1px solid var(--border); }
+  .col-l { border-left: 1px solid var(--border); }
+  .scroll-y { flex: 1; overflow-y: auto; }
+  .scroll-y::-webkit-scrollbar { width: 4px; }
+  .scroll-y::-webkit-scrollbar-thumb { background: var(--border-strong); }
+
+  .col-hdr {
+    height: 32px; background: var(--panel-alt); border-bottom: 1px solid var(--border);
+    padding: 0 14px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--text-muted); letter-spacing: 0.05em; flex-shrink: 0;
+  }
+  .col-hdr.active { border-bottom: 2px solid var(--focus-bg); color: var(--text); }
+
+  .frow {
+    height: 44px; border-bottom: 1px solid var(--border);
+    padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 15px; color: var(--text); cursor: pointer; flex-shrink: 0;
+  }
+  .frow:hover { background: var(--sel-bg); }
+  .frow.sel { background: var(--sel-bg); }
+  .frow.foc { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .frow .fl { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; }
+  .frow .fn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .frow .tag { font-size: 12px; color: var(--text-dim); width: 22px; flex-shrink: 0; }
+  .frow.foc .tag { color: var(--focus-muted); }
+  .frow .fr { font-size: 13px; color: var(--text-muted); white-space: nowrap; flex-shrink: 0; }
+  .frow.foc .fr { color: var(--focus-muted); }
+
+  .frow.dir .fn { color: var(--text); }
+  .frow.foc.dir .fn { color: var(--focus-fg); }
+
+  /* Preview Pane */
+  .prev-wrap { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+  .prev-code {
+    padding: 16px 20px; font-size: 14px; line-height: 1.65;
+    color: var(--text); white-space: pre-wrap; word-break: break-word; overflow-y: auto; flex: 1;
+  }
+  .prev-img-box {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 20px; gap: 12px; background: var(--bg);
+  }
+  .fake-photo {
+    width: 440px; height: 280px; border: 1px solid var(--border-strong);
+    background: linear-gradient(135deg, #1b222a 0%, #0d1117 50%, #242b33 100%);
+    position: relative; display: flex; align-items: center; justify-content: center;
+    color: var(--text-muted); font-size: 13px;
+  }
+  .fake-photo::before {
+    content: ""; position: absolute; inset: 14px; border: 1px dashed rgba(255,255,255,0.14);
+  }
+
+  /* V5 Table */
+  .tbl-hdr {
+    height: 32px; background: var(--panel-alt); border-bottom: 1px solid var(--border-strong);
+    display: grid; grid-template-columns: 1fr 110px 120px 180px;
+    align-items: center; padding: 0 18px;
+    font-size: 12px; color: var(--text-muted); letter-spacing: 0.05em; flex-shrink: 0;
+  }
+  .tbl-row {
+    height: 44px; border-bottom: 1px solid var(--border);
+    display: grid; grid-template-columns: 1fr 110px 120px 180px;
+    align-items: center; padding: 0 18px; font-size: 15px; cursor: pointer;
+  }
+  .tbl-row:hover { background: var(--sel-bg); }
+  .tbl-row.foc { background: var(--focus-bg); color: var(--focus-fg); font-weight: 600; }
+  .tbl-row .m { color: var(--text-muted); font-size: 13px; }
+  .tbl-row.foc .m { color: var(--focus-muted); }
+
+  .peek-drawer {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 560px;
+    background: var(--ctx-bg); border-left: 1px solid var(--ctx-border);
+    display: flex; flex-direction: column; z-index: 8;
+    box-shadow: -16px 0 40px rgba(0,0,0,0.55);
+  }
+
+  /* Overview Grid */
+  .overview-grid { width: 1280px; max-width: 100%; display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+  .ov-card {
+    background: #1B1B1B; border: 1px solid #303030; padding: 10px;
+    cursor: pointer; display: flex; flex-direction: column; gap: 8px;
+  }
+  .ov-card:hover { border-color: #888; }
+  .ov-head { display: flex; justify-content: space-between; font-size: 13px; color: #DDD; }
+  .ov-head span { color: #888; font-size: 12px; }
+  .ov-thumb { width: 610px; height: 343px; overflow: hidden; position: relative; background: #000; }
+  .ov-thumb > .device { transform: scale(0.4765); transform-origin: top left; pointer-events: none; }
+</style>
+</head>
+<body>
+
+<div class="ctrl-bar">
+  <div class="ctrl-group">
+    <span class="ctrl-label">Version</span>
+    <button class="cbtn active" data-v="V1">V1 · Ranger 三栏</button>
+    <button class="cbtn" data-v="V2">V2 · 双栏 + 大预览</button>
+    <button class="cbtn" data-v="V3">V3 · 双面板 Commander</button>
+    <button class="cbtn" data-v="V4">V4 · 快捷侧栏 + 列表 + 预览</button>
+    <button class="cbtn" data-v="V5">V5 · 全宽列表 + 空格预览</button>
+    <button class="cbtn" data-v="ALL">全部对比 (5)</button>
+  </div>
+  <div class="ctrl-group">
+    <span class="ctrl-label">范围</span>
+    <button class="cbtn active" data-scope="g3k">/Gadget3000 (默认)</button>
+    <button class="cbtn" data-scope="root">/ SD Root</button>
+    <button class="cbtn" data-scope="deep">深层测试 (4级目录)</button>
+    <span class="ctrl-label" style="margin-left:8px;">主题</span>
+    <button class="cbtn active" data-theme="gray">Gray</button>
+    <button class="cbtn" data-theme="aqua">Aqua</button>
+  </div>
+</div>
+
+<div class="desc-strip" id="descStrip"></div>
+<div class="stage-wrap" id="stageWrap"></div>
+
+<script>
+/* Unified Gadget3000 directory structure + deep multi-level folders under / SD Root */
+const FS = {
+  '/': [
+    { name: 'Gadget3000', dir: true, date: '2026-12-26 11:05' },
+    { name: 'backups', dir: true, date: '2026-12-24 22:10' },
+    { name: 'media', dir: true, date: '2026-12-21 15:40' },
+    { name: 'System Volume Information', dir: true, date: '2026-10-01 08:00' },
+    { name: 'firmware_backup.bin', size: '6.1 MB', type: 'BIN', date: '2026-12-20 19:14', content: '[Binary file · 6,323,664 bytes]\nESP32-P4 application image' },
+    { name: 'readme.txt', size: '312 B', type: 'TXT', date: '2026-12-12 09:30', content: 'SD Card Root\n------------\nAll Gadget3000 data lives in /Gadget3000/.\nRoot access is enabled manually.' },
+  ],
+  '/System Volume Information': [
+    { name: 'WPSettings.dat', size: '12 B', type: 'DAT', date: '2026-10-01 08:00', content: '[Windows volume metadata · 12 bytes]' },
+  ],
+  '/backups': [
+    { name: '2026', dir: true, date: '2026-12-24 22:10' },
+    { name: '2025', dir: true, date: '2025-12-31 18:00' },
+    { name: 'backup_policy.md', size: '418 B', type: 'MD', date: '2026-11-02 10:00', content: '# Backup Retention\n\n- Keep last 3 firmware images\n- Keep monthly configs under /backups/YYYY/MM/configs/' },
+  ],
+  '/backups/2026': [
+    { name: '12', dir: true, date: '2026-12-24 22:10' },
+    { name: '11', dir: true, date: '2026-11-29 14:15' },
+  ],
+  '/backups/2026/12': [
+    { name: 'firmware', dir: true, date: '2026-12-24 22:10' },
+    { name: 'configs', dir: true, date: '2026-12-23 19:45' },
+    { name: 'release_notes.md', size: '1.2 KB', type: 'MD', date: '2026-12-24 22:08', content: '# 2026-12 Builds\n\n- H.264 smooth drop (~14.5 FPS)\n- Alt+Z dual-tab Settings modal\n- SD auto-remount health monitor' },
+  ],
+  '/backups/2026/12/firmware': [
+    { name: 'gadget3000_v0.9.bin', size: '6.0 MB', type: 'BIN', date: '2026-12-24 22:10', content: '[ESP32-P4 Firmware Image]\nVersion: 0.9.4\nPartition: gadget3000 (0x8D0000)\nSHA256: 9f41e8c2...7a01' },
+    { name: 'tab5_launcher.bin', size: '3.2 MB', type: 'BIN', date: '2026-12-10 11:30', content: '[Tab5Launcher Factory Image]\nPartition: ota_0 (0x10000)' },
+    { name: 'checksums.sha256', size: '214 B', type: 'TXT', date: '2026-12-24 22:11', content: '9f41e8c2d0041b9e...  gadget3000_v0.9.bin\n44c8019ab72de011...  tab5_launcher.bin' },
+  ],
+  '/backups/2026/12/configs': [
+    { name: 'wifi_studio.json', size: '245 B', type: 'JSON', date: '2026-12-23 19:45', content: '{\n  "ssid": "Studio_5G",\n  "ntp": true,\n  "timezone": "CST-8"\n}' },
+    { name: 'ssh_hosts.json', size: '512 B', type: 'JSON', date: '2026-12-23 19:40', content: '[\n  { "name": "tgserver", "host": "10.0.0.12", "port": 2222 },\n  { "name": "lab-pi", "host": "10.0.0.45", "port": 22 }\n]' },
+  ],
+  '/backups/2026/11': [
+    { name: 'config_nov.json', size: '1.4 KB', type: 'JSON', date: '2026-11-29 14:15', content: '{\n  "version": "0.8.2",\n  "theme": "gray"\n}' },
+  ],
+  '/backups/2025': [
+    { name: 'archive', dir: true, date: '2025-12-31 18:00' },
+  ],
+  '/backups/2025/archive': [
+    { name: 'legacy_notes.md', size: '680 B', type: 'MD', date: '2025-12-31 18:00', content: '# 2025 Archive\n\nInitial Tab5 prototype bring-up notes.' },
+  ],
+  '/media': [
+    { name: 'photos', dir: true, date: '2026-12-21 15:40' },
+    { name: 'audio', dir: true, date: '2026-12-05 11:20' },
+  ],
+  '/media/photos': [
+    { name: 'field_trip', dir: true, date: '2026-12-21 15:40' },
+  ],
+  '/media/photos/field_trip': [
+    { name: 'day1', dir: true, date: '2026-12-20 17:12' },
+    { name: 'day2', dir: true, date: '2026-12-21 15:40' },
+  ],
+  '/media/photos/field_trip/day1': [
+    { name: 'antenna_tower.jpg', size: '198.4 KB', type: 'JPG', date: '2026-12-20 17:12', img: true, dim: '1280 × 720 · JPEG' },
+    { name: 'rack_front.jpg', size: '142.0 KB', type: 'JPG', date: '2026-12-20 16:05', img: true, dim: '800 × 600 · JPEG' },
+  ],
+  '/media/photos/field_trip/day2': [
+    { name: 'oscilloscope.jpg', size: '165.8 KB', type: 'JPG', date: '2026-12-21 15:40', img: true, dim: '1280 × 720 · JPEG' },
+  ],
+  '/media/audio': [
+    { name: 'test_tone_1khz.wav', size: '176 KB', type: 'WAV', date: '2026-12-05 11:20', content: '[PCM WAV · 44.1 kHz · 16-bit mono · 2.0 s]' },
+  ],
+  '/Gadget3000': [
+    { name: 'notes', dir: true, date: '2026-12-26 10:42' },
+    { name: 'dcim', dir: true, date: '2026-12-25 18:15' },
+    { name: 'logs', dir: true, date: '2026-12-26 09:10' },
+    { name: 'ssh', dir: true, date: '2026-12-25 22:04' },
+    { name: 'config.json', size: '1.8 KB', type: 'JSON', date: '2026-12-26 11:01', content: '{\n  "wifi": { "ssid": "Studio_5G" },\n  "display": { "theme": "gray", "brightness": 80 },\n  "serial": { "baud": 115200, "live": true },\n  "ssh_hosts": [\n    { "name": "tgserver", "host": "10.0.0.12", "port": 2222 }\n  ]\n}' },
+  ],
+  '/Gadget3000/notes': [
+    { name: 'projects', dir: true, date: '2026-12-26 10:15' },
+    { name: '20261226_001.md', size: '2.4 KB', type: 'MD', date: '2026-12-26 10:42', content: '# Field Notes\n\n## Hardware Checks\n- Tab5 ESP32-P4 + C6 running steady\n- H.264 stream pacing ~14.5 FPS, zero freeze\n- SSH Ed25519 + VT100 + CJK 1:2 aligned\n\n## Todo\n- Unify all app directories under /Gadget3000/' },
+    { name: 'hardware_bom.csv', size: '1.1 KB', type: 'CSV', date: '2026-12-25 14:20', content: 'Part,Qty,Unit,Notes\nM5Stack Tab5,1,pcs,ESP32-P4 + C6\nBT580 BLE-RS232,1,pcs,FFF6 UART\nMicroSD 32GB,1,pcs,SPI3 SDSPI' },
+    { name: 'deploy_checklist.md', size: '842 B', type: 'MD', date: '2026-12-24 21:05', content: '# Release Checklist\n\n1. Verify Alt+Z Settings panel\n2. Verify SD auto-remount\n3. Push to rGnng/Gadgets3000' },
+  ],
+  '/Gadget3000/notes/projects': [
+    { name: 'tab5', dir: true, date: '2026-12-26 10:15' },
+  ],
+  '/Gadget3000/notes/projects/tab5': [
+    { name: 'specs', dir: true, date: '2026-12-26 10:15' },
+    { name: 'roadmap.md', size: '910 B', type: 'MD', date: '2026-12-25 19:00', content: '# Tab5 Firmware Roadmap\n\n- Unified /Gadget3000 storage layout\n- Fast File Manager refactor\n- Nextcloud WebDAV background sync' },
+  ],
+  '/Gadget3000/notes/projects/tab5/specs': [
+    { name: 'mipi_dsi_timing.md', size: '1.5 KB', type: 'MD', date: '2026-12-26 10:15', content: '# MIPI-DSI 1280x720\n\n- 2-lane DSI, 60 Hz refresh\n- DPI pixel format RGB565\n- PPA hardware rotation + scaling' },
+    { name: 'sdspi_pins.md', size: '620 B', type: 'MD', date: '2026-12-24 13:20', content: '# MicroSD SPI3 Wiring\n\n- SDSPI mode avoids SDMMC Slot 1 conflict with ESP32-C6 Wi-Fi SDIO\n- Auto health poll every 2.5s' },
+  ],
+  '/Gadget3000/dcim': [
+    { name: '2026-12', dir: true, date: '2026-12-25 18:15' },
+    { name: 'CAM_20261225_181502.jpg', size: '84.2 KB', type: 'JPG', date: '2026-12-25 18:15', img: true, dim: '800 × 600 · JPEG' },
+    { name: 'CAM_20261225_162011.jpg', size: '112.5 KB', type: 'JPG', date: '2026-12-25 16:20', img: true, dim: '1280 × 720 · JPEG' },
+  ],
+  '/Gadget3000/dcim/2026-12': [
+    { name: 'bench_capture_01.jpg', size: '96.4 KB', type: 'JPG', date: '2026-12-22 10:08', img: true, dim: '800 × 600 · JPEG' },
+  ],
+  '/Gadget3000/logs': [
+    { name: 'ble', dir: true, date: '2026-12-26 09:10' },
+    { name: 'usb', dir: true, date: '2026-12-25 20:11' },
+    { name: 'BLE_20261226_091022.log', size: '14.6 KB', type: 'LOG', date: '2026-12-26 09:10', content: '=== SESSION START 2026-12-26 09:10:22.104 ===\nAT+VERSION?\r\nBT580 v2.4.1 OK\r\nAT+BATT?\r\n+BATT: 92%\r\n=== SESSION END   2026-12-26 09:14:08.442 ===' },
+  ],
+  '/Gadget3000/logs/ble': [
+    { name: 'BT580_20261224.log', size: '8.2 KB', type: 'LOG', date: '2026-12-24 18:30', content: '=== SESSION START 2026-12-24 18:30:01.012 ===\nUUID: FFF6 (write-without-response + notify)\nBattery: 88%' },
+  ],
+  '/Gadget3000/logs/usb': [
+    { name: 'USB_20261225_201105.log', size: '6.3 KB', type: 'LOG', date: '2026-12-25 20:11', content: '=== SESSION START 2026-12-25 20:11:05.002 ===\n[0.000] Booting ESP32-P4 rev 1.3...\n[0.142] PSRAM 32MB HEX 200MHz OK' },
+  ],
+  '/Gadget3000/ssh': [
+    { name: 'id_ecdsa', size: '227 B', type: 'KEY', date: '2026-12-25 22:04', content: '-----BEGIN EC PRIVATE KEY-----\n[Private key hidden in preview]\n-----END EC PRIVATE KEY-----' },
+    { name: 'id_ecdsa.pub', size: '176 B', type: 'PUB', date: '2026-12-25 22:04', content: 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBB... gadget3000@tab5' },
+  ],
+};
+
+const VERSIONS = {
+  V1: {
+    title: 'V1 · Ranger / Yazi 三栏浏览 (Parent | Current | Preview)',
+    desc: '经典终端三栏：左栏父目录、中栏当前目录、右栏即时预览（选中文件夹显示下级目录，选中文件显示文本/图片）。默认锁定 /Gadget3000，按 / 手动切入 SD 根目录。',
+    keys: '↑↓ 选择 · ←→ 进退目录 · Enter 打开 · / 切根目录 · N 新建 · R 重命名 · Del 删除',
+  },
+  V2: {
+    title: 'V2 · 双栏列表 + 大预览 (List | Preview)',
+    desc: '去掉旧版杂乱的输入框和工具按钮栏，极简双栏：左 500px 列表、右 780px 纯净大预览；顶部单行路径条 + 范围徽章（Gadget3000 / Root）。',
+    keys: '↑↓ 选择 · ← 上级 · Enter 打开 · / 切根目录 · N 新建 · R 重命名 · Del 删除',
+  },
+  V3: {
+    title: 'V3 · Midnight Commander 双面板 (Left | Right)',
+    desc: '经典左右双面板，Tab 切换焦点；可左边开 /Gadget3000、右边手动切 / 根目录，按 C 复制 / M 移动跨目录整理文件，按 Space 弹出快速预览。',
+    keys: 'Tab 切左右栏 · ↑↓ 选择 · ←→ 进退 · C 复制 · M 移动 · Space 预览 · / 切根目录',
+  },
+  V4: {
+    title: 'V4 · 快捷侧栏 + 列表 + 预览 (Bookmarks | List | Preview)',
+    desc: '左栏固定 1–5 统一目录（Notes / Photos / Logs / SSH / Gadget3000）+ 底部 0 / SD Root 一键切根目录；中栏文件列表、右栏实时预览。',
+    keys: '1-5 直达目录 · 0 切根目录 · ↑↓ 选择 · ←→ 进退 · Enter 打开 · N/R/Del 管理',
+  },
+  V5: {
+    title: 'V5 · 全宽明细表 + 空格预览抽屉 (Full Table + Peek)',
+    desc: '1280px 全宽表格（Name / Type / Size / Modified），长文件名零截断；按 Space 从右侧滑出预览抽屉，再按 Space 收起。',
+    keys: '↑↓ 选择 · ← 上级 · Enter 打开 · Space 预览抽屉 · / 切根目录 · N/R/Del 管理',
+  },
+};
+
+const state = {
+  v: 'V1',
+  theme: 'gray',
+  rootMode: false, // false = scoped to /Gadget3000, true = / SD Root allowed
+  cwd: '/Gadget3000/notes',
+  sel: 0,
+  selMem: {},      // path -> remembered cursor index (for back navigation!)
+  // V3 dual pane
+  v3Pane: 0,
+  v3RightCwd: '/backups/2026/12/firmware',
+  v3RightSel: 0,
+  v3RightMem: {},
+  v3Preview: false,
+  // V5 peek drawer
+  v5Peek: true,
+};
+
+function parentOf(p, allowRoot = state.rootMode) {
+  if (p === '/' || (!allowRoot && p === '/Gadget3000')) return null;
+  const idx = p.lastIndexOf('/');
+  if (idx <= 0) return allowRoot ? '/' : '/Gadget3000';
+  const par = p.slice(0, idx);
+  if (!allowRoot && par.length < '/Gadget3000'.length) return '/Gadget3000';
+  return par;
+}
+
+function listDir(path) {
+  return FS[path] || [];
+}
+
+function listWithParent(path, allowRoot = state.rootMode) {
+  const raw = listDir(path);
+  const par = parentOf(path, allowRoot);
+  return par ? [{ name: '..', dir: true, isUp: true, date: '' }, ...raw] : raw;
+}
+
+function shortPath(path, maxLen = 36) {
+  if (path.length <= maxLen) return path;
+  const parts = path.split('/').filter(Boolean);
+  if (parts.length <= 2) return path;
+  return '/.../' + parts.slice(-2).join('/');
+}
+
+function navigateTo(nextPath, focusChildName = null) {
+  if (!FS[nextPath]) return;
+  state.selMem[state.cwd] = state.sel;
+  state.cwd = nextPath;
+  const useUp = (state.v !== 'V1');
+  const items = useUp ? listWithParent(nextPath) : listDir(nextPath);
+  if (focusChildName) {
+    const idx = items.findIndex(it => it.name === focusChildName);
+    state.sel = idx >= 0 ? idx : 0;
+  } else {
+    const mem = state.selMem[nextPath];
+    state.sel = (mem !== undefined && mem < items.length) ? mem : (useUp && items.length > 1 && items[0].isUp ? 1 : 0);
+  }
+}
+
+function navigateUp() {
+  const par = parentOf(state.cwd);
+  if (!par) return;
+  const curName = state.cwd.slice(state.cwd.lastIndexOf('/') + 1);
+  navigateTo(par, curName);
+}
+
+function navigateV3RightTo(nextPath, focusChildName = null) {
+  if (!FS[nextPath]) return;
+  state.v3RightMem[state.v3RightCwd] = state.v3RightSel;
+  state.v3RightCwd = nextPath;
+  const items = listWithParent(nextPath, true);
+  if (focusChildName) {
+    const idx = items.findIndex(it => it.name === focusChildName);
+    state.v3RightSel = idx >= 0 ? idx : 0;
+  } else {
+    const mem = state.v3RightMem[nextPath];
+    state.v3RightSel = (mem !== undefined && mem < items.length) ? mem : (items.length > 1 && items[0].isUp ? 1 : 0);
+  }
+}
+
+function navigateV3RightUp() {
+  const par = parentOf(state.v3RightCwd, true);
+  if (!par) return;
+  const curName = state.v3RightCwd.slice(state.v3RightCwd.lastIndexOf('/') + 1);
+  navigateV3RightTo(par, curName);
+}
+
+function renderPreviewHTML(item, curPath) {
+  if (!item) return `<div class="prev-code mono" style="color:var(--text-dim)">Empty</div>`;
+  if (item.isUp) {
+    const par = parentOf(curPath);
+    return `<div class="prev-code mono" style="color:var(--text-dim)">Parent directory\n\n${par || '/'}</div>`;
+  }
+  if (item.dir) {
+    const subPath = curPath === '/' ? '/' + item.name : curPath + '/' + item.name;
+    const kids = listDir(subPath);
+    if (!kids.length) return `<div class="prev-code mono" style="color:var(--text-dim)">Empty folder</div>`;
+    return `<div class="scroll-y">${kids.map(k => `
+      <div class="frow ${k.dir ? 'dir' : ''}" style="cursor:default">
+        <div class="fl"><span class="tag mono">${k.dir ? '/' : '·'}</span><span class="fn">${k.name}</span></div>
+        <span class="fr mono">${k.dir ? 'DIR' : (k.size || '')}</span>
+      </div>`).join('')}</div>`;
+  }
+  if (item.img) {
+    return `
+      <div class="prev-img-box">
+        <div class="fake-photo mono">${item.name}</div>
+        <div class="mono" style="font-size:13px;color:var(--text-muted)">${item.dim} · ${item.size}</div>
+      </div>`;
+  }
+  return `<div class="prev-code mono">${escapeHtml(item.content || '')}</div>`;
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function renderBreadcrumbs(path) {
+  const segs = [];
+  if (state.rootMode) {
+    segs.push({ label: '/', path: '/' });
+  }
+  const parts = path.split('/').filter(Boolean);
+  let acc = '';
+  for (let i = 0; i < parts.length; i++) {
+    acc += '/' + parts[i];
+    if (!state.rootMode && acc.length < '/Gadget3000'.length) continue;
+    segs.push({ label: parts[i], path: acc });
+  }
+  // Collapse middle segments if deeper than 4 levels
+  let visible = segs;
+  if (segs.length > 4) {
+    visible = [segs[0], { label: '...', ellipsis: true, path: segs[segs.length - 3].path }, ...segs.slice(-2)];
+  }
+  return visible.map((s, idx) => {
+    const isLast = idx === visible.length - 1;
+    const sep = idx > 0 ? `<span class="crumb-sep">/</span>` : '';
+    return `${sep}<span class="crumb-btn ${isLast ? 'cur' : ''}" ${isLast ? '' : `data-crumb="${s.path}"`}>${s.label}</span>`;
+  }).join('');
+}
+
+function renderPathBar(path, rightExtra = '') {
+  return `
+    <div class="pathbar">
+      <div class="path-crumbs mono">
+        <span class="dim">SD:</span>${renderBreadcrumbs(path)}
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;flex-shrink:0;">
+        ${rightExtra}
+        <div class="scope-pill mono ${state.rootMode ? 'root' : ''}" data-togglescope="1" title="切换 /Gadget3000 与 / SD Root">
+          <span>${state.rootMode ? '/ Root' : '/Gadget3000'}</span>
+          <span style="color:var(--text-dim)">/</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderV1() {
+  const parPath = parentOf(state.cwd);
+  const parList = parPath ? listDir(parPath) : [];
+  const curName = state.cwd.slice(state.cwd.lastIndexOf('/') + 1);
+  const curList = listDir(state.cwd);
+  const selItem = curList[state.sel];
+
+  return `
+    ${renderPathBar(state.cwd, `<span class="mono" style="font-size:12px;color:var(--text-muted)">${curList.length} items</span>`)}
+    <div class="fm-body">
+      <div class="col col-r" style="width:240px;background:var(--surface);">
+        <div class="scroll-y">
+          ${parPath ? parList.map(it => `
+            <div class="frow ${it.name === curName ? 'sel' : ''}" data-jumpdir="${parPath === '/' ? '/' + it.name : parPath + '/' + it.name}" data-isdir="${it.dir ? 1 : 0}">
+              <div class="fl"><span class="tag mono">${it.dir ? '/' : '·'}</span><span class="fn">${it.name}</span></div>
+            </div>`).join('') : `
+            <div class="frow" style="color:var(--text-dim);cursor:pointer" data-togglescope="1">
+              <div class="fl"><span class="tag mono">↑</span><span class="fn">/ SD Root</span></div>
+            </div>`}
+        </div>
+      </div>
+      <div class="col col-r" style="width:450px;background:var(--bg);">
+        <div class="scroll-y">
+          ${curList.map((it, i) => `
+            <div class="frow ${it.dir ? 'dir' : ''} ${i === state.sel ? 'foc' : ''}" data-sel="${i}">
+              <div class="fl"><span class="tag mono">${it.dir ? '/' : '·'}</span><span class="fn">${it.name}</span></div>
+              <span class="fr mono">${it.dir ? 'DIR' : it.size}</span>
+            </div>`).join('')}
+        </div>
+      </div>
+      <div class="col" style="flex:1;background:var(--surface);">
+        ${renderPreviewHTML(selItem, state.cwd)}
+      </div>
+    </div>`;
+}
+
+function renderV2() {
+  const curList = listWithParent(state.cwd);
+  if (state.sel >= curList.length) state.sel = Math.max(0, curList.length - 1);
+  const selItem = curList[state.sel];
+  return `
+    ${renderPathBar(state.cwd, `<span class="mono" style="font-size:12px;color:var(--text-muted)">${listDir(state.cwd).length} items</span>`)}
+    <div class="fm-body">
+      <div class="col col-r" style="width:490px;background:var(--surface);">
+        <div class="scroll-y">
+          ${curList.map((it, i) => `
+            <div class="frow ${it.dir ? 'dir' : ''} ${i === state.sel ? 'foc' : ''}" data-sel="${i}">
+              <div class="fl"><span class="tag mono">${it.isUp ? '↑' : (it.dir ? '/' : '·')}</span><span class="fn">${it.name}</span></div>
+              <span class="fr mono">${it.isUp ? 'UP' : (it.dir ? 'DIR' : it.size)}</span>
+            </div>`).join('')}
+        </div>
+      </div>
+      <div class="col" style="flex:1;background:var(--bg);">
+        ${renderPreviewHTML(selItem, state.cwd)}
+      </div>
+    </div>`;
+}
+
+function renderV3() {
+  const leftList = listWithParent(state.cwd);
+  const rightList = listWithParent(state.v3RightCwd, true);
+  if (state.sel >= leftList.length) state.sel = Math.max(0, leftList.length - 1);
+  if (state.v3RightSel >= rightList.length) state.v3RightSel = Math.max(0, rightList.length - 1);
+  const activeItem = state.v3Pane === 0 ? leftList[state.sel] : rightList[state.v3RightSel];
+  const activePath = state.v3Pane === 0 ? state.cwd : state.v3RightCwd;
+
+  return `
+    <div class="fm-body">
+      <div class="col col-r" style="width:50%;background:var(--surface);">
+        <div class="col-hdr ${state.v3Pane === 0 ? 'active' : ''} mono" data-v3pane="0" style="cursor:pointer">
+          <span>${shortPath(state.cwd, 44)}</span><span>${listDir(state.cwd).length}</span>
+        </div>
+        <div class="scroll-y">
+          ${leftList.map((it, i) => `
+            <div class="frow ${it.dir ? 'dir' : ''} ${i === state.sel ? (state.v3Pane === 0 ? 'foc' : 'sel') : ''}" data-v3l="${i}">
+              <div class="fl"><span class="tag mono">${it.isUp ? '↑' : (it.dir ? '/' : '·')}</span><span class="fn">${it.name}</span></div>
+              <span class="fr mono">${it.isUp ? 'UP' : (it.dir ? 'DIR' : it.size)}</span>
+            </div>`).join('')}
+        </div>
+      </div>
+      <div class="col" style="width:50%;background:var(--bg);">
+        <div class="col-hdr ${state.v3Pane === 1 ? 'active' : ''} mono" data-v3pane="1" style="cursor:pointer">
+          <span>${state.v3Preview ? 'PREVIEW · ' + (activeItem ? activeItem.name : '') : shortPath(state.v3RightCwd, 44)}</span>
+          <span style="color:${state.v3RightCwd.startsWith('/Gadget3000') ? 'inherit' : 'var(--warn)'}">${state.v3Preview ? 'Space' : listDir(state.v3RightCwd).length}</span>
+        </div>
+        ${state.v3Preview ? renderPreviewHTML(activeItem, activePath) : `
+          <div class="scroll-y">
+            ${rightList.map((it, i) => `
+              <div class="frow ${it.dir ? 'dir' : ''} ${i === state.v3RightSel ? (state.v3Pane === 1 ? 'foc' : 'sel') : ''}" data-v3r="${i}">
+                <div class="fl"><span class="tag mono">${it.isUp ? '↑' : (it.dir ? '/' : '·')}</span><span class="fn">${it.name}</span></div>
+                <span class="fr mono">${it.isUp ? 'UP' : (it.dir ? 'DIR' : it.size)}</span>
+              </div>`).join('')}
+          </div>`}
+      </div>
+    </div>`;
+}
+
+function renderV4() {
+  const pins = [
+    { k: '1', name: 'Notes',      path: '/Gadget3000/notes' },
+    { k: '2', name: 'Photos',     path: '/Gadget3000/dcim' },
+    { k: '3', name: 'Logs',       path: '/Gadget3000/logs' },
+    { k: '4', name: 'SSH',        path: '/Gadget3000/ssh' },
+    { k: '5', name: 'Gadget3000', path: '/Gadget3000' },
+  ];
+  const curList = listWithParent(state.cwd);
+  if (state.sel >= curList.length) state.sel = Math.max(0, curList.length - 1);
+  const selItem = curList[state.sel];
+  const inRoot = !state.cwd.startsWith('/Gadget3000');
+
+  return `
+    <div class="fm-body">
+      <div class="col col-r" style="width:210px;background:var(--surface);">
+        <div class="scroll-y">
+          ${pins.map(p => `
+            <div class="frow ${(state.cwd === p.path || (p.path !== '/Gadget3000' && state.cwd.startsWith(p.path + '/'))) ? 'sel' : ''}" data-pin="${p.path}">
+              <div class="fl"><span class="tag mono">${p.k}</span><span class="fn">${p.name}</span></div>
+            </div>`).join('')}
+        </div>
+        <div class="frow ${inRoot ? 'sel' : ''}" style="border-top:1px solid var(--border-strong);border-bottom:none;" data-pin="/">
+          <div class="fl"><span class="tag mono" style="color:var(--warn)">0</span><span class="fn" style="color:var(--warn)">/ SD Root</span></div>
+        </div>
+      </div>
+      <div class="col col-r" style="width:450px;background:var(--bg);">
+        <div class="col-hdr active mono"><span>${shortPath(state.cwd, 34)}</span><span>${listDir(state.cwd).length}</span></div>
+        <div class="scroll-y">
+          ${curList.map((it, i) => `
+            <div class="frow ${it.dir ? 'dir' : ''} ${i === state.sel ? 'foc' : ''}" data-sel="${i}">
+              <div class="fl"><span class="tag mono">${it.isUp ? '↑' : (it.dir ? '/' : '·')}</span><span class="fn">${it.name}</span></div>
+              <span class="fr mono">${it.isUp ? 'UP' : (it.dir ? 'DIR' : it.size)}</span>
+            </div>`).join('')}
+        </div>
+      </div>
+      <div class="col" style="flex:1;background:var(--surface);">
+        ${renderPreviewHTML(selItem, state.cwd)}
+      </div>
+    </div>`;
+}
+
+function renderV5() {
+  const curList = listWithParent(state.cwd);
+  if (state.sel >= curList.length) state.sel = Math.max(0, curList.length - 1);
+  const selItem = curList[state.sel];
+  return `
+    ${renderPathBar(state.cwd, `<span class="mono" style="font-size:12px;color:var(--text-muted)">${listDir(state.cwd).length} items</span>`)}
+    <div class="tbl-hdr mono">
+      <span>NAME</span><span>TYPE</span><span>SIZE</span><span style="text-align:right">MODIFIED</span>
+    </div>
+    <div class="fm-body">
+      <div class="scroll-y" style="background:var(--surface);">
+        ${curList.map((it, i) => `
+          <div class="tbl-row ${i === state.sel ? 'foc' : ''}" data-sel="${i}">
+            <span class="fn">${it.isUp ? '↑ ..' : (it.dir ? '/ ' + it.name : it.name)}</span>
+            <span class="m mono">${it.isUp ? 'UP' : (it.dir ? 'DIR' : (it.type || 'FILE'))}</span>
+            <span class="m mono">${it.dir ? '-' : it.size}</span>
+            <span class="m mono" style="text-align:right">${it.date || ''}</span>
+          </div>`).join('')}
+      </div>
+      ${state.v5Peek && selItem ? `
+        <div class="peek-drawer">
+          <div class="col-hdr active mono">
+            <span>${selItem.name}</span>
+            <span style="cursor:pointer" data-v5peek="0">${selItem.isUp ? 'UP' : (selItem.dir ? 'DIR' : selItem.size)}</span>
+          </div>
+          ${renderPreviewHTML(selItem, state.cwd)}
+        </div>` : ''}
+    </div>`;
+}
+
+function renderDeviceHTML(vid) {
+  let body = '';
+  let hints = [
+    ['↑↓', 'Select'], ['←→', 'Folder'], ['Enter', 'Open'], ['/', 'Root'], ['Alt+Z', 'Menu'], ['Esc', 'Exit']
+  ];
+  if (vid === 'V1') body = renderV1();
+  else if (vid === 'V2') body = renderV2();
+  else if (vid === 'V3') {
+    body = renderV3();
+    hints = [['Tab', 'Pane'], ['↑↓', 'Select'], ['C/M', 'Copy/Move'], ['Space', 'Preview'], ['Alt+Z', 'Menu'], ['Esc', 'Exit']];
+  } else if (vid === 'V4') {
+    body = renderV4();
+    hints = [['1-5', 'Folder'], ['0', 'Root'], ['↑↓', 'Select'], ['Enter', 'Open'], ['Alt+Z', 'Menu'], ['Esc', 'Exit']];
+  } else if (vid === 'V5') {
+    body = renderV5();
+    hints = [['↑↓', 'Select'], ['Enter', 'Open'], ['Space', 'Preview'], ['/', 'Root'], ['Alt+Z', 'Menu'], ['Esc', 'Exit']];
+  }
+
+  return `
+    <div class="device ${state.theme === 'aqua' ? 'theme-aqua' : ''}">
+      <div class="g3k-topbar">
+        <div class="tb-left mono"><span>GADGET3000</span><span class="tb-dim">/</span><span class="tb-app">File Manager</span></div>
+        <div class="tb-clock mono">11:09</div>
+        <div class="tb-right mono">
+          <span class="ime-badge">五</span><span class="tb-dim">USB</span><span class="tb-dim">BT</span><span>WiFi</span><span>94%</span>
+        </div>
+      </div>
+      <div class="g3k-content">${body}</div>
+      <div class="g3k-keybar">
+        <div class="hints">${hints.map(([k, l]) => `<div class="hint"><span class="keycap mono">${k}</span><span>${l}</span></div>`).join('')}</div>
+        <div class="kb-right mono">${state.cwd}</div>
+      </div>
+    </div>`;
+}
+
+function bindEvents(root) {
+  const useUp = (state.v !== 'V1');
+  root.querySelectorAll('[data-crumb]').forEach(el => {
+    el.addEventListener('click', () => {
+      navigateTo(el.dataset.crumb);
+      render();
+    });
+  });
+  root.querySelectorAll('[data-sel]').forEach(el => {
+    el.addEventListener('click', () => {
+      const i = parseInt(el.dataset.sel, 10);
+      const list = useUp ? listWithParent(state.cwd) : listDir(state.cwd);
+      const it = list[i];
+      if (i === state.sel && it && it.isUp) {
+        navigateUp();
+      } else if (i === state.sel && it && it.dir) {
+        const next = state.cwd === '/' ? '/' + it.name : state.cwd + '/' + it.name;
+        navigateTo(next);
+      } else {
+        state.sel = i;
+      }
+      render();
+    });
+  });
+  root.querySelectorAll('[data-jumpdir]').forEach(el => {
+    el.addEventListener('click', () => {
+      if (el.dataset.isdir === '1' && FS[el.dataset.jumpdir]) {
+        navigateTo(el.dataset.jumpdir); render();
+      }
+    });
+  });
+  root.querySelectorAll('[data-pin]').forEach(el => {
+    el.addEventListener('click', () => {
+      const p = el.dataset.pin;
+      state.rootMode = (p === '/');
+      navigateTo(p);
+      syncScopeBtns(); render();
+    });
+  });
+  root.querySelectorAll('[data-togglescope]').forEach(el => {
+    el.addEventListener('click', () => { toggleScope(); });
+  });
+  root.querySelectorAll('[data-v3pane]').forEach(el => {
+    el.addEventListener('click', () => { state.v3Pane = parseInt(el.dataset.v3pane, 10); render(); });
+  });
+  root.querySelectorAll('[data-v3l]').forEach(el => {
+    el.addEventListener('click', () => {
+      state.v3Pane = 0;
+      const i = parseInt(el.dataset.v3l, 10);
+      const list = listWithParent(state.cwd);
+      const it = list[i];
+      if (i === state.sel && it && it.isUp) {
+        navigateUp();
+      } else if (i === state.sel && it && it.dir) {
+        const next = state.cwd === '/' ? '/' + it.name : state.cwd + '/' + it.name;
+        navigateTo(next);
+      } else state.sel = i;
+      render();
+    });
+  });
+  root.querySelectorAll('[data-v3r]').forEach(el => {
+    el.addEventListener('click', () => {
+      state.v3Pane = 1;
+      const i = parseInt(el.dataset.v3r, 10);
+      const list = listWithParent(state.v3RightCwd, true);
+      const it = list[i];
+      if (i === state.v3RightSel && it && it.isUp) {
+        navigateV3RightUp();
+      } else if (i === state.v3RightSel && it && it.dir) {
+        const next = state.v3RightCwd === '/' ? '/' + it.name : state.v3RightCwd + '/' + it.name;
+        navigateV3RightTo(next);
+      } else state.v3RightSel = i;
+      render();
+    });
+  });
+  root.querySelectorAll('[data-v5peek]').forEach(el => {
+    el.addEventListener('click', () => { state.v5Peek = false; render(); });
+  });
+}
+
+function toggleScope() {
+  state.rootMode = !state.rootMode;
+  state.cwd = state.rootMode ? '/' : '/Gadget3000';
+  state.sel = 0;
+  syncScopeBtns();
+  render();
+}
+
+function syncScopeBtns(override) {
+  document.querySelectorAll('[data-scope]').forEach(b => {
+    if (override) {
+      b.classList.toggle('active', b.dataset.scope === override);
+    } else {
+      const want = state.rootMode ? (state.cwd.split('/').filter(Boolean).length >= 4 ? 'deep' : 'root') : 'g3k';
+      b.classList.toggle('active', b.dataset.scope === want);
+    }
+  });
+}
+
+function render() {
+  const wrap = document.getElementById('stageWrap');
+  const desc = document.getElementById('descStrip');
+
+  if (state.v === 'ALL') {
+    desc.innerHTML = `<div><strong>全部 5 套 File Manager 方案对比</strong> — 统一目录 /Gadget3000/{notes, dcim, logs, ssh, config.json}，支持手动切入 / SD Root</div><div class="desc-keys mono">点击放大体验</div>`;
+    wrap.innerHTML = `<div class="overview-grid">
+      ${['V1','V2','V3','V4','V5'].map(id => `
+        <div class="ov-card" data-pick="${id}">
+          <div class="ov-head"><strong>${VERSIONS[id].title}</strong><span>点击放大</span></div>
+          <div class="ov-thumb">${renderDeviceHTML(id)}</div>
+        </div>`).join('')}
+    </div>`;
+    wrap.querySelectorAll('[data-pick]').forEach(c => {
+      c.addEventListener('click', () => {
+        state.v = c.dataset.pick;
+        document.querySelectorAll('[data-v]').forEach(b => b.classList.toggle('active', b.dataset.v === state.v));
+        render();
+      });
+    });
+    return;
+  }
+
+  const info = VERSIONS[state.v];
+  desc.innerHTML = `<div><strong>${info.title}</strong> — ${info.desc}</div><div class="desc-keys mono">${info.keys}</div>`;
+  wrap.innerHTML = renderDeviceHTML(state.v);
+  bindEvents(wrap);
+}
+
+document.querySelectorAll('[data-v]').forEach(b => b.addEventListener('click', () => {
+  state.v = b.dataset.v;
+  document.querySelectorAll('[data-v]').forEach(x => x.classList.toggle('active', x === b));
+  render();
+}));
+document.querySelectorAll('[data-scope]').forEach(b => b.addEventListener('click', () => {
+  if (b.dataset.scope === 'deep') {
+    state.rootMode = true;
+    state.cwd = '/backups/2026/12/firmware';
+    state.sel = state.v === 'V1' ? 0 : 1;
+    syncScopeBtns('deep');
+  } else {
+    state.rootMode = b.dataset.scope === 'root';
+    state.cwd = state.rootMode ? '/' : '/Gadget3000/notes';
+    state.sel = 0;
+    syncScopeBtns(b.dataset.scope);
+  }
+  render();
+}));
+document.querySelectorAll('[data-theme]').forEach(b => b.addEventListener('click', () => {
+  state.theme = b.dataset.theme;
+  document.querySelectorAll('[data-theme]').forEach(x => x.classList.toggle('active', x === b));
+  render();
+}));
+
+window.addEventListener('keydown', (e) => {
+  if (state.v === 'ALL') return;
+  const useUp = (state.v !== 'V1');
+  const list = useUp ? listWithParent(state.cwd) : listDir(state.cwd);
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (state.v === 'V3' && state.v3Pane === 1) {
+      const rl = listWithParent(state.v3RightCwd, true);
+      if (rl.length) state.v3RightSel = (state.v3RightSel + 1) % rl.length;
+    } else if (list.length) {
+      state.sel = (state.sel + 1) % list.length;
+    }
+    render();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (state.v === 'V3' && state.v3Pane === 1) {
+      const rl = listWithParent(state.v3RightCwd, true);
+      if (rl.length) state.v3RightSel = (state.v3RightSel - 1 + rl.length) % rl.length;
+    } else if (list.length) {
+      state.sel = (state.sel - 1 + list.length) % list.length;
+    }
+    render();
+  } else if (e.key === 'ArrowRight' || e.key === 'Enter') {
+    e.preventDefault();
+    if (state.v === 'V3' && state.v3Pane === 1) {
+      const it = listWithParent(state.v3RightCwd, true)[state.v3RightSel];
+      if (it && it.isUp) { navigateV3RightUp(); render(); }
+      else if (it && it.dir) {
+        const next = state.v3RightCwd === '/' ? '/' + it.name : state.v3RightCwd + '/' + it.name;
+        navigateV3RightTo(next); render();
+      }
+    } else {
+      const it = list[state.sel];
+      if (it && it.isUp) { navigateUp(); render(); }
+      else if (it && it.dir) {
+        const next = state.cwd === '/' ? '/' + it.name : state.cwd + '/' + it.name;
+        navigateTo(next); render();
+      }
+    }
+  } else if (e.key === 'ArrowLeft' || e.key === 'Backspace') {
+    e.preventDefault();
+    if (state.v === 'V3' && state.v3Pane === 1) {
+      navigateV3RightUp(); render();
+    } else {
+      navigateUp(); render();
+    }
+  } else if (e.key === 'Tab' && state.v === 'V3') {
+    e.preventDefault(); state.v3Pane = state.v3Pane ^ 1; render();
+  } else if (e.key === ' ') {
+    e.preventDefault();
+    if (state.v === 'V5') { state.v5Peek = !state.v5Peek; render(); }
+    else if (state.v === 'V3') { state.v3Preview = !state.v3Preview; render(); }
+  } else if (e.key === '/') {
+    e.preventDefault(); toggleScope();
+  } else if (e.key === 'g' || e.key === 'G') {
+    e.preventDefault();
+    state.rootMode = false; navigateTo('/Gadget3000'); syncScopeBtns('g3k'); render();
+  } else if (state.v === 'V4' && ['1','2','3','4','5','0'].includes(e.key)) {
+    const map = { '1':'/Gadget3000/notes', '2':'/Gadget3000/dcim', '3':'/Gadget3000/logs', '4':'/Gadget3000/ssh', '5':'/Gadget3000', '0':'/' };
+    state.rootMode = (e.key === '0');
+    navigateTo(map[e.key]); syncScopeBtns(); render();
+  }
+});
+
+render();
+</script>
+</body>
+</html>

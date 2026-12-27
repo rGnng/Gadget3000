@@ -89,10 +89,9 @@ static const char *s_tz_values[] = {
 };
 #define TZ_COUNT (sizeof(s_tz_values) / sizeof(s_tz_values[0]))
 
-static const uint16_t s_dim_opts[] = { 0, 1, 2, 5, 10, 15, 30 };
-static const uint16_t s_slp_opts[] = { 0, 2, 5, 10, 15, 30, 60 };
-static const uint16_t s_off_opts[] = { 0, 15, 30, 60, 120 };
-#define ARR_LEN(a) (sizeof(a) / sizeof((a)[0]))
+#define PWR_DIM_MAX_MIN 120
+#define PWR_SLP_MAX_MIN 240
+#define PWR_OFF_MAX_MIN 480
 
 static void render_panel(void);
 static void open_edit_modal(set_edit_field_t field);
@@ -340,31 +339,34 @@ static void adjust_brightness(int delta)
     set_brightness_val(br + delta);
 }
 
-static uint16_t step_u16_opt(uint16_t cur, const uint16_t *opts, size_t n, int delta)
+static uint16_t step_min_1(uint16_t cur, uint16_t max_val, int delta, bool wrap)
 {
-    size_t idx = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (opts[i] == cur) { idx = i; break; }
-        if (opts[i] < cur) idx = i;
+    int next = (int)cur + delta;
+    if (wrap) {
+        if (next > (int)max_val) next = 0;
+        else if (next < 0)       next = (int)max_val;
+    } else {
+        if (next < 0)            next = 0;
+        if (next > (int)max_val) next = (int)max_val;
     }
-    int next = ((int)idx + delta + (int)n) % (int)n;
-    return opts[next];
+    return (uint16_t)next;
 }
 
 static void fmt_min_opt(uint16_t m, char *out, size_t sz)
 {
-    if (m == 0)              snprintf(out, sz, "Off");
+    if (m == 0)                        snprintf(out, sz, "Off");
     else if (m >= 60 && (m % 60) == 0) snprintf(out, sz, "%uh", (unsigned)(m / 60));
-    else                     snprintf(out, sz, "%um", (unsigned)m);
+    else if (m > 60)                   snprintf(out, sz, "%uh %um", (unsigned)(m / 60), (unsigned)(m % 60));
+    else                               snprintf(out, sz, "%um", (unsigned)m);
 }
 
-static void adjust_power_timer(int which, int delta)
+static void adjust_power_timer(int which, int delta, bool wrap)
 {
     g3k_state_lock();
     g3k_sys_settings_t *ss = &g3k_state_get()->settings;
-    if (which == 0)      ss->dim_after_min      = step_u16_opt(ss->dim_after_min,      s_dim_opts, ARR_LEN(s_dim_opts), delta);
-    else if (which == 1) ss->sleep_after_min    = step_u16_opt(ss->sleep_after_min,    s_slp_opts, ARR_LEN(s_slp_opts), delta);
-    else if (which == 2) ss->poweroff_after_min = step_u16_opt(ss->poweroff_after_min, s_off_opts, ARR_LEN(s_off_opts), delta);
+    if (which == 0)      ss->dim_after_min      = step_min_1(ss->dim_after_min,      PWR_DIM_MAX_MIN, delta, wrap);
+    else if (which == 1) ss->sleep_after_min    = step_min_1(ss->sleep_after_min,    PWR_SLP_MAX_MIN, delta, wrap);
+    else if (which == 2) ss->poweroff_after_min = step_min_1(ss->poweroff_after_min, PWR_OFF_MAX_MIN, delta, wrap);
     g3k_state_unlock();
     g3k_state_save_settings();
     hal_power_note_activity();
@@ -819,9 +821,9 @@ static void activate_item(int idx)
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); cycle_theme(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_NAV); cycle_font_size(); }
         else if (idx == 2) { hal_audio_play(HAL_SFX_NAV); step_brightness(); }
-        else if (idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, 1); }
-        else if (idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, 1); }
-        else if (idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, 1); }
+        else if (idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, 1, true); }
+        else if (idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, 1, true); }
+        else if (idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, 1, true); }
         break;
     case SET_TAB_SOUND:
         if (idx == 0)      { toggle_sound_enabled(); }
@@ -886,9 +888,9 @@ static bool adjust_item(int delta)
             return true;
         }
         if (s_idx == 2) { hal_audio_play(HAL_SFX_NAV); adjust_brightness(delta * 10); return true; }
-        if (s_idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, delta); return true; }
-        if (s_idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, delta); return true; }
-        if (s_idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, delta); return true; }
+        if (s_idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, delta, false); return true; }
+        if (s_idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, delta, false); return true; }
+        if (s_idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, delta, false); return true; }
         break;
     case SET_TAB_SOUND:
         if (s_idx == 0) { toggle_sound_enabled(); return true; }
@@ -1233,7 +1235,7 @@ static void render_panel(void)
         make_opt_row(s_body, "Go to Tab5Launcher", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Reboot",       "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_info_row(s_body, "Version", G3K_APP_VERSION, G3K_COL_TEXT_MUTED, NULL);
-        make_info_row(s_body, "SD Card", sd_str, sd_st.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, &s_live_sd_lbl);
+        make_info_row(s_body, "SD Card", sd_str, G3K_COL_TEXT_MUTED, &s_live_sd_lbl);
         make_info_row(s_body, "Memory",  mem, G3K_COL_TEXT_MUTED, &s_live_mem_lbl);
         make_info_row(s_body, "Power",   bat, G3K_COL_TEXT_MUTED, &s_live_bat_lbl);
         make_info_row(s_body, "Uptime",  up,  G3K_COL_TEXT_MUTED, &s_live_up_lbl);
@@ -1317,8 +1319,7 @@ static void settings_poll_cb(lv_timer_t *t)
             char sd_str[64];
             fmt_sd_val(&sd_st, sd_str, sizeof(sd_str));
             lv_label_set_text(s_live_sd_lbl, sd_str);
-            lv_obj_set_style_text_color(s_live_sd_lbl,
-                                        sd_st.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, 0);
+            lv_obj_set_style_text_color(s_live_sd_lbl, G3K_COL_TEXT_MUTED, 0);
         }
         if (s_live_mem_lbl) {
             char mem[64];

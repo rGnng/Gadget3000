@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Minimal HTTP server for Gadget3000 HTML UI prototype.
+"""Minimal HTTP server for Gadget3000 Design Archive & UI Prototypes.
 
-Binds 0.0.0.0:8080 (or PORT env/arg), serves design/preview/index.html at /
+Binds 0.0.0.0:8080 (or PORT env/arg), serves design/index.html at /
 and static assets (including /assets/fonts/*.ttf) from the repository root.
 """
 import http.server
@@ -10,8 +10,8 @@ import socketserver
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-INDEX = ROOT / "design" / "preview" / "index.html"
+ROOT = Path(__file__).resolve().parents[1]
+INDEX = ROOT / "design" / "index.html"
 
 
 class PreviewHandler(http.server.SimpleHTTPRequestHandler):
@@ -20,12 +20,12 @@ class PreviewHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            self.path = "/design/preview/index.html"
+            self.path = "/design/index.html"
         return super().do_GET()
 
     def do_HEAD(self):
         if self.path in ("/", "/index.html"):
-            self.path = "/design/preview/index.html"
+            self.path = "/design/index.html"
         return super().do_HEAD()
 
     def end_headers(self):
@@ -42,7 +42,7 @@ def main():
     if not INDEX.is_file():
         sys.exit(f"Missing {INDEX}")
     with ReusableTCPServer(("0.0.0.0", port), PreviewHandler) as httpd:
-        print(f"Gadget3000 UI preview serving {INDEX} on http://0.0.0.0:{port}/", flush=True)
+        print(f"Gadget3000 Design Archive serving {INDEX} on http://0.0.0.0:{port}/", flush=True)
         httpd.serve_forever()
 
 

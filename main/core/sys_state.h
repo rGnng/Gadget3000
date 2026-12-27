@@ -105,10 +105,19 @@ typedef struct {
     uint8_t  serial_ble_atype;   /* BLE peer addr_type (0=public, 1=random) */
     char     serial_ble_name[40];/* Saved BLE peer display name */
 
-    /* BLE HID Remote (e.g. Ugoos UR02) persistent pairing */
+    /* BLE HID Remote (e.g. Ugoos UR02) persistent pairing & GATT handle cache */
     char     remote_ble_mac[24];
     uint8_t  remote_ble_atype;
     char     remote_ble_name[40];
+    uint8_t  remote_hid_rep_cnt;
+    struct {
+        uint16_t val_handle;
+        uint16_t cccd_handle;
+        uint8_t  report_id;
+        uint8_t  report_type;
+    } remote_hid_reps[8];
+    uint16_t remote_hid_bat_val_h;
+    uint16_t remote_hid_bat_cccd_h;
 
     /* Secure Shell persistent settings */
     uint16_t ssh_default_port;   /* Default 22 */

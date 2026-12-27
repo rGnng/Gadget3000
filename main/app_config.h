@@ -38,12 +38,8 @@
 #define G3K_EXT1_INT_GPIO     50
 #define G3K_TAB5_KBD_ADDR     0x6D
 
-/* NVS Namespaces */
-#define G3K_NVS_NS_SYS        "g3k_sys"
+/* NVS Namespace (essential Wi-Fi credentials only; all other config lives on SD) */
 #define G3K_NVS_NS_WIFI       "g3k_wifi"
-#define G3K_NVS_NS_NC         "g3k_nc"
-#define G3K_NVS_NS_SSH        "g3k_ssh"
-#define G3K_NVS_NS_VID        "g3k_vid"
 
 /* USB-C (J8) port operating mode */
 typedef enum {

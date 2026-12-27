@@ -1,5 +1,6 @@
 #include "hal/hal_tab5_kbd.h"
 #include "hal/hal_input.h"
+#include "hal/hal_power.h"
 #include "core/sys_state.h"
 #include "app_config.h"
 
@@ -9,6 +10,7 @@
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
 #include "bsp/m5stack_tab5.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 static const char *TAG = "hal_tab5_kbd";
@@ -19,15 +21,27 @@ static const char *TAG = "hal_tab5_kbd";
 #define KBD_REG_EVENT_NUM  0x02
 #define KBD_REG_BRIGHTNESS 0x03
 #define KBD_REG_MODE       0x10 /* [0]=0:Normal, 1:HID, 2:Character */
+#define KBD_REG_RGB_MODE   0x11 /* 0:Bind (firmware), 1:Custom (host RGB) */
 #define KBD_REG_HID_EVENT  0x30 /* 2 bytes: [modifier, keycode], 0xFF if empty */
+#define KBD_REG_RGB1_B     0x60
+#define KBD_REG_RGB1_G     0x61
+#define KBD_REG_RGB1_R     0x62
+#define KBD_REG_RGB2_B     0x64
+#define KBD_REG_RGB2_G     0x65
+#define KBD_REG_RGB2_R     0x66
 
-/* Gentle low indicator brightness (0..100; factory default 20 is blinding on bare WS2812E) */
-#define KBD_LED_BRIGHTNESS_DEFAULT  2
+/* Hardcoded constant brightness for the keyboard indicator LED (0..100) */
+#define KBD_LED_BRIGHTNESS_CONST  2
+/* Blink cadence in DIM / SLEEP states (ms) */
+#define KBD_LED_BLINK_ON_MS       500
+#define KBD_LED_BLINK_PERIOD_MS   1500
 
 static i2c_master_bus_handle_t s_ext_bus = NULL;
 static i2c_master_dev_handle_t s_kbd_dev = NULL;
-static volatile bool s_attached = false;
-static uint8_t s_brightness = KBD_LED_BRIGHTNESS_DEFAULT;
+static volatile bool s_attached   = false;
+static bool          s_led_on     = false;
+static bool          s_led_synced = false;
+static int64_t       s_blink_start_us = 0;
 
 static esp_err_t kbd_write_u8(uint8_t reg, uint8_t val)
 {
@@ -38,6 +52,38 @@ static esp_err_t kbd_write_u8(uint8_t reg, uint8_t val)
 static esp_err_t kbd_read(uint8_t reg, uint8_t *out, size_t len)
 {
     return i2c_master_transmit_receive(s_kbd_dev, &reg, 1, out, len, 50);
+}
+
+static void kbd_set_rgb(uint8_t idx, uint8_t r, uint8_t g, uint8_t b)
+{
+    uint8_t base = (idx == 0) ? KBD_REG_RGB1_B : KBD_REG_RGB2_B;
+    kbd_write_u8(base,     b);
+    kbd_write_u8(base + 1, g);
+    kbd_write_u8(base + 2, r);
+}
+
+static void update_kbd_led(void)
+{
+    hal_pwr_state_t pwr = hal_power_get_state();
+    bool want_on = false;
+
+    if (pwr == HAL_PWR_DIMMED || pwr == HAL_PWR_SLEEP) {
+        if (s_blink_start_us == 0) {
+            s_blink_start_us = esp_timer_get_time();
+        }
+        int64_t elapsed_ms = (esp_timer_get_time() - s_blink_start_us) / 1000LL;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        want_on = ((elapsed_ms % KBD_LED_BLINK_PERIOD_MS) < KBD_LED_BLINK_ON_MS);
+    } else {
+        s_blink_start_us = 0;
+        want_on = false;
+    }
+
+    if (!s_led_synced || want_on != s_led_on) {
+        kbd_set_rgb(1, 0, want_on ? 255 : 0, 0);
+        s_led_on     = want_on;
+        s_led_synced = true;
+    }
 }
 
 static void set_attached(bool attached)
@@ -70,7 +116,14 @@ static bool configure_keyboard(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     if (kbd_write_u8(KBD_REG_MODE, 0x01) != ESP_OK) return false;
     if (kbd_write_u8(KBD_REG_INT_CFG, 0x02) != ESP_OK) return false;
-    kbd_write_u8(KBD_REG_BRIGHTNESS, s_brightness);
+    kbd_write_u8(KBD_REG_BRIGHTNESS, KBD_LED_BRIGHTNESS_CONST);
+    /* Custom RGB mode: off while screen is awake, blink green on DIM/SLEEP */
+    kbd_write_u8(KBD_REG_RGB_MODE, 0x01);
+    kbd_set_rgb(0, 0, 0, 0);
+    kbd_set_rgb(1, 0, 0, 0);
+    s_led_on         = false;
+    s_led_synced     = false;
+    s_blink_start_us = 0;
     kbd_write_u8(KBD_REG_EVENT_NUM, 0x00);
     kbd_write_u8(KBD_REG_INT_STA, 0x00);
     return true;
@@ -90,6 +143,9 @@ static void tab5_kbd_task(void *arg)
                 continue;
             }
         }
+
+        /* Keep keyboard green LED synced with awake / dim / sleep state */
+        update_kbd_led();
 
         /* Poll when INT is low (active-low) or periodically to detect detach */
         bool int_low = (gpio_get_level(G3K_EXT1_INT_GPIO) == 0);
@@ -164,12 +220,4 @@ esp_err_t hal_tab5_kbd_init(void)
 bool hal_tab5_kbd_is_attached(void)
 {
     return s_attached;
-}
-
-esp_err_t hal_tab5_kbd_set_brightness(uint8_t pct)
-{
-    if (pct > 100) pct = 100;
-    s_brightness = pct;
-    if (!s_attached || !s_kbd_dev) return ESP_OK;
-    return kbd_write_u8(KBD_REG_BRIGHTNESS, pct);
 }

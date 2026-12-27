@@ -172,7 +172,7 @@ g3k_state_t *g3k_state_get(void);
 int  g3k_state_periph_total_count(const g3k_peripherals_t *p);
 void g3k_state_update_periph_mask(g3k_peripherals_t *p);
 
-/* Persistence (SD card primary /sdcard/Gadget3000/config.json + NVS fallback) */
+/* Persistence: all config on SD (/sdcard/Gadget3000/config.json); Wi-Fi also mirrored in NVS */
 esp_err_t g3k_state_load_sd(void);
 esp_err_t g3k_state_save_settings(void);
 esp_err_t g3k_state_save_wifi(void);

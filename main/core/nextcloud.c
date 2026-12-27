@@ -378,7 +378,11 @@ static bool ensure_remote_dir(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ct
 static bool should_skip_name(const char *name)
 {
     if (!name || !name[0] || name[0] == '.') return true;
-    /* Never upload SSH private keys to cloud */
+    /* Never upload SSH private keys or atomic temp files to cloud */
+    size_t nlen = strlen(name);
+    if (nlen > 4 && strcasecmp(name + nlen - 4, ".tmp") == 0) {
+        return true;
+    }
     if (strcasecmp(name, "id_ecdsa") == 0 ||
         strcasecmp(name, "id_rsa") == 0   ||
         strcasecmp(name, "id_ed25519") == 0) {

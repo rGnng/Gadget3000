@@ -234,7 +234,7 @@ g3k_state_t *g3k_state_get(void)
 void g3k_state_update_periph_mask(g3k_peripherals_t *p)
 {
     uint32_t m = G3K_PERIPH_NONE;
-    if (p->tab5_kbd_attached || p->keyboard_count > 0) m |= G3K_PERIPH_KEYBOARD;
+    if (p->keyboard_count > 0) m |= G3K_PERIPH_KEYBOARD;
     if (p->scanner_count > 0)  m |= G3K_PERIPH_SCANNER;
     if (p->mouse_count > 0)    m |= G3K_PERIPH_MOUSE;
     if (p->gamepad_count > 0)  m |= G3K_PERIPH_GAMEPAD;
@@ -245,12 +245,12 @@ void g3k_state_update_periph_mask(g3k_peripherals_t *p)
 
 int g3k_state_periph_total_count(const g3k_peripherals_t *p)
 {
-    int n = (p->tab5_kbd_attached ? 1 : 0) +
-            p->keyboard_count +
+    int n = p->keyboard_count +
             p->scanner_count +
             p->mouse_count +
             p->gamepad_count +
-            p->serial_count;
+            p->serial_count +
+            p->uvc_count;
     return n;
 }
 

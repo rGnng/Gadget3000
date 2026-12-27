@@ -26,19 +26,34 @@
 
 static const char *TAG = "hal_launcher";
 
-void hal_launcher_return(void)
+static void launcher_return_task(void *arg)
 {
+    (void)arg;
     const esp_partition_t *factory = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
     if (factory) {
         ESP_LOGI(TAG, "Returning to Tab5Launcher (%s @ 0x%06lx)",
                  factory->label, (unsigned long)factory->address);
-        esp_ota_set_boot_partition(factory);
+        esp_err_t err = esp_ota_set_boot_partition(factory);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
+        }
     } else {
         ESP_LOGW(TAG, "Factory partition not found; restarting");
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
+}
+
+void hal_launcher_return(void)
+{
+    /* Must run SPI flash write (esp_ota_set_boot_partition) on an internal-SRAM stack:
+     * LVGL task runs on a PSRAM stack and triggers cache_utils assert if it writes flash directly. */
+    BaseType_t ok = xTaskCreateWithCaps(launcher_return_task, "g3k_ret_lch", 4096, NULL, 10, NULL,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "Failed to spawn internal-SRAM task for launcher return");
+    }
 }
 
 static bool ascii_to_hid(char ch, uint8_t *mod_out, uint8_t *hid_out)

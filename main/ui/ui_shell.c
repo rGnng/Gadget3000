@@ -9,6 +9,7 @@
 #include "apps/app_uvc.h"
 #include "apps/app_files.h"
 #include "apps/app_video.h"
+#include "apps/app_kvm.h"
 #include "core/sys_state.h"
 #include "core/fonts.h"
 #include "core/ime.h"
@@ -142,6 +143,7 @@ static const char *app_title(g3k_app_id_t id)
     case G3K_APP_UVC:      return "USB Video Class";
     case G3K_APP_FILES:    return "File Manager";
     case G3K_APP_VIDEO:    return "Media Streaming";
+    case G3K_APP_KVM:      return "KVM";
     case G3K_APP_SETTINGS: return "Settings";
     default:               return "";
     }
@@ -1206,12 +1208,13 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         return true;
     }
 
-    /* 6. ESC exits back to Home for all apps except 1 (Markdown), 2 (Serial), 3 (SSH) */
+    /* 6. ESC exits back to Home for all apps except 1 (Markdown), 2 (Serial), 3 (SSH), and KVM */
     if (lv_key == LV_KEY_ESC &&
         s_cur_app != G3K_APP_LAUNCHER &&
         s_cur_app != G3K_APP_MARKDOWN &&
         s_cur_app != G3K_APP_SERIAL &&
-        s_cur_app != G3K_APP_SSH) {
+        s_cur_app != G3K_APP_SSH &&
+        s_cur_app != G3K_APP_KVM) {
         if (s_exit_guard_cb && s_exit_guard_cb(s_exit_guard_ctx)) {
             return true;
         }
@@ -1255,6 +1258,7 @@ static void destroy_current_app(void)
     case G3K_APP_UVC:      app_uvc_destroy(); break;
     case G3K_APP_FILES:    app_files_destroy(); break;
     case G3K_APP_VIDEO:    app_video_destroy(); break;
+    case G3K_APP_KVM:      app_kvm_destroy(); break;
     default: break;
     }
 
@@ -1310,6 +1314,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     case G3K_APP_UVC:      app_uvc_create(s_content); break;
     case G3K_APP_FILES:    app_files_create(s_content); break;
     case G3K_APP_VIDEO:    app_video_create(s_content); break;
+    case G3K_APP_KVM:      app_kvm_create(s_content); break;
     default:
         ui_launcher_create(s_content);
         s_cur_app = G3K_APP_LAUNCHER;

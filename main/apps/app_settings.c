@@ -1107,6 +1107,10 @@ static void render_panel(void)
                      umode == G3K_USBC_OTG_HOST ? "OTG Host" : "Serial/JTAG",
                      foc && s_idx == 0, on_row_click, (void *)0, NULL);
 
+        if (periph.tab5_kbd_attached) {
+            make_info_row(s_body, "Tab5 Keyboard", "", G3K_COL_TEXT, NULL);
+        }
+
         int total = g3k_state_periph_total_count(&periph);
         if (total == 0) {
             make_info_row(s_body, "Peripherals", "None", G3K_COL_TEXT_MUTED, NULL);
@@ -1114,7 +1118,6 @@ static void render_panel(void)
             char phdr[32], num[16];
             snprintf(phdr, sizeof(phdr), "PERIPHERALS (%d)", total);
             make_sec_hdr(s_body, phdr);
-            if (periph.tab5_kbd_attached) make_info_row(s_body, "Tab5 Keyboard", "Connected", G3K_COL_SUCCESS, NULL);
             if (periph.keyboard_count) { snprintf(num, sizeof(num), "%u", (unsigned)periph.keyboard_count); make_info_row(s_body, "USB Keyboard",    num, G3K_COL_TEXT, NULL); }
             if (periph.scanner_count)  { snprintf(num, sizeof(num), "%u", (unsigned)periph.scanner_count);  make_info_row(s_body, "Barcode Scanner", num, G3K_COL_TEXT, NULL); }
             if (periph.mouse_count)    { snprintf(num, sizeof(num), "%u", (unsigned)periph.mouse_count);    make_info_row(s_body, "USB Mouse",       num, G3K_COL_TEXT, NULL); }
@@ -1227,7 +1230,7 @@ static void render_panel(void)
                  (unsigned long long)((secs / 60) % 60),
                  (unsigned long long)(secs % 60));
 
-        make_opt_row(s_body, "Tab5Launcher", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_opt_row(s_body, "Go to Tab5Launcher", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Reboot",       "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_info_row(s_body, "Version", G3K_APP_VERSION, G3K_COL_TEXT_MUTED, NULL);
         make_info_row(s_body, "SD Card", sd_str, sd_st.mounted ? G3K_COL_SUCCESS : G3K_COL_TEXT_MUTED, &s_live_sd_lbl);

@@ -33,6 +33,10 @@ extern "C" {
 
 typedef bool (*hal_key_intercept_cb_t)(uint32_t lv_key, uint8_t hid_mod, uint8_t hid_code, void *ctx);
 
+/* Raw HID passthrough hooks (used by KVM to forward full press/release keyboard & 3-button mouse) */
+typedef bool (*hal_raw_kbd_cb_t)(uint8_t mod, const uint8_t keys[6], bool is_tap, void *ctx);
+typedef bool (*hal_raw_mouse_cb_t)(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, void *ctx);
+
 esp_err_t  hal_input_init(lv_display_t *disp);
 lv_group_t *hal_input_get_group(void);
 
@@ -51,6 +55,11 @@ bool hal_input_is_mouse_active(void);
 
 /* Allow active app (e.g. Launcher, Serial Console, SSH) to intercept keys before LVGL */
 void hal_input_set_intercept(hal_key_intercept_cb_t cb, void *ctx);
+
+/* Raw HID passthrough registration & dispatch (returns true if consumed by KVM) */
+void hal_input_set_raw_hid(hal_raw_kbd_cb_t kbd_cb, hal_raw_mouse_cb_t mouse_cb, void *ctx);
+bool hal_input_dispatch_raw_kbd(uint8_t mod, const uint8_t keys[6], bool is_tap);
+bool hal_input_dispatch_raw_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
 
 /* Translate USB HID keycode + modifier to LVGL key / ASCII */
 uint32_t hal_input_hid_to_lvkey(uint8_t mod, uint8_t code);

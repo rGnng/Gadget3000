@@ -25,6 +25,10 @@ static lv_group_t *s_group = NULL;
 static hal_key_intercept_cb_t s_intercept_cb = NULL;
 static void *s_intercept_ctx = NULL;
 
+static hal_raw_kbd_cb_t   s_raw_kbd_cb   = NULL;
+static hal_raw_mouse_cb_t s_raw_mouse_cb = NULL;
+static void              *s_raw_hid_ctx  = NULL;
+
 /* Mouse state */
 static int32_t s_mouse_x = G3K_SCREEN_W / 2;
 static int32_t s_mouse_y = G3K_SCREEN_H / 2;
@@ -167,6 +171,32 @@ void hal_input_set_intercept(hal_key_intercept_cb_t cb, void *ctx)
 {
     s_intercept_cb = cb;
     s_intercept_ctx = ctx;
+}
+
+void hal_input_set_raw_hid(hal_raw_kbd_cb_t kbd_cb, hal_raw_mouse_cb_t mouse_cb, void *ctx)
+{
+    s_raw_kbd_cb   = kbd_cb;
+    s_raw_mouse_cb = mouse_cb;
+    s_raw_hid_ctx  = ctx;
+}
+
+bool hal_input_dispatch_raw_kbd(uint8_t mod, const uint8_t keys[6], bool is_tap)
+{
+    hal_raw_kbd_cb_t cb = s_raw_kbd_cb;
+    if (!cb) return false;
+    if (hal_power_wake_if_asleep()) return true;
+    return cb(mod, keys, is_tap, s_raw_hid_ctx);
+}
+
+bool hal_input_dispatch_raw_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
+{
+    hal_raw_mouse_cb_t cb = s_raw_mouse_cb;
+    if (!cb) return false;
+    if (buttons != 0 || dx != 0 || dy != 0 || wheel != 0) {
+        if (hal_power_wake_if_asleep()) return true;
+    }
+    s_mouse_active_until_us = 0; /* Keep local Tab5 arrow cursor hidden while KVM owns mouse */
+    return cb(buttons, dx, dy, wheel, s_raw_hid_ctx);
 }
 
 static void kbd_read_cb(lv_indev_t *indev, lv_indev_data_t *data)

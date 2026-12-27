@@ -21,9 +21,13 @@ static const char *TAG = "hal_tab5_kbd";
 #define KBD_REG_MODE       0x10 /* [0]=0:Normal, 1:HID, 2:Character */
 #define KBD_REG_HID_EVENT  0x30 /* 2 bytes: [modifier, keycode], 0xFF if empty */
 
+/* Gentle low indicator brightness (0..100; factory default 20 is blinding on bare WS2812E) */
+#define KBD_LED_BRIGHTNESS_DEFAULT  2
+
 static i2c_master_bus_handle_t s_ext_bus = NULL;
 static i2c_master_dev_handle_t s_kbd_dev = NULL;
 static volatile bool s_attached = false;
+static uint8_t s_brightness = KBD_LED_BRIGHTNESS_DEFAULT;
 
 static esp_err_t kbd_write_u8(uint8_t reg, uint8_t val)
 {
@@ -66,6 +70,7 @@ static bool configure_keyboard(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     if (kbd_write_u8(KBD_REG_MODE, 0x01) != ESP_OK) return false;
     if (kbd_write_u8(KBD_REG_INT_CFG, 0x02) != ESP_OK) return false;
+    kbd_write_u8(KBD_REG_BRIGHTNESS, s_brightness);
     kbd_write_u8(KBD_REG_EVENT_NUM, 0x00);
     kbd_write_u8(KBD_REG_INT_STA, 0x00);
     return true;
@@ -105,7 +110,12 @@ static void tab5_kbd_task(void *arg)
                 }
                 if (ev[0] == 0xFF && ev[1] == 0xFF) break;
                 if (ev[1] != 0x00 && ev[1] != 0xFF) {
-                    hal_input_push_hid_key(ev[0], ev[1]);
+                    bool is_local = ((ev[0] & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0) &&
+                                    (ev[1] == 0x1D || ev[1] == 0x14);
+                    uint8_t keys6[6] = { ev[1], 0, 0, 0, 0, 0 };
+                    if (is_local || !hal_input_dispatch_raw_kbd(ev[0], keys6, true)) {
+                        hal_input_push_hid_key(ev[0], ev[1]);
+                    }
                 }
                 count--;
             }
@@ -154,4 +164,12 @@ esp_err_t hal_tab5_kbd_init(void)
 bool hal_tab5_kbd_is_attached(void)
 {
     return s_attached;
+}
+
+esp_err_t hal_tab5_kbd_set_brightness(uint8_t pct)
+{
+    if (pct > 100) pct = 100;
+    s_brightness = pct;
+    if (!s_attached || !s_kbd_dev) return ESP_OK;
+    return kbd_write_u8(KBD_REG_BRIGHTNESS, pct);
 }

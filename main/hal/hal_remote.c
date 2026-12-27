@@ -318,6 +318,11 @@ static void handle_mouse_report(const uint8_t *data, size_t len)
     int8_t  dy    = (int8_t)data[2];
     int8_t  wheel = (len >= 4) ? (int8_t)data[3] : 0;
 
+    if (hal_input_dispatch_raw_mouse(btn & 0x07, dx, dy, wheel)) {
+        s_prev_mouse_btn = btn;
+        return;
+    }
+
     bool left_now  = (btn & 0x01) != 0;
     bool left_prev = (s_prev_mouse_btn & 0x01) != 0;
     bool right_rise = ((btn & 0x02) != 0) && ((s_prev_mouse_btn & 0x02) == 0);

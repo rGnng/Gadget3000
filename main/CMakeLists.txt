@@ -5,6 +5,7 @@ idf_component_register(
         "core/sd_config.c"
         "core/ssh_key.c"
         "core/rex_client.c"
+        "core/ch9329.c"
         "core/fonts.c"
         "core/ime.c"
         "core/theme.c"
@@ -17,6 +18,7 @@ idf_component_register(
         "hal/hal_remote.c"
         "hal/hal_input.c"
         "hal/hal_tab5_kbd.c"
+        "hal/tusb_uvc_host.c"
         "hal/hal_usb.c"
         "hal/hal_launcher.c"
         "ui/ui_shell.c"
@@ -32,6 +34,7 @@ idf_component_register(
         "apps/app_uvc.c"
         "apps/app_files.c"
         "apps/app_video.c"
+        "apps/app_kvm.c"
     INCLUDE_DIRS
         "."
     EMBED_FILES

@@ -6,6 +6,7 @@
 #include "apps/app_uvc.h"
 #include "apps/app_files.h"
 #include "apps/app_video.h"
+#include "apps/app_kvm.h"
 #include "apps/app_settings.h"
 #include "core/fonts.h"
 #include "core/ime.h"
@@ -42,6 +43,7 @@ static const launcher_item_t s_items[] = {
     { G3K_APP_SSH,      "3", "Secure Shell",      "SECURE SHELL" },
     { G3K_APP_FILES,    "4", "File Manager",      "FILE MANAGER" },
     { G3K_APP_VIDEO,    "5", "Media Streaming",   "MEDIA STREAMING" },
+    { G3K_APP_KVM,      "6", "KVM",               "KVM" },
 };
 
 #define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
@@ -57,6 +59,7 @@ static const char    *s_ser_eols[]   = { "CR", "CRLF", "LF", "None" };
 static const char    *s_ssh_terms[]  = { "dumb", "vt100", "xterm" };
 static const uint16_t s_ssh_kas[]    = { 0, 15, 30, 60, 120 };
 static const uint16_t s_ssh_tos[]    = { 5, 10, 15, 30, 60 };
+static const uint32_t s_kvm_bauds[]  = { 57600, 9600, 115200 };
 
 typedef enum {
     SUB_ACT_MD_NEW_TABLE = 0,
@@ -84,6 +87,9 @@ typedef enum {
     SUB_ACT_FILES_DIR,
     SUB_ACT_VID_NEW,
     SUB_ACT_VID_STREAM,
+    SUB_ACT_KVM_START,
+    SUB_ACT_KVM_SET_MOUSE,
+    SUB_ACT_KVM_SET_BAUD,
 } sub_act_t;
 
 typedef enum {
@@ -364,6 +370,25 @@ static void build_sub_items(g3k_app_id_t app_id)
         add_sub("CONNECTIONS", 'U', "USB Video Class",    uvc_r,              SUB_ACT_UVC_START, 0, NULL);
         add_sub("MEDIA",       'N', "New Network Stream", "+",                SUB_ACT_VID_NEW,  -1, NULL);
         add_sub("MEDIA",       'O', "Open Photos",        "/Gadget3000/dcim", SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
+        break;
+    }
+
+    case G3K_APP_KVM: {
+        char st_r[32] = "Ready";
+        bool has_uvc = hal_usb_uvc_is_present();
+        bool has_ser = hal_usb_serial_is_present();
+        if (has_uvc && has_ser)      snprintf(st_r, sizeof(st_r), "UVC + HID");
+        else if (has_uvc)            snprintf(st_r, sizeof(st_r), "UVC only");
+        else if (has_ser)            snprintf(st_r, sizeof(st_r), "HID only");
+        else                         snprintf(st_r, sizeof(st_r), "No USB");
+
+        char baud_r[16];
+        snprintf(baud_r, sizeof(baud_r), "%lu", (unsigned long)app_kvm_get_baud());
+
+        add_sub("NANOKVM-USB", '1', "Open KVM",      st_r,                                          SUB_ACT_KVM_START,     0, NULL);
+        add_sub("NANOKVM-USB", '2', "Open Captures", "/Gadget3000/dcim",                            SUB_ACT_UVC_DCIM,      0, G3K_DIR_DCIM);
+        add_sub("SETTINGS",     0,  "Mouse Mode",    app_kvm_get_mouse_abs() ? "Absolute" : "Relative", SUB_ACT_KVM_SET_MOUSE, 0, NULL);
+        add_sub("SETTINGS",     0,  "Baud Rate",     baud_r,                                        SUB_ACT_KVM_SET_BAUD,  0, NULL);
         break;
     }
 
@@ -1741,7 +1766,8 @@ static bool is_adjustable_act(sub_act_t act)
     return act == SUB_ACT_SER_SET_BAUD || act == SUB_ACT_SER_SET_LIVE ||
            act == SUB_ACT_SER_SET_EOL || act == SUB_ACT_SER_SET_BLE_PROF ||
            act == SUB_ACT_SSH_SET_LIVE || act == SUB_ACT_SSH_SET_TERM ||
-           act == SUB_ACT_SSH_SET_KA || act == SUB_ACT_SSH_SET_TO;
+           act == SUB_ACT_SSH_SET_KA || act == SUB_ACT_SSH_SET_TO ||
+           act == SUB_ACT_KVM_SET_MOUSE || act == SUB_ACT_KVM_SET_BAUD;
 }
 
 static void update_launcher_hints(void)
@@ -1906,6 +1932,23 @@ static bool adjust_sub_item(int idx, int delta)
         if (nxt != cur) { s->ssh_timeout = s_ssh_tos[nxt]; changed = true; }
         break;
     }
+    case SUB_ACT_KVM_SET_MOUSE: {
+        app_kvm_set_mouse_abs(!app_kvm_get_mouse_abs());
+        changed = true;
+        break;
+    }
+    case SUB_ACT_KVM_SET_BAUD: {
+        size_t cnt = sizeof(s_kvm_bauds) / sizeof(s_kvm_bauds[0]);
+        int cur = 0;
+        uint32_t cur_b = app_kvm_get_baud();
+        for (size_t i = 0; i < cnt; i++) {
+            if (s_kvm_bauds[i] == cur_b) { cur = (int)i; break; }
+        }
+        int nxt = (cur + (delta > 0 ? 1 : -1) + (int)cnt) % (int)cnt;
+        app_kvm_set_baud(s_kvm_bauds[nxt]);
+        changed = true;
+        break;
+    }
     default:
         break;
     }
@@ -1923,7 +1966,8 @@ static bool adjust_sub_item(int idx, int delta)
            act == SUB_ACT_SER_SET_BLE_PROF ||
            act == SUB_ACT_SSH_SET_LIVE ||
            act == SUB_ACT_SSH_SET_TERM || act == SUB_ACT_SSH_SET_KA ||
-           act == SUB_ACT_SSH_SET_TO;
+           act == SUB_ACT_SSH_SET_TO ||
+           act == SUB_ACT_KVM_SET_MOUSE || act == SUB_ACT_KVM_SET_BAUD;
 }
 
 static void execute_sub_item(int idx)
@@ -1940,6 +1984,8 @@ static void execute_sub_item(int idx)
     case SUB_ACT_SSH_SET_TERM:
     case SUB_ACT_SSH_SET_KA:
     case SUB_ACT_SSH_SET_TO:
+    case SUB_ACT_KVM_SET_MOUSE:
+    case SUB_ACT_KVM_SET_BAUD:
         adjust_sub_item(idx, 1);
         return;
     case SUB_ACT_SER_SET_BLE_RX:
@@ -2000,6 +2046,9 @@ static void execute_sub_item(int idx)
     case SUB_ACT_VID_STREAM:
         app_video_set_next_launch(it->param);
         ui_shell_open_app(G3K_APP_VIDEO);
+        break;
+    case SUB_ACT_KVM_START:
+        ui_shell_open_app(G3K_APP_KVM);
         break;
     default:
         break;
@@ -2328,6 +2377,7 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         case '3': target = 2; break;
         case '4': target = 3; break;
         case '5': target = 4; break;
+        case '6': target = 5; break;
         default: break;
         }
         if (target >= 0 && (size_t)target < LAUNCHER_COUNT) {

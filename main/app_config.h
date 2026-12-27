@@ -66,5 +66,6 @@ typedef enum {
     G3K_APP_UVC      = 4,
     G3K_APP_FILES    = 5,
     G3K_APP_VIDEO    = 6,
+    G3K_APP_KVM      = 7,
     G3K_APP_SETTINGS = 9,
 } g3k_app_id_t;

@@ -266,7 +266,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         g3k_state_unlock();
 
         ESP_LOGI(TAG, "Got IP: %s (RSSI %d)", s->wifi.ip_str, (int)ap.rssi);
-        esp_wifi_set_ps(hal_power_get_state() == HAL_PWR_SLEEP ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+        hal_wifi_set_power_save(hal_power_get_state() == HAL_PWR_SLEEP);
         hal_wifi_sync_ntp();
     }
 }
@@ -392,10 +392,17 @@ size_t hal_wifi_get_scan_results(hal_wifi_ap_t *out, size_t max_count)
 void hal_wifi_set_power_save(bool deep_ps)
 {
     if (!s_inited || !s_started) return;
-    wifi_ps_type_t mode = deep_ps ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+    wifi_ps_type_t mode = deep_ps ? WIFI_PS_MAX_MODEM : WIFI_PS_NONE;
     esp_err_t err = esp_wifi_set_ps(mode);
+    if (err != ESP_OK && !deep_ps) {
+        /* Fallback to MIN_MODEM only if slave BT coex refuses WIFI_PS_NONE */
+        mode = WIFI_PS_MIN_MODEM;
+        err = esp_wifi_set_ps(mode);
+    }
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Wi-Fi PS -> %s", deep_ps ? "MAX_MODEM" : "MIN_MODEM");
+        ESP_LOGI(TAG, "Wi-Fi PS -> %s",
+                 mode == WIFI_PS_MAX_MODEM ? "MAX_MODEM" :
+                 (mode == WIFI_PS_MIN_MODEM ? "MIN_MODEM" : "NONE"));
     }
     if (!deep_ps && !s_user_disconnect && !s_scanning) {
         g3k_state_lock();

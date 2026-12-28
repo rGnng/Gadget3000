@@ -167,7 +167,8 @@ typedef struct {
     uint16_t port;
     char     user[32];
     char     pass[64];
-    uint8_t  mode; /* g3k_ssh_mode_t: 0=SSH (default), 1=Rex */
+    char     cmd[128]; /* Optional startup command run after SSH shell connects */
+    uint8_t  mode;     /* g3k_ssh_mode_t: 0=SSH (default), 1=Rex */
 } g3k_ssh_host_t;
 
 typedef struct {

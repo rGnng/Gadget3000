@@ -19,14 +19,16 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 static const char *TAG = "app_md";
 
-#define MAX_TBL_ROWS 32
-#define MAX_TBL_COLS 10
-#define MAX_CELL_LEN 64
-#define MAX_DOC_LEN  32768
+#define MAX_TBL_ROWS     32
+#define MAX_TBL_COLS     10
+#define MAX_CELL_LEN     64
+#define INIT_DOC_CAP     32768
+#define MAX_DOC_HARD_CAP (4 * 1024 * 1024) /* 4 MB PSRAM safety ceiling */
 
 typedef enum {
     MD_MODE_TEXT = 0,
@@ -58,8 +60,10 @@ static lv_obj_t    *s_unsaved_scrim = NULL;
 static lv_obj_t    *s_unsaved_list  = NULL;
 static int          s_unsaved_idx   = 0;
 
-static char *s_doc_buf = NULL;
-static char  s_cur_dir[384]   = G3K_DIR_NOTES;
+static char  *s_doc_buf        = NULL;
+static size_t s_doc_cap        = 0;
+static bool   s_doc_truncated  = false;
+static char   s_cur_dir[384]   = G3K_DIR_NOTES;
 static char  s_cur_fname[128] = "";
 static char  s_cur_path[520]  = "";
 static bool  s_is_new_file    = true;
@@ -90,6 +94,85 @@ static bool is_separator_row(const char *line)
         else if (*p != '|' && *p != ':' && !isspace((unsigned char)*p)) return false;
     }
     return has_dash;
+}
+
+static bool doc_ensure_cap(size_t need_bytes)
+{
+    size_t target = need_bytes + 1;
+    if (target <= s_doc_cap && s_doc_buf) return true;
+    if (target > MAX_DOC_HARD_CAP) return false;
+    size_t ncap = s_doc_cap ? s_doc_cap : INIT_DOC_CAP;
+    while (ncap < target) {
+        if (ncap >= MAX_DOC_HARD_CAP / 2) { ncap = MAX_DOC_HARD_CAP; break; }
+        ncap *= 2;
+    }
+    char *nb = heap_caps_realloc(s_doc_buf, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nb) nb = realloc(s_doc_buf, ncap);
+    if (!nb) return false;
+    if (!s_doc_buf) nb[0] = '\0';
+    s_doc_buf = nb;
+    s_doc_cap = ncap;
+    return true;
+}
+
+/* Returns true ONLY when the entire document is a single pure pipe-table that fits
+ * losslessly inside MAX_TBL_ROWS x MAX_TBL_COLS x MAX_CELL_LEN (no surrounding prose,
+ * no multiple tables, no truncated rows/columns/cells). */
+static bool is_pure_markdown_table(const char *md)
+{
+    if (!md || !md[0]) return false;
+    uint16_t data_rows = 0;
+    bool seen_table = false;
+    bool seen_blank_after_table = false;
+
+    const char *p = md;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        const char *ls = p;
+        size_t llen = len;
+        if (llen > 0 && ls[llen - 1] == '\r') llen--;
+        while (llen > 0 && isspace((unsigned char)*ls)) { ls++; llen--; }
+        while (llen > 0 && isspace((unsigned char)ls[llen - 1])) llen--;
+        p = nl ? (nl + 1) : (p + len);
+
+        if (llen == 0) {
+            if (seen_table) seen_blank_after_table = true;
+            continue;
+        }
+        /* Any non-pipe line or a second table block -> mixed Markdown document */
+        if (ls[0] != '|' || seen_blank_after_table) return false;
+        if (llen >= 512) return false;
+
+        char line[512];
+        memcpy(line, ls, llen);
+        line[llen] = '\0';
+        seen_table = true;
+        if (is_separator_row(line)) continue;
+
+        /* Verify cell count & cell lengths fit losslessly */
+        uint16_t c = 0;
+        char *cur = line + 1;
+        while (*cur) {
+            char *bar = strchr(cur, '|');
+            if (!bar) {
+                /* Trailing non-whitespace after last pipe -> malformed/mixed line */
+                trim_inplace(cur);
+                if (cur[0] != '\0') return false;
+                break;
+            }
+            *bar = '\0';
+            trim_inplace(cur);
+            if (strlen(cur) >= MAX_CELL_LEN) return false;
+            c++;
+            if (c > MAX_TBL_COLS) return false;
+            cur = bar + 1;
+        }
+        if (c == 0) return false;
+        data_rows++;
+        if (data_rows > MAX_TBL_ROWS) return false;
+    }
+    return data_rows > 0;
 }
 
 static void parse_markdown_to_table(const char *md)
@@ -143,42 +226,60 @@ static void parse_markdown_to_table(const char *md)
     if (s_sel_c >= s_cols) s_sel_c = 0;
 }
 
-static void serialize_table_to_markdown(void)
+static bool doc_append(size_t *pos, const char *s, size_t n)
 {
-    if (!s_doc_buf || !s_cells) return;
+    if (!doc_ensure_cap(*pos + n)) return false;
+    if (n > 0) memcpy(s_doc_buf + *pos, s, n);
+    *pos += n;
+    s_doc_buf[*pos] = '\0';
+    return true;
+}
+
+static bool serialize_table_to_markdown(void)
+{
+    if (!s_cells || !doc_ensure_cap(256)) return false;
     size_t pos = 0;
     s_doc_buf[0] = '\0';
 
     for (uint16_t r = 0; r < s_rows; r++) {
-        pos += snprintf(s_doc_buf + pos, MAX_DOC_LEN - pos, "|");
+        if (!doc_append(&pos, "|", 1)) return false;
         for (uint16_t c = 0; c < s_cols; c++) {
-            pos += snprintf(s_doc_buf + pos, MAX_DOC_LEN - pos, " %s |", s_cells[r][c]);
+            const char *cell = s_cells[r][c];
+            if (!doc_append(&pos, " ", 1) ||
+                !doc_append(&pos, cell, strlen(cell)) ||
+                !doc_append(&pos, " |", 2)) {
+                return false;
+            }
         }
-        pos += snprintf(s_doc_buf + pos, MAX_DOC_LEN - pos, "\n");
+        if (!doc_append(&pos, "\n", 1)) return false;
 
         if (r == 0) {
-            pos += snprintf(s_doc_buf + pos, MAX_DOC_LEN - pos, "|");
+            if (!doc_append(&pos, "|", 1)) return false;
             for (uint16_t c = 0; c < s_cols; c++) {
-                pos += snprintf(s_doc_buf + pos, MAX_DOC_LEN - pos, " --- |");
+                if (!doc_append(&pos, " --- |", 6)) return false;
             }
-            pos += snprintf(s_doc_buf + pos, MAX_DOC_LEN - pos, "\n");
+            if (!doc_append(&pos, "\n", 1)) return false;
         }
     }
+    return true;
 }
 
-static void sync_doc_from_active_view(void)
+static bool sync_doc_from_active_view(void)
 {
-    if (!s_doc_buf) return;
     if (s_mode == MD_MODE_TEXT && s_editor) {
-        ui_editor_get_text(s_editor, s_doc_buf, MAX_DOC_LEN);
+        size_t need = ui_editor_get_text_len(s_editor);
+        if (!doc_ensure_cap(need)) return false;
+        ui_editor_get_text(s_editor, s_doc_buf, s_doc_cap);
+        return true;
     } else if (s_mode == MD_MODE_TABLE) {
         if (s_cells && s_cell_ta && s_sel_r < s_rows && s_sel_c < s_cols) {
             strncpy(s_cells[s_sel_r][s_sel_c], lv_textarea_get_text(s_cell_ta), MAX_CELL_LEN - 1);
             s_cells[s_sel_r][s_sel_c][MAX_CELL_LEN - 1] = '\0';
             if (s_table) lv_table_set_cell_value(s_table, s_sel_r, s_sel_c, s_cells[s_sel_r][s_sel_c]);
         }
-        serialize_table_to_markdown();
+        return serialize_table_to_markdown();
     }
+    return (s_doc_buf != NULL);
 }
 
 static void update_top_header(void);
@@ -494,7 +595,7 @@ static void make_default_stem(char *out, size_t sz)
 
 static void load_file_path(const char *path)
 {
-    if (!path || !s_doc_buf) return;
+    if (!path) return;
     FILE *f = fopen(path, "rb");
     if (!f) {
         ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
@@ -502,10 +603,33 @@ static void load_file_path(const char *path)
         ui_shell_toast("Open failed");
         return;
     }
-    size_t rd = fread(s_doc_buf, 1, MAX_DOC_LEN - 1, f);
+
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz < 0) fsz = 0;
+
+    bool truncated = false;
+    size_t to_read = (size_t)fsz;
+    if (to_read >= MAX_DOC_HARD_CAP) {
+        to_read   = MAX_DOC_HARD_CAP - 1;
+        truncated = true;
+    }
+    if (!doc_ensure_cap(to_read)) {
+        fclose(f);
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("File too large");
+        return;
+    }
+
+    size_t rd = (to_read > 0) ? fread(s_doc_buf, 1, to_read, f) : 0;
     s_doc_buf[rd] = '\0';
+    if (!truncated && (size_t)fsz > 0 && rd < to_read) {
+        truncated = true;
+    }
     fclose(f);
 
+    s_doc_truncated = truncated;
     snprintf(s_cur_path, sizeof(s_cur_path), "%s", path);
     const char *base = strrchr(path, '/');
     if (base && base > path) {
@@ -520,16 +644,29 @@ static void load_file_path(const char *path)
     s_is_new_file = false;
     s_doc_dirty   = false;
 
-    bool looks_table = (s_doc_buf[0] == '|');
+    /* Only auto-open in Sheet mode if the ENTIRE file is a single pure lossless table */
+    bool looks_table = !truncated && is_pure_markdown_table(s_doc_buf);
     s_mode = looks_table ? MD_MODE_TABLE : MD_MODE_TEXT;
     s_cursor_at_end = !looks_table;
     if (looks_table) parse_markdown_to_table(s_doc_buf);
     render_workspace();
+    if (truncated) {
+        ui_shell_toast("File truncated (read-only)");
+    }
 }
 
 static bool write_current_file(void)
 {
-    sync_doc_from_active_view();
+    if (s_doc_truncated) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Read-only: file was truncated");
+        return false;
+    }
+    if (!sync_doc_from_active_view()) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Out of memory");
+        return false;
+    }
     if (!hal_sdcard_is_mounted()) {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("No SD card");
@@ -563,10 +700,14 @@ static bool write_current_file(void)
         snprintf(s_cur_path, sizeof(s_cur_path), "%s/%s", s_cur_dir, fname);
     }
 
-    FILE *f = fopen(s_cur_path, "wb");
+    /* Atomic write: tmp -> fsync -> rename */
+    char tmp_path[540];
+    snprintf(tmp_path, sizeof(tmp_path), "%.519s.tmp", s_cur_path);
+
+    FILE *f = fopen(tmp_path, "wb");
     if (!f) {
         int err_no = errno;
-        ESP_LOGE(TAG, "Save failed '%s': errno=%d (%s)", s_cur_path, err_no, strerror(err_no));
+        ESP_LOGE(TAG, "Save failed '%s': errno=%d (%s)", tmp_path, err_no, strerror(err_no));
         hal_audio_play(HAL_SFX_ERROR);
         char emsg[64];
         snprintf(emsg, sizeof(emsg), "Save failed (%d)", err_no);
@@ -580,9 +721,18 @@ static bool write_current_file(void)
     fclose(f);
 
     if (wr != len) {
+        unlink(tmp_path);
         ESP_LOGE(TAG, "Short write '%s': %u/%u", s_cur_path, (unsigned)wr, (unsigned)len);
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Write error");
+        return false;
+    }
+    unlink(s_cur_path);
+    if (rename(tmp_path, s_cur_path) != 0) {
+        unlink(tmp_path);
+        ESP_LOGE(TAG, "Rename failed '%s' -> '%s'", tmp_path, s_cur_path);
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Save rename failed");
         return false;
     }
     ESP_LOGI(TAG, "Saved '%s' (%u bytes)", s_cur_path, (unsigned)len);
@@ -1047,6 +1197,7 @@ static bool md_exit_guard_cb(void *ctx)
 static void do_new(void)
 {
     if (s_doc_buf) s_doc_buf[0] = '\0';
+    s_doc_truncated = false;
     strcpy(s_cur_dir, G3K_DIR_NOTES);
     s_cur_fname[0] = '\0';
     s_cur_path[0]  = '\0';
@@ -1202,8 +1353,9 @@ static bool md_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 
 void app_markdown_create(lv_obj_t *parent, const char *open_path)
 {
-    if (!s_doc_buf) s_doc_buf = calloc(1, MAX_DOC_LEN);
+    doc_ensure_cap(INIT_DOC_CAP - 1);
     if (!s_cells)   s_cells   = calloc(MAX_TBL_ROWS, sizeof(*s_cells));
+    s_doc_truncated = false;
 
     /* Full-bleed edge-to-edge workspace (no subbar chrome!) */
     s_workspace = g3k_ui_pane(parent, G3K_COL_BG);
@@ -1240,6 +1392,8 @@ void app_markdown_destroy(void)
     }
     s_workspace = s_table = s_cell_ta = s_cell_ref = NULL;
     free(s_doc_buf); s_doc_buf = NULL;
+    s_doc_cap = 0;
+    s_doc_truncated = false;
     free(s_cells);   s_cells = NULL;
     s_mode = MD_MODE_TABLE;
     s_rows = 5;

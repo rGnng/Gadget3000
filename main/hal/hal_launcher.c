@@ -163,7 +163,7 @@ static void sd_fetch_task(void *pv)
         if (cli) esp_http_client_cleanup(cli);
         free(buf);
         free(j);
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 
@@ -174,7 +174,7 @@ static void sd_fetch_task(void *pv)
         esp_http_client_cleanup(cli);
         free(buf);
         free(j);
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 
@@ -187,7 +187,7 @@ static void sd_fetch_task(void *pv)
         esp_http_client_cleanup(cli);
         free(buf);
         free(j);
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 
@@ -201,7 +201,7 @@ static void sd_fetch_task(void *pv)
         esp_http_client_cleanup(cli);
         free(buf);
         free(j);
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
 
@@ -232,7 +232,7 @@ static void sd_fetch_task(void *pv)
     }
     fflush(stdout);
     free(j);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static void handle_serial_cmd(const char *line)
@@ -339,7 +339,7 @@ static void handle_serial_cmd(const char *line)
         }
     } else if (strncasecmp(line, "app ", 4) == 0) {
         int id = atoi(line + 4);
-        if (((id >= 0 && id <= G3K_APP_CALENDAR) || id == G3K_APP_SETTINGS) && bsp_display_lock(1000)) {
+        if (((id >= 0 && id <= G3K_APP_NETDIAG && id != G3K_APP_UTILITY) || id == G3K_APP_SETTINGS) && bsp_display_lock(1000)) {
             ui_shell_open_app((g3k_app_id_t)id);
             bsp_display_unlock();
             printf("@OK app=%d\n", id);

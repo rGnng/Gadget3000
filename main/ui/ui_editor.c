@@ -1691,6 +1691,17 @@ void ui_editor_move_to_end(ui_editor_t *ed)
     ui_editor_refresh_all(ed);
 }
 
+size_t ui_editor_get_text_len(const ui_editor_t *ed)
+{
+    if (!ed || !ed->lines || ed->line_cnt == 0) return 0;
+    size_t total = 0;
+    for (size_t i = 0; i < ed->line_cnt; i++) {
+        total += ed->lines[i].len;
+        if (i + 1 < ed->line_cnt) total++;
+    }
+    return total;
+}
+
 size_t ui_editor_get_text(const ui_editor_t *ed, char *out_buf, size_t out_size)
 {
     if (!out_buf || out_size == 0) return 0;

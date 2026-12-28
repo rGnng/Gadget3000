@@ -16,15 +16,19 @@
 #include <strings.h>
 #include <ctype.h>
 #include <sys/socket.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "mbedtls/base64.h"
 #include "libssh2.h"
 
 static const char *TAG = "app_ssh";
@@ -37,6 +41,7 @@ static const char *TAG = "app_ssh";
 #define SSH_HIST_MAX      100
 #define SSH_HIST_LEN      160
 #define SSH_HIST_PATH     G3K_DIR_CONFIG "/ssh_history.txt"
+#define SSH_KNOWN_HOSTS   G3K_DIR_SSH "/known_hosts"
 
 /* Cell bitfields */
 #define VT_WIDE_CONT      0xFFFFFFFFU
@@ -76,8 +81,13 @@ static lv_obj_t  *s_row_bg[TERM_MAX_VIS_ROWS];
 static lv_obj_t  *s_row_span[TERM_MAX_VIS_ROWS];
 static lv_obj_t  *s_cursor_obj  = NULL;
 static uint32_t   s_rendered_gen[TERM_MAX_VIS_ROWS];
+static uint64_t   s_rendered_hash[TERM_MAX_VIS_ROWS];
+static bool       s_rendered_valid[TERM_MAX_VIS_ROWS];
 static bool       s_rendered_alt[TERM_MAX_VIS_ROWS];
 static size_t     s_rendered_sb[TERM_MAX_VIS_ROWS];
+static int32_t    s_last_cur_r = -999;
+static int32_t    s_last_cur_c = -999;
+static bool       s_last_cur_shown = false;
 
 /* Dual-screen buffers + main scrollback ring (all allocated in PSRAM) */
 static vt_row_t  *s_scroll_buf  = NULL; /* TERM_SCROLL_MAX rows */
@@ -150,6 +160,7 @@ static uint8_t               s_term_idx       = 1;
 static volatile bool         s_running        = false;
 static volatile bool         s_connected      = false;
 static volatile bool         s_worker_alive   = false;
+static volatile bool         s_worker_used_caps = false;
 static volatile bool         s_winch_pending  = false;
 static volatile int          s_active_sock    = -1;
 static volatile ssh_prompt_t s_prompt_mode    = SSH_PROMPT_NONE;
@@ -177,7 +188,7 @@ static ssh_profile_t s_active_prof;
 /* Rex session state (active when s_active_prof.mode == G3K_SSH_MODE_REX) */
 static rex_client_t  *s_rex       = NULL;
 static volatile bool  s_rex_dirty = false;
-static rex_snapshot_t s_rex_snap;
+EXT_RAM_BSS_ATTR static rex_snapshot_t s_rex_snap;
 static char           s_rex_pick_lbls[REX_MAX_BLOCKS][64];
 static char           s_rex_pick_vals[REX_MAX_BLOCKS][24];
 static char           s_rex_pick_ids[REX_MAX_BLOCKS][REX_ID_MAX];
@@ -320,9 +331,14 @@ static void vt_clear_screen_buf(vt_row_t *scr)
 static void term_invalidate_rows(void)
 {
     for (int i = 0; i < TERM_MAX_VIS_ROWS; i++) {
-        s_rendered_gen[i] = 0;
-        s_rendered_sb[i]  = (size_t)-1;
+        s_rendered_gen[i]   = 0;
+        s_rendered_hash[i]  = 0;
+        s_rendered_valid[i] = false;
+        s_rendered_sb[i]    = (size_t)-1;
     }
+    s_last_cur_r     = -999;
+    s_last_cur_c     = -999;
+    s_last_cur_shown = false;
 }
 
 static void term_clear_all(void)
@@ -954,6 +970,45 @@ static void term_feed_bytes(const uint8_t *buf, size_t n)
     }
 }
 
+/* Fast FNV-1a content hash so unchanged TUI redraws skip LVGL spangroup rebuilds */
+static uint64_t hash_vt_row(const vt_row_t *row, int32_t vis_cols)
+{
+    if (!row) return 0;
+    int32_t n = vis_cols < TERM_MAX_COLS ? vis_cols : TERM_MAX_COLS;
+    const uint8_t *p = (const uint8_t *)row->cells;
+    size_t bytes = (size_t)n * sizeof(vt_cell_t);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < bytes; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void span_apply_run(lv_obj_t *sg, uint32_t *span_idx, const char *txt,
+                           uint32_t col, uint8_t opa, bool ul)
+{
+    uint32_t cnt = lv_spangroup_get_span_count(sg);
+    lv_span_t *sp = (*span_idx < cnt) ? lv_spangroup_get_child(sg, (int32_t)*span_idx)
+                                      : lv_spangroup_add_span(sg);
+    if (!sp) return;
+    lv_span_set_text(sp, txt);
+    lv_style_t *st = lv_span_get_style(sp);
+    lv_style_set_text_color(st, lv_color_hex(col));
+    lv_style_set_text_opa(st, opa);
+    lv_style_set_text_decor(st, ul ? LV_TEXT_DECOR_UNDERLINE : LV_TEXT_DECOR_NONE);
+    (*span_idx)++;
+}
+
+static void span_trim_excess(lv_obj_t *sg, uint32_t keep)
+{
+    while (lv_spangroup_get_span_count(sg) > keep) {
+        lv_span_t *sp = lv_spangroup_get_child(sg, (int32_t)(lv_spangroup_get_span_count(sg) - 1));
+        if (!sp) break;
+        lv_spangroup_delete_span(sg, sp);
+    }
+}
+
 /* ==================== FAST INCREMENTAL SPANGROUP RENDERER ==================== */
 static void term_render_row(int vis_i, const vt_row_t *row)
 {
@@ -961,13 +1016,8 @@ static void term_render_row(int vis_i, const vt_row_t *row)
     lv_obj_t *bg = s_row_bg[vis_i];
     if (!sg) return;
 
-    while (lv_spangroup_get_span_count(sg) > 0) {
-        lv_span_t *sp = lv_spangroup_get_child(sg, 0);
-        if (!sp) break;
-        lv_spangroup_delete_span(sg, sp);
-    }
-
     if (!row) {
+        span_trim_excess(sg, 0);
         if (bg) lv_obj_add_flag(bg, LV_OBJ_FLAG_HIDDEN);
         lv_spangroup_refresh(sg);
         return;
@@ -1016,6 +1066,7 @@ static void term_render_row(int vis_i, const vt_row_t *row)
     }
 
     if (last_c < 0) {
+        span_trim_excess(sg, 0);
         lv_spangroup_refresh(sg);
         return;
     }
@@ -1026,6 +1077,7 @@ static void term_render_row(int vis_i, const vt_row_t *row)
     uint8_t  cur_opa = LV_OPA_COVER;
     bool     cur_ul  = false;
     bool     has_run = false;
+    uint32_t span_idx = 0;
 
     for (int32_t c = 0; c <= last_c; c++) {
         const vt_cell_t *cell = &row->cells[c];
@@ -1044,14 +1096,7 @@ static void term_render_row(int vis_i, const vt_row_t *row)
 
         if (has_run && (eff_fg != cur_col || eff_opa != cur_opa || eff_ul != cur_ul || rlen + 6 >= sizeof(run))) {
             run[rlen] = '\0';
-            lv_span_t *sp = lv_spangroup_add_span(sg);
-            if (sp) {
-                lv_span_set_text(sp, run);
-                lv_style_t *st = lv_span_get_style(sp);
-                lv_style_set_text_color(st, lv_color_hex(cur_col));
-                lv_style_set_text_opa(st, cur_opa);
-                if (cur_ul) lv_style_set_text_decor(st, LV_TEXT_DECOR_UNDERLINE);
-            }
+            span_apply_run(sg, &span_idx, run, cur_col, cur_opa, cur_ul);
             rlen = 0;
         }
 
@@ -1068,16 +1113,10 @@ static void term_render_row(int vis_i, const vt_row_t *row)
 
     if (has_run && rlen > 0) {
         run[rlen] = '\0';
-        lv_span_t *sp = lv_spangroup_add_span(sg);
-        if (sp) {
-            lv_span_set_text(sp, run);
-            lv_style_t *st = lv_span_get_style(sp);
-            lv_style_set_text_color(st, lv_color_hex(cur_col));
-            lv_style_set_text_opa(st, cur_opa);
-            if (cur_ul) lv_style_set_text_decor(st, LV_TEXT_DECOR_UNDERLINE);
-        }
+        span_apply_run(sg, &span_idx, run, cur_col, cur_opa, cur_ul);
     }
 
+    span_trim_excess(sg, span_idx);
     lv_spangroup_refresh(sg);
 }
 
@@ -1109,8 +1148,14 @@ static void term_render(void)
         }
 
         uint32_t g = row ? row->gen : 0;
-        if (s_rendered_gen[i] != g || s_rendered_alt[i] != s_alt_active || s_rendered_sb[i] != key_id) {
-            term_render_row(i, row);
+        if (!s_rendered_valid[i] || s_rendered_gen[i] != g ||
+            s_rendered_alt[i] != s_alt_active || s_rendered_sb[i] != key_id) {
+            uint64_t h = hash_vt_row(row, s_vis_cols);
+            if (!s_rendered_valid[i] || h != s_rendered_hash[i]) {
+                term_render_row(i, row);
+                s_rendered_hash[i]  = h;
+                s_rendered_valid[i] = true;
+            }
             s_rendered_gen[i] = g;
             s_rendered_alt[i] = s_alt_active;
             s_rendered_sb[i]  = key_id;
@@ -1118,12 +1163,18 @@ static void term_render(void)
     }
 
     if (s_cursor_obj) {
-        if (s_cursor_vis && s_scroll_off == 0 && s_cur_r >= 0 && s_cur_r < s_vis_rows) {
-            lv_obj_set_pos(s_cursor_obj, 14 + s_cur_c * s_cell_w, 8 + s_cur_r * s_row_h + s_row_h - 3);
-            lv_obj_set_size(s_cursor_obj, s_cell_w, 2);
-            lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+        bool show = s_cursor_vis && s_scroll_off == 0 && s_cur_r >= 0 && s_cur_r < s_vis_rows;
+        if (show != s_last_cur_shown || (show && (s_cur_r != s_last_cur_r || s_cur_c != s_last_cur_c))) {
+            if (show) {
+                lv_obj_set_pos(s_cursor_obj, 14 + s_cur_c * s_cell_w, 8 + s_cur_r * s_row_h + s_row_h - 3);
+                lv_obj_set_size(s_cursor_obj, s_cell_w, 2);
+                lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+                s_last_cur_r = s_cur_r;
+                s_last_cur_c = s_cur_c;
+            } else {
+                lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+            }
+            s_last_cur_shown = show;
         }
     }
 }
@@ -1419,6 +1470,107 @@ static bool is_weak_mac(const char *s)
            strncasecmp(s, "hmac-ripemd160", 14) == 0;
 }
 
+/* Record server host key in standard OpenSSH known_hosts format under /sdcard/Gadget3000/ssh/known_hosts */
+static void save_known_host(LIBSSH2_SESSION *session, const char *host, uint16_t port)
+{
+    if (!session || !host || !host[0] || !hal_sdcard_is_mounted()) return;
+
+    size_t key_len = 0;
+    int key_type = 0;
+    const char *key = libssh2_session_hostkey(session, &key_len, &key_type);
+    if (!key || key_len == 0 || key_len > 2048) return;
+
+    const char *type_str = libssh2_session_methods(session, LIBSSH2_METHOD_HOSTKEY);
+    if (!type_str || !type_str[0]) {
+        switch (key_type) {
+        case LIBSSH2_HOSTKEY_TYPE_RSA:       type_str = "ssh-rsa"; break;
+        case LIBSSH2_HOSTKEY_TYPE_DSS:       type_str = "ssh-dss"; break;
+        case LIBSSH2_HOSTKEY_TYPE_ECDSA_256: type_str = "ecdsa-sha2-nistp256"; break;
+        case LIBSSH2_HOSTKEY_TYPE_ECDSA_384: type_str = "ecdsa-sha2-nistp384"; break;
+        case LIBSSH2_HOSTKEY_TYPE_ECDSA_521: type_str = "ecdsa-sha2-nistp521"; break;
+        case LIBSSH2_HOSTKEY_TYPE_ED25519:   type_str = "ssh-ed25519"; break;
+        default:                             type_str = "ssh-unknown"; break;
+        }
+    }
+
+    size_t b64_sz = ((key_len + 2) / 3) * 4 + 4;
+    char *b64 = heap_caps_malloc(b64_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b64) b64 = malloc(b64_sz);
+    if (!b64) return;
+
+    size_t olen = 0;
+    if (mbedtls_base64_encode((unsigned char *)b64, b64_sz, &olen,
+                              (const unsigned char *)key, key_len) != 0) {
+        free(b64);
+        return;
+    }
+    b64[olen] = '\0';
+
+    char host_tok[96];
+    if (port && port != 22) snprintf(host_tok, sizeof(host_tok), "[%.63s]:%u", host, (unsigned)port);
+    else                    snprintf(host_tok, sizeof(host_tok), "%.63s", host);
+
+    char prefix[160];
+    snprintf(prefix, sizeof(prefix), "%s %.48s ", host_tok, type_str);
+    size_t plen = strlen(prefix);
+
+    mkdir(G3K_DIR_ROOT, 0775);
+    mkdir(G3K_DIR_SSH, 0775);
+
+    char *out_buf = heap_caps_calloc(1, 32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf) { free(b64); return; }
+
+    size_t opos = 0;
+    bool already_exact = false;
+    FILE *rf = fopen(SSH_KNOWN_HOSTS, "rb");
+    if (rf) {
+        char *line = heap_caps_malloc(3200, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (line) {
+            while (fgets(line, 3200, rf)) {
+                size_t l = strlen(line);
+                while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+                if (l == 0) continue;
+                if (strncmp(line, prefix, plen) == 0) {
+                    if (strcmp(line + plen, b64) == 0) {
+                        already_exact = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (opos + l + 2 < 32000) {
+                    memcpy(out_buf + opos, line, l);
+                    opos += l;
+                    out_buf[opos++] = '\n';
+                }
+            }
+            free(line);
+        }
+        fclose(rf);
+    }
+
+    if (!already_exact) {
+        int add = snprintf(out_buf + opos, 32768 - opos, "%s%s\n", prefix, b64);
+        if (add > 0 && opos + (size_t)add < 32768) {
+            opos += (size_t)add;
+            char tmp_path[128];
+            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", SSH_KNOWN_HOSTS);
+            FILE *wf = fopen(tmp_path, "wb");
+            if (wf) {
+                fwrite(out_buf, 1, opos, wf);
+                fflush(wf);
+                fsync(fileno(wf));
+                fclose(wf);
+                unlink(SSH_KNOWN_HOSTS);
+                rename(tmp_path, SSH_KNOWN_HOSTS);
+                ESP_LOGI(TAG, "Saved host key for %s (%s) to %s", host_tok, type_str, SSH_KNOWN_HOSTS);
+            }
+        }
+    }
+
+    free(out_buf);
+    free(b64);
+}
+
 static void audit_negotiated_crypto(LIBSSH2_SESSION *session)
 {
     const char *kex   = libssh2_session_methods(session, LIBSSH2_METHOD_KEX);
@@ -1615,6 +1767,8 @@ static void ssh_worker_task(void *arg)
     sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     s_active_sock = sock;
     if (sock >= 0) {
+        int one = 1;
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         struct timeval tv = { .tv_sec = timeout_s, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -1648,6 +1802,7 @@ static void ssh_worker_task(void *arg)
     }
 
     audit_negotiated_crypto(session);
+    save_known_host(session, s_active_prof.host, s_active_prof.port ? s_active_prof.port : 22);
 
     char priv_path[96] = {0}, pub_path[96] = {0};
     bool has_key = g3k_ssh_key_find_pair(priv_path, sizeof(priv_path), pub_path, sizeof(pub_path));
@@ -1783,8 +1938,13 @@ static void ssh_worker_task(void *arg)
     libssh2_session_set_blocking(session, 0);
     s_connected = true;
 
-    uint8_t raw[1024];
+    uint8_t raw[2048];
     TickType_t last_ka = xTaskGetTickCount();
+    bool       cmd_pending      = (s_active_prof.cmd[0] != '\0');
+    bool       saw_shell_rx     = false;
+    TickType_t shell_start_tick = last_ka;
+    TickType_t last_rx_tick     = last_ka;
+
     while (s_running) {
         if (s_winch_pending) {
             s_winch_pending = false;
@@ -1793,15 +1953,53 @@ static void ssh_worker_task(void *arg)
             libssh2_channel_request_pty_size_ex(channel, wc, wr, 0, 0);
         }
 
-        ssize_t n = libssh2_channel_read(channel, (char *)raw, sizeof(raw));
-        if (n > 0) {
-            ssh_rx_append(raw, (size_t)n);
-        } else if (n < 0 && n != LIBSSH2_ERROR_EAGAIN) {
-            break;
+        bool io_active = false;
+        size_t burst = 0;
+        bool chan_err = false;
+        while (s_running && burst < 32768) {
+            ssize_t n = libssh2_channel_read(channel, (char *)raw, sizeof(raw));
+            if (n > 0) {
+                ssh_rx_append(raw, (size_t)n);
+                saw_shell_rx = true;
+                last_rx_tick = xTaskGetTickCount();
+                burst += (size_t)n;
+                io_active = true;
+            } else if (n < 0 && n != LIBSSH2_ERROR_EAGAIN) {
+                chan_err = true;
+                break;
+            } else {
+                break;
+            }
         }
-        n = libssh2_channel_read_stderr(channel, (char *)raw, sizeof(raw));
-        if (n > 0) {
-            ssh_rx_append(raw, (size_t)n);
+        if (chan_err) break;
+
+        ssize_t ne = libssh2_channel_read_stderr(channel, (char *)raw, sizeof(raw));
+        if (ne > 0) {
+            ssh_rx_append(raw, (size_t)ne);
+            saw_shell_rx = true;
+            last_rx_tick = xTaskGetTickCount();
+            io_active = true;
+        }
+
+        /* Run optional post-connect startup command once shell prompt settles */
+        if (cmd_pending) {
+            TickType_t now_t = xTaskGetTickCount();
+            bool ready = (saw_shell_rx && (now_t - last_rx_tick) >= pdMS_TO_TICKS(180)) ||
+                         ((now_t - shell_start_tick) >= pdMS_TO_TICKS(1800));
+            if (ready) {
+                cmd_pending = false;
+                char cmd_line[132];
+                int clen = snprintf(cmd_line, sizeof(cmd_line), "%s\r", s_active_prof.cmd);
+                if (clen > 0) {
+                    size_t sent = 0;
+                    while (sent < (size_t)clen && s_running) {
+                        ssize_t wr = libssh2_channel_write(channel, cmd_line + sent, (size_t)clen - sent);
+                        if (wr > 0) sent += (size_t)wr;
+                        else if (wr == LIBSSH2_ERROR_EAGAIN) vTaskDelay(pdMS_TO_TICKS(5));
+                        else break;
+                    }
+                }
+            }
         }
 
         uint8_t tx_local[SSH_TX_BUF_SZ];
@@ -1811,6 +2009,7 @@ static void ssh_worker_task(void *arg)
             xSemaphoreGive(s_io_mtx);
         }
         if (tx_n > 0) {
+            io_active = true;
             size_t sent = 0;
             while (sent < tx_n && s_running) {
                 ssize_t wr = libssh2_channel_write(channel, (const char *)(tx_local + sent), tx_n - sent);
@@ -1825,7 +2024,7 @@ static void ssh_worker_task(void *arg)
             last_ka = xTaskGetTickCount();
         }
         if (libssh2_channel_eof(channel)) break;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(io_active ? 1 : 5));
     }
 
 cleanup:
@@ -1841,8 +2040,10 @@ cleanup:
     }
     ssh_rx_str("\x1b[?1049l\x1b[0m\r\n[Disconnected - press Enter to reconnect]\r\n");
     ESP_LOGI(TAG, "SSH worker exited");
+    bool used_caps = s_worker_used_caps;
     s_worker_alive = false;
-    vTaskDelete(NULL);
+    if (used_caps) vTaskDeleteWithCaps(NULL);
+    else           vTaskDelete(NULL);
 }
 
 /* ==================== CHROME, LIVE/LINE INPUT & CONTEXT MENU ==================== */
@@ -1926,10 +2127,16 @@ static void start_session(void)
     memset(&s_rex_snap, 0, sizeof(s_rex_snap));
     update_chrome(true);
 
-    if (xTaskCreate(ssh_worker_task, "g3k_ssh", 24576, NULL, 5, NULL) != pdTRUE) {
-        s_running = false;
-        ui_shell_toast("Task error");
-        update_chrome(true);
+    /* Allocate SSH worker stack in L1/L2-cached PSRAM so it NEVER spills into uncached slow LP_RAM */
+    s_worker_used_caps = true;
+    if (xTaskCreatePinnedToCoreWithCaps(ssh_worker_task, "g3k_ssh", 24576, NULL, 5, NULL,
+                                        1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
+        s_worker_used_caps = false;
+        if (xTaskCreate(ssh_worker_task, "g3k_ssh", 24576, NULL, 5, NULL) != pdTRUE) {
+            s_running = false;
+            ui_shell_toast("Task error");
+            update_chrome(true);
+        }
     }
 }
 
@@ -2495,7 +2702,7 @@ static void ssh_poll_cb(lv_timer_t *t)
     if (!s_io_mtx || !s_main_scr || !s_rx_buf) return;
 
     char toast_local[96] = {0};
-    static uint8_t local[16384];
+    EXT_RAM_BSS_ATTR static uint8_t local[32768];
     size_t n = 0;
     if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
         if (s_has_toast) {
@@ -2687,7 +2894,7 @@ void app_ssh_create(lv_obj_t *parent)
     }
 
     ui_shell_set_app_key_cb(ssh_key_cb, NULL);
-    s_tmr = lv_timer_create(ssh_poll_cb, 30, NULL);
+    s_tmr = lv_timer_create(ssh_poll_cb, 16, NULL);
 }
 
 void app_ssh_debug_dump(void)

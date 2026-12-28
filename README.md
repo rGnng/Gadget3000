@@ -16,6 +16,7 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
   - **Calculator**: Scientific expression evaluator (DEG/RAD, trig/log/factorial, memory, history, HEX/BIN16 preview).
   - **Weather**: Open-Meteo current + 24h hourly + 7-day forecast with city search & local cache.
   - **Calendar**: Gregorian month grid with Nextcloud CalDAV (`VEVENT`) agenda.
+  - **NetDiag**: Interface/link telemetry, ICMP Ping, RFC 1035 DNS NSLookup (`A`/`AAAA`/`CNAME`/`MX`/`NS`/`TXT`/`PTR`), ICMP Traceroute, parallel TCP Port Scan with banner grab, HTTP/TLS Probe, and `/24` LAN ICMP sweep.
 - **Nextcloud Sync**: Power-aware automatic WebDAV sync for `/sdcard/Gadget3000` (TLS keep-alive session reuse, sleep-paused, exponential backoff, skips `/dict`).
 - **Peripherals & Power**: USB HID keyboard/mouse, Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding + Air Mouse), auto-dim (monochrome darkened), auto-sleep, and auto turn-off.
 
@@ -33,6 +34,8 @@ python3 tools/convert_apple_dict.py
   - 1200 baud Bell 202 AFSK / AX.25 packet decode & encode (via 3.5mm audio jack / ES8388 or external TNC / KISS over USB/BLE Serial), APRS-IS over Wi-Fi, station list / messages / beacon log.
 - [ ] **POCSAG** (Pager Protocol)
   - 512 / 1200 / 2400 bps POCSAG numeric & alphanumeric message decoding/encoding (via Sub-GHz RF module on Ext.Port1 such as CC1101/SX1278/Si4463, discriminator audio, or RTL-SDR/USB serial), RIC filter & message archive.
+- [ ] **KeePass Manager** (`.kdbx` Password Vault)
+  - Offline KeePass KDBX 3.1 / 4.x vault reader & manager on SD card (Nextcloud WebDAV sync compatible), Argon2d/id + AES-256 / ChaCha20 decryption, TOTP (`otpauth://`) live code generator, auto-lock on sleep/idle, and optional USB HID / NanoKVM-USB auto-type.
 
 ## Build & Deploy
 

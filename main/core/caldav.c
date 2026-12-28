@@ -1061,27 +1061,161 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
     return !had_err;
 }
 
+static void format_utc_stamp(char *out, size_t out_sz)
+{
+    time_t now = time(NULL);
+    struct tm utm = {0};
+    gmtime_r(&now, &utm);
+    snprintf(out, out_sz, "%04u%02u%02uT%02u%02u%02uZ",
+             (unsigned)((utm.tm_year + 1900) % 10000), (unsigned)((utm.tm_mon + 1) % 100),
+             (unsigned)(utm.tm_mday % 100), (unsigned)(utm.tm_hour % 100),
+             (unsigned)(utm.tm_min % 100), (unsigned)(utm.tm_sec % 100));
+}
+
+static bool ics_prop_matches(const char *line, size_t len, const char *prop)
+{
+    size_t plen = strlen(prop);
+    if (len <= plen) return false;
+    if (strncasecmp(line, prop, plen) != 0) return false;
+    return (line[plen] == ':' || line[plen] == ';');
+}
+
+/* Surgically patch STATUS / PERCENT-COMPLETE / COMPLETED / DTSTAMP / LAST-MODIFIED
+ * inside VTODO (outside VALARM), preserving DUE (with time/TZID), PRIORITY, CATEGORIES,
+ * RRULE, VALARM, and all other server-side iCalendar properties intact. */
+static bool patch_vtodo_ics(const char *orig, bool completed, const char *stamp,
+                            char *out, size_t out_sz)
+{
+    size_t opos = 0;
+    bool in_vtodo = false;
+    bool patched  = false;
+    int  alarm_depth = 0;
+    bool skip_folded = false;
+
+    const char *p = orig;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t len = raw_len;
+        if (len > 0 && p[len - 1] == '\r') len--;
+
+        bool is_fold = (len > 0 && (p[0] == ' ' || p[0] == '\t'));
+        if (is_fold && skip_folded) {
+            p = nl ? (nl + 1) : (p + raw_len);
+            continue;
+        }
+        skip_folded = false;
+
+        if (!in_vtodo && len == 11 && strncasecmp(p, "BEGIN:VTODO", 11) == 0) {
+            in_vtodo = true;
+        } else if (in_vtodo) {
+            if (len == 12 && strncasecmp(p, "BEGIN:VALARM", 12) == 0) {
+                alarm_depth++;
+            } else if (len == 10 && strncasecmp(p, "END:VALARM", 10) == 0) {
+                if (alarm_depth > 0) alarm_depth--;
+            } else if (alarm_depth == 0 && len == 9 && strncasecmp(p, "END:VTODO", 9) == 0) {
+                int add = snprintf(out + opos, out_sz - opos,
+                                   "DTSTAMP:%s\r\n"
+                                   "LAST-MODIFIED:%s\r\n"
+                                   "STATUS:%s\r\n"
+                                   "PERCENT-COMPLETE:%d\r\n"
+                                   "%s%s%s",
+                                   stamp, stamp,
+                                   completed ? "COMPLETED" : "NEEDS-ACTION",
+                                   completed ? 100 : 0,
+                                   completed ? "COMPLETED:" : "",
+                                   completed ? stamp : "",
+                                   completed ? "\r\n" : "");
+                if (add < 0 || opos + (size_t)add >= out_sz) return false;
+                opos += (size_t)add;
+                in_vtodo = false;
+                patched  = true;
+            } else if (alarm_depth == 0 &&
+                       (ics_prop_matches(p, len, "STATUS") ||
+                        ics_prop_matches(p, len, "PERCENT-COMPLETE") ||
+                        ics_prop_matches(p, len, "COMPLETED") ||
+                        ics_prop_matches(p, len, "DTSTAMP") ||
+                        ics_prop_matches(p, len, "LAST-MODIFIED"))) {
+                skip_folded = true;
+                p = nl ? (nl + 1) : (p + raw_len);
+                continue;
+            }
+        }
+
+        if (opos + len + 3 >= out_sz) return false;
+        if (len > 0) {
+            memcpy(out + opos, p, len);
+            opos += len;
+        }
+        out[opos++] = '\r';
+        out[opos++] = '\n';
+        out[opos]   = '\0';
+
+        p = nl ? (nl + 1) : (p + raw_len);
+    }
+    return patched;
+}
+
+static bool toggle_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc,
+                              const g3k_caldav_task_t *t)
+{
+    char url[400];
+    build_full_url(url, sizeof(url), nc->url, t->href);
+
+    char *orig = NULL;
+    size_t orig_len = 0;
+    int gst = caldav_http_req(cli, url, HTTP_METHOD_GET, NULL, NULL, NULL, &orig, &orig_len);
+    if (gst < 200 || gst >= 300 || !orig || orig_len == 0) {
+        ESP_LOGW(TAG, "GET VTODO %s failed (HTTP %d) — aborting to preserve metadata", t->uid, gst);
+        free(orig);
+        return false;
+    }
+
+    size_t out_sz = orig_len + 512;
+    char *patched = ps_calloc(1, out_sz);
+    if (!patched) {
+        free(orig);
+        return false;
+    }
+
+    char stamp[64];
+    format_utc_stamp(stamp, sizeof(stamp));
+    bool ok = patch_vtodo_ics(orig, t->completed, stamp, patched, out_sz);
+    free(orig);
+    if (!ok) {
+        ESP_LOGW(TAG, "Failed to patch VTODO %s", t->uid);
+        free(patched);
+        return false;
+    }
+
+    int pst = caldav_http_req(cli, url, HTTP_METHOD_PUT, NULL,
+                              "text/calendar; charset=utf-8", patched, NULL, NULL);
+    free(patched);
+    ESP_LOGI(TAG, "PATCH+PUT VTODO %s -> HTTP %d", t->uid, pst);
+    return (pst >= 200 && pst < 300);
+}
+
 static bool put_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, const g3k_caldav_task_t *t)
 {
     char url[400];
     build_full_url(url, sizeof(url), nc->url, t->href);
 
-    time_t now = time(NULL);
-    struct tm utm = {0};
-    gmtime_r(&now, &utm);
     char stamp[64];
-    snprintf(stamp, sizeof(stamp), "%04u%02u%02uT%02u%02u%02uZ",
-             (unsigned)((utm.tm_year + 1900) % 10000), (unsigned)((utm.tm_mon + 1) % 100),
-             (unsigned)(utm.tm_mday % 100), (unsigned)(utm.tm_hour % 100),
-             (unsigned)(utm.tm_min % 100), (unsigned)(utm.tm_sec % 100));
+    format_utc_stamp(stamp, sizeof(stamp));
 
-    char esc_sum[256], esc_desc[384], due_line[64] = "", comp_line[96] = "";
+    char esc_sum[256], esc_desc[384], due_line[64] = "", prio_line[32] = "", comp_line[96] = "";
     ics_escape(t->summary, esc_sum, sizeof(esc_sum));
     ics_escape(t->description, esc_desc, sizeof(esc_desc));
 
-    if (strlen(t->due) >= 10 && t->due[4] == '-' && t->due[7] == '-') {
+    if (strlen(t->due) >= 16 && t->due[4] == '-' && t->due[7] == '-' && t->due[13] == ':') {
+        snprintf(due_line, sizeof(due_line), "DUE:%.4s%.2s%.2sT%.2s%.2s00\r\n",
+                 t->due, t->due + 5, t->due + 8, t->due + 11, t->due + 14);
+    } else if (strlen(t->due) >= 10 && t->due[4] == '-' && t->due[7] == '-') {
         snprintf(due_line, sizeof(due_line), "DUE;VALUE=DATE:%.4s%.2s%.2s\r\n",
                  t->due, t->due + 5, t->due + 8);
+    }
+    if (t->priority > 0 && t->priority <= 9) {
+        snprintf(prio_line, sizeof(prio_line), "PRIORITY:%u\r\n", (unsigned)t->priority);
     }
     if (t->completed) {
         snprintf(comp_line, sizeof(comp_line), "COMPLETED:%s\r\n", stamp);
@@ -1100,26 +1234,14 @@ static bool put_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_sta
              "%s%s%s"
              "STATUS:%s\r\n"
              "PERCENT-COMPLETE:%d\r\n"
-             "%s"
+             "%s%s%s"
              "END:VTODO\r\n"
              "END:VCALENDAR\r\n",
              t->uid, stamp, esc_sum,
              esc_desc[0] ? "DESCRIPTION:" : "", esc_desc[0] ? esc_desc : "", esc_desc[0] ? "\r\n" : "",
              t->completed ? "COMPLETED" : "NEEDS-ACTION",
              t->completed ? 100 : 0,
-             due_line);
-    if (comp_line[0]) {
-        /* Insert COMPLETED right before END:VTODO */
-        char *endv = strstr(ics, "END:VTODO");
-        if (endv) {
-            size_t tail_len = strlen(endv) + 1;
-            size_t clen = strlen(comp_line);
-            if ((size_t)(endv - ics) + clen + tail_len < 1536) {
-                memmove(endv + clen, endv, tail_len);
-                memcpy(endv, comp_line, clen);
-            }
-        }
-    }
+             due_line, prio_line, comp_line);
 
     int st = caldav_http_req(cli, url, HTTP_METHOD_PUT, NULL,
                              "text/calendar; charset=utf-8", ics, NULL, NULL);
@@ -1205,11 +1327,22 @@ static void caldav_worker_task(void *pv)
         xSemaphoreGive(s_mtx);
         if (found) {
             set_status("Updating task...");
-            if (put_vtodo_sync(session, &nc, &t)) {
+            if (toggle_vtodo_sync(session, &nc, &t)) {
                 s_tasks_synced_ctag[0] = '\0';
                 save_todo_cache();
                 set_status("Synced");
             } else {
+                /* Revert optimistic toggle on failure */
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                for (size_t i = 0; i < s_task_n; i++) {
+                    if (strcmp(s_tasks[i].uid, t.uid) == 0) {
+                        s_tasks[i].completed = !t.completed;
+                        qsort(s_tasks, s_task_n, sizeof(g3k_caldav_task_t), cmp_task);
+                        s_gen++;
+                        break;
+                    }
+                }
+                xSemaphoreGive(s_mtx);
                 set_status("Update failed");
                 ok = false;
             }
@@ -1284,7 +1417,7 @@ done:
     free(job);
     s_net_syncing = false;
     s_busy = false;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static esp_err_t spawn_job(caldav_job_t *job)

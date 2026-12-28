@@ -24,9 +24,12 @@ static bool s_has_old = false;
 static int  s_delta_px = 0;
 
 /* ==================== STRICT 1:2 MONOSPACE TERMINAL FONT WRAPPER ==================== */
+#define TERM_MISS_CACHE_SZ 512 /* Power-of-2 direct-mapped negative-lookup cache */
+
 typedef struct {
     const lv_font_t *base;
     int32_t          cell_w;
+    uint32_t         miss_cp[TERM_MISS_CACHE_SZ];
 } term_font_wrap_t;
 
 static term_font_wrap_t s_term_wrap_mono[2];
@@ -66,13 +69,21 @@ static bool term_wrap_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *
                                     uint32_t letter, uint32_t letter_next)
 {
     (void)letter_next;
-    const term_font_wrap_t *w = (const term_font_wrap_t *)font->dsc;
+    term_font_wrap_t *w = (term_font_wrap_t *)font->dsc;
     if (!w || !w->base) return false;
 
+    /* Fast negative-lookup hit: avoids re-scanning 1.6MB TTF cmap on missing glyphs (emoji/braille) */
+    uint32_t slot = (letter * 2654435761U) & (TERM_MISS_CACHE_SZ - 1);
+    if (letter != 0 && w->miss_cp[slot] == letter) {
+        return false;
+    }
+
     if (!w->base->get_glyph_dsc(w->base, dsc_out, letter, 0)) {
+        if (letter != 0) w->miss_cp[slot] = letter;
         return false;
     }
     if (dsc_out->is_placeholder) {
+        if (letter != 0) w->miss_cp[slot] = letter;
         return false;
     }
 
@@ -137,6 +148,9 @@ static void build_term_mono_font(const lv_font_t *mono, const lv_font_t *cjk)
     int32_t cw = lv_font_get_glyph_width(mono, 'M', 0);
     if (cw < 6) cw = 10;
 
+    memset(&s_term_wrap_mono[k], 0, sizeof(s_term_wrap_mono[k]));
+    memset(&s_term_wrap_cjk[k],  0, sizeof(s_term_wrap_cjk[k]));
+    memset(&s_term_wrap_miss[k], 0, sizeof(s_term_wrap_miss[k]));
     s_term_wrap_mono[k].base   = mono;
     s_term_wrap_mono[k].cell_w = cw;
     s_term_wrap_cjk[k].base    = cjk;
@@ -211,7 +225,7 @@ static lv_font_t *make_ttf_raw(const uint8_t *start, const uint8_t *end, int32_t
 static void build_fonts(int delta_px)
 {
     /* Shared CJK fallback instances -> chain to LVGL Montserrat symbols */
-    s_fonts.cjk_sm = make_ttf_raw(noto_cjk_ttf_start, noto_cjk_ttf_end, 15 + delta_px, 128 * 1024, &lv_font_montserrat_16);
+    s_fonts.cjk_sm = make_ttf_raw(noto_cjk_ttf_start, noto_cjk_ttf_end, 15 + delta_px, 256 * 1024, &lv_font_montserrat_16);
     s_fonts.cjk_md = make_ttf_raw(noto_cjk_ttf_start, noto_cjk_ttf_end, 18 + delta_px, 192 * 1024, &lv_font_montserrat_20);
     s_fonts.cjk_lg = make_ttf_raw(noto_cjk_ttf_start, noto_cjk_ttf_end, 22 + delta_px,  96 * 1024, &lv_font_montserrat_24);
 
@@ -223,7 +237,7 @@ static void build_fonts(int delta_px)
     s_fonts.ui_lg      = make_ttf_raw(inter_semibold_ttf_start, inter_semibold_ttf_end, 22 + delta_px, 64 * 1024, s_fonts.cjk_lg);
     s_fonts.ui_xl      = make_ttf_raw(inter_semibold_ttf_start, inter_semibold_ttf_end, 30 + delta_px, 64 * 1024, s_fonts.cjk_lg);
 
-    s_fonts.mono_sm    = make_ttf_raw(jetbrains_mono_ttf_start, jetbrains_mono_ttf_end, 14 + delta_px, 48 * 1024, s_fonts.cjk_sm);
+    s_fonts.mono_sm    = make_ttf_raw(jetbrains_mono_ttf_start, jetbrains_mono_ttf_end, 14 + delta_px, 128 * 1024, s_fonts.cjk_sm);
     s_fonts.mono_md    = make_ttf_raw(jetbrains_mono_ttf_start, jetbrains_mono_ttf_end, 16 + delta_px, 64 * 1024, s_fonts.cjk_md);
 
     s_fonts.sym_md     = &lv_font_montserrat_20;

@@ -71,4 +71,5 @@ typedef enum {
     G3K_APP_WEATHER  = 12,
     G3K_APP_CALENDAR = 13,
     G3K_APP_UTILITY  = 14,
+    G3K_APP_NETDIAG  = 15,
 } g3k_app_id_t;

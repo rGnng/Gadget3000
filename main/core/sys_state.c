@@ -47,7 +47,7 @@ static void nvs_sram_trampoline(void *pv)
     nvs_sram_req_t *req = (nvs_sram_req_t *)pv;
     req->res = req->fn(req->arg);
     xSemaphoreGive(req->done);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static esp_err_t run_nvs_on_internal_stack(esp_err_t (*fn)(void *), void *arg)

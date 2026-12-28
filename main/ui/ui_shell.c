@@ -15,6 +15,7 @@
 #include "apps/app_calc.h"
 #include "apps/app_weather.h"
 #include "apps/app_calendar.h"
+#include "apps/app_netdiag.h"
 #include "core/sys_state.h"
 #include "core/fonts.h"
 #include "core/ime.h"
@@ -154,6 +155,7 @@ static const char *app_title(g3k_app_id_t id)
     case G3K_APP_CALC:     return "Calculator";
     case G3K_APP_WEATHER:  return "Weather";
     case G3K_APP_CALENDAR: return "Calendar";
+    case G3K_APP_NETDIAG:  return "NetDiag";
     case G3K_APP_SETTINGS: return "Settings";
     default:               return "";
     }
@@ -1276,6 +1278,7 @@ static void destroy_current_app(void)
     case G3K_APP_CALC:     app_calc_destroy(); break;
     case G3K_APP_WEATHER:  app_weather_destroy(); break;
     case G3K_APP_CALENDAR: app_calendar_destroy(); break;
+    case G3K_APP_NETDIAG:  app_netdiag_destroy(); break;
     default: break;
     }
 
@@ -1337,6 +1340,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     case G3K_APP_CALC:     app_calc_create(s_content); break;
     case G3K_APP_WEATHER:  app_weather_create(s_content); break;
     case G3K_APP_CALENDAR: app_calendar_create(s_content); break;
+    case G3K_APP_NETDIAG:  app_netdiag_create(s_content); break;
     default:
         ui_launcher_create(s_content);
         s_cur_app = G3K_APP_LAUNCHER;

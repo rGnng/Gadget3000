@@ -41,6 +41,7 @@ idf_component_register(
         "apps/app_calc.c"
         "apps/app_weather.c"
         "apps/app_calendar.c"
+        "apps/app_netdiag.c"
     INCLUDE_DIRS
         "."
     EMBED_FILES

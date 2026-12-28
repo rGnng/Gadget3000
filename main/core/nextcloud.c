@@ -25,7 +25,8 @@ static const char *TAG = "g3k_nc";
 #define NC_PATH_MAX         512
 #define NC_STREAM_CHUNK     4096
 #define NC_MAX_DEPTH        8
-#define NC_CACHE_MAX        256
+#define NC_CACHE_INIT_CAP   256
+#define NC_CACHE_HARD_MAX   16384
 #define NC_DIR_CACHE_MAX    64
 #define NC_SYNC_STATE_FILE  G3K_DIR_ROOT "/.nc_sync.tsv"
 
@@ -45,6 +46,7 @@ typedef struct {
 typedef struct {
     int  mode; /* 0 = test, 1 = manual full sync, 2 = upload single file, 3 = auto incremental sync */
     char path[NC_PATH_MAX];
+    bool used_caps;
 } nc_job_t;
 
 static volatile bool    s_busy          = false;
@@ -276,9 +278,27 @@ typedef struct {
     esp_http_client_handle_t cli;
     nc_cache_entry_t *items;
     size_t            count;
+    size_t            cap;
     char            (*dirs)[256];
     size_t            dir_count;
 } nc_sync_ctx_t;
+
+static bool cache_ensure_cap(nc_sync_ctx_t *ctx, size_t need)
+{
+    if (need <= ctx->cap) return true;
+    if (need > NC_CACHE_HARD_MAX) return false;
+    size_t ncap = ctx->cap ? ctx->cap * 2 : NC_CACHE_INIT_CAP;
+    while (ncap < need) ncap *= 2;
+    if (ncap > NC_CACHE_HARD_MAX) ncap = NC_CACHE_HARD_MAX;
+
+    nc_cache_entry_t *ni = heap_caps_realloc(ctx->items, ncap * sizeof(nc_cache_entry_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ni) ni = realloc(ctx->items, ncap * sizeof(nc_cache_entry_t));
+    if (!ni) return false;
+    ctx->items = ni;
+    ctx->cap   = ncap;
+    return true;
+}
 
 static void cache_load(nc_sync_ctx_t *ctx)
 {
@@ -287,7 +307,7 @@ static void cache_load(nc_sync_ctx_t *ctx)
     if (!f) return;
 
     char line[320];
-    while (fgets(line, sizeof(line), f) && ctx->count < NC_CACHE_MAX) {
+    while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
         char *t1 = strchr(line, '\t');
@@ -297,6 +317,7 @@ static void cache_load(nc_sync_ctx_t *ctx)
         if (!t2) continue;
         *t2++ = '\0';
         if (!t2[0]) continue;
+        if (!cache_ensure_cap(ctx, ctx->count + 1)) break;
 
         nc_cache_entry_t *e = &ctx->items[ctx->count++];
         e->size  = (uint32_t)strtoul(line, NULL, 10);
@@ -308,7 +329,9 @@ static void cache_load(nc_sync_ctx_t *ctx)
 
 static void cache_save(const nc_sync_ctx_t *ctx)
 {
-    FILE *f = fopen(NC_SYNC_STATE_FILE, "wb");
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", NC_SYNC_STATE_FILE);
+    FILE *f = fopen(tmp_path, "wb");
     if (!f) return;
     for (size_t i = 0; i < ctx->count; i++) {
         fprintf(f, "%lu\t%lld\t%s\n",
@@ -316,7 +339,11 @@ static void cache_save(const nc_sync_ctx_t *ctx)
                 (long long)ctx->items[i].mtime,
                 ctx->items[i].rel);
     }
+    fflush(f);
+    fsync(fileno(f));
     fclose(f);
+    unlink(NC_SYNC_STATE_FILE);
+    rename(tmp_path, NC_SYNC_STATE_FILE);
 }
 
 static bool cache_is_unchanged(const nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64_t mt)
@@ -338,7 +365,7 @@ static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64
             return;
         }
     }
-    if (ctx->count < NC_CACHE_MAX) {
+    if (cache_ensure_cap(ctx, ctx->count + 1)) {
         nc_cache_entry_t *e = &ctx->items[ctx->count++];
         e->size  = sz;
         e->mtime = mt;
@@ -543,14 +570,11 @@ static void nc_worker_task(void *arg)
     bool had_cache = false;
     if (job->mode == 3) {
         if (!sd_ok) goto done;
-        nc_sync_ctx_t pre = { .items = nc_alloc(sizeof(nc_cache_entry_t) * NC_CACHE_MAX) };
-        bool need = true;
-        if (pre.items) {
-            cache_load(&pre);
-            had_cache = (pre.count > 0);
-            need = dir_has_local_changes(&pre, G3K_DIR_ROOT, "", 0);
-            free(pre.items);
-        }
+        nc_sync_ctx_t pre = {0};
+        cache_load(&pre);
+        had_cache = (pre.count > 0);
+        bool need = dir_has_local_changes(&pre, G3K_DIR_ROOT, "", 0);
+        free(pre.items);
         if (!need) {
             if (nc.status != G3K_NC_SYNCED) nc_set_status(G3K_NC_SYNCED, "Up to date");
             s_err_streak = 0;
@@ -612,11 +636,10 @@ static void nc_worker_task(void *arg)
         }
 
         nc_sync_ctx_t ctx = {
-            .cli   = session,
-            .items = nc_alloc(sizeof(nc_cache_entry_t) * NC_CACHE_MAX),
-            .dirs  = nc_alloc(256 * NC_DIR_CACHE_MAX),
+            .cli  = session,
+            .dirs = nc_alloc(256 * NC_DIR_CACHE_MAX),
         };
-        if (ctx.items && ctx.dirs) {
+        if (ctx.dirs) {
             cache_load(&ctx);
             const char *sl = strrchr(rel, '/');
             if (sl && sl > rel) {
@@ -654,12 +677,10 @@ static void nc_worker_task(void *arg)
         }
         bool force = (job->mode == 1);
         nc_sync_ctx_t ctx = {
-            .cli   = session,
-            .items = nc_alloc(sizeof(nc_cache_entry_t) * NC_CACHE_MAX),
-            .dirs  = nc_alloc(256 * NC_DIR_CACHE_MAX),
+            .cli  = session,
+            .dirs = nc_alloc(256 * NC_DIR_CACHE_MAX),
         };
-        if (!ctx.items || !ctx.dirs) {
-            free(ctx.items); free(ctx.dirs);
+        if (!ctx.dirs) {
             nc_set_status(G3K_NC_ERROR, "Out of memory");
             esp_http_client_close(session);
             esp_http_client_cleanup(session);
@@ -697,10 +718,12 @@ static void nc_worker_task(void *arg)
     esp_http_client_cleanup(session);
 
 done:
+    bool caps = job->used_caps;
     free(job);
     s_net_syncing = false;
     s_busy = false;
-    vTaskDelete(NULL);
+    if (caps) vTaskDeleteWithCaps(NULL);
+    else      vTaskDelete(NULL);
 }
 
 static esp_err_t spawn_job(int mode, const char *path)
@@ -708,11 +731,13 @@ static esp_err_t spawn_job(int mode, const char *path)
     if (s_busy) return ESP_ERR_INVALID_STATE;
     nc_job_t *job = (nc_job_t *)nc_alloc(sizeof(nc_job_t));
     if (!job) return ESP_ERR_NO_MEM;
-    job->mode = mode;
+    job->mode      = mode;
+    job->used_caps = true;
     if (path) snprintf(job->path, sizeof(job->path), "%s", path);
     s_busy = true;
     if (xTaskCreatePinnedToCoreWithCaps(nc_worker_task, "g3k_nc", 10240, job, 3, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
+        job->used_caps = false;
         if (xTaskCreate(nc_worker_task, "g3k_nc", 10240, job, 3, NULL) != pdTRUE) {
             free(job);
             s_busy = false;

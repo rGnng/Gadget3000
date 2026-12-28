@@ -463,7 +463,7 @@ static void weather_worker(void *pv)
 done:
     free(job);
     s_busy = false;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static void start_weather_fetch(const char *query_city)

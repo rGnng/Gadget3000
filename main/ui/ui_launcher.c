@@ -101,6 +101,7 @@ typedef enum {
     SUB_ACT_UTIL_CALC,
     SUB_ACT_UTIL_WEATHER,
     SUB_ACT_UTIL_CALENDAR,
+    SUB_ACT_UTIL_NETDIAG,
 } sub_act_t;
 
 typedef enum {
@@ -115,7 +116,7 @@ static edit_field_t s_edit_field = EDIT_FIELD_NONE;
 
 /* SSH New/Edit Host modal state */
 static lv_obj_t    *s_host_scrim    = NULL;
-static lv_obj_t    *s_host_tas[5];  /* 0:Name, 1:Host, 2:Port, 3:User, 4:Pass */
+static lv_obj_t    *s_host_tas[6];  /* 0:Name, 1:Host, 2:Port, 3:User, 4:Pass, 5:Cmd */
 static lv_obj_t    *s_host_mode_box = NULL;
 static lv_obj_t    *s_host_mode_lbl = NULL;
 static int          s_host_focus    = 0; /* 0..4: text inputs, 5: Mode (SSH/Rex) */
@@ -452,10 +453,11 @@ static void build_sub_items(g3k_app_id_t app_id)
     }
 
     case G3K_APP_UTILITY:
-        add_sub("UTILITY", '1', "Dictionary", "", SUB_ACT_UTIL_DICT,     0, NULL);
-        add_sub("UTILITY", '2', "Calculator", "", SUB_ACT_UTIL_CALC,     0, NULL);
-        add_sub("UTILITY", '3', "Weather",    "", SUB_ACT_UTIL_WEATHER,  0, NULL);
-        add_sub("UTILITY", '4', "Calendar",   "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
+        add_sub("UTILITY", '1', "Dictionary",   "", SUB_ACT_UTIL_DICT,     0, NULL);
+        add_sub("UTILITY", '2', "Calculator",   "", SUB_ACT_UTIL_CALC,     0, NULL);
+        add_sub("UTILITY", '3', "Weather",      "", SUB_ACT_UTIL_WEATHER,  0, NULL);
+        add_sub("UTILITY", '4', "Calendar",     "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
+        add_sub("UTILITY", '5', "NetDiag",      "", SUB_ACT_UTIL_NETDIAG,  0, NULL);
         break;
 
     default:
@@ -664,7 +666,7 @@ static void close_ssh_host_modal(void)
         lv_obj_delete(s_host_scrim);
         s_host_scrim = NULL;
     }
-    for (int i = 0; i < 5; i++) s_host_tas[i] = NULL;
+    for (int i = 0; i < 6; i++) s_host_tas[i] = NULL;
     s_host_mode_box = s_host_mode_lbl = NULL;
     s_host_focus    = 0;
     s_host_mode     = G3K_SSH_MODE_SSH;
@@ -683,9 +685,9 @@ static void update_ssh_host_mode_ui(void)
 static void focus_ssh_host_field(int idx)
 {
     if (idx < 0) idx = 0;
-    if (idx > 5) idx = 5;
+    if (idx > 6) idx = 6;
     s_host_focus = idx;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (!s_host_tas[i]) continue;
         if (i == idx) {
             lv_obj_add_state(s_host_tas[i], LV_STATE_FOCUSED);
@@ -696,7 +698,7 @@ static void focus_ssh_host_field(int idx)
     }
     if (s_host_mode_box) {
         lv_obj_set_style_border_color(s_host_mode_box,
-            idx == 5 ? G3K_COL_FOCUS_BG : G3K_COL_BORDER_STRONG, 0);
+            idx == 6 ? G3K_COL_FOCUS_BG : G3K_COL_BORDER_STRONG, 0);
     }
 }
 
@@ -711,11 +713,13 @@ static void confirm_ssh_host_modal(void)
     const char *port_s = lv_textarea_get_text(s_host_tas[2]);
     snprintf(h.user, sizeof(h.user), "%s", lv_textarea_get_text(s_host_tas[3]));
     snprintf(h.pass, sizeof(h.pass), "%s", lv_textarea_get_text(s_host_tas[4]));
+    snprintf(h.cmd,  sizeof(h.cmd),  "%s", lv_textarea_get_text(s_host_tas[5]));
     h.mode = (s_host_mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_REX : G3K_SSH_MODE_SSH;
 
     trim_inplace(h.name);
     trim_inplace(h.host);
     trim_inplace(h.user);
+    trim_inplace(h.cmd);
 
     if (!h.host[0]) {
         hal_audio_play(HAL_SFX_ERROR);
@@ -769,17 +773,17 @@ static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, voi
     if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_ssh_host_modal(); return true; }
     if (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_DOWN) {
         hal_audio_play(HAL_SFX_NAV);
-        focus_ssh_host_field((s_host_focus + 1) % 6);
+        focus_ssh_host_field((s_host_focus + 1) % 7);
         return true;
     }
     if (lv_key == LV_KEY_PREV || lv_key == LV_KEY_UP) {
         hal_audio_play(HAL_SFX_NAV);
-        focus_ssh_host_field((s_host_focus + 5) % 6);
+        focus_ssh_host_field((s_host_focus + 6) % 7);
         return true;
     }
     if (lv_key == LV_KEY_ENTER) { confirm_ssh_host_modal(); return true; }
 
-    if (s_host_focus == 5) {
+    if (s_host_focus == 6) {
         if (lv_key == LV_KEY_LEFT || lv_key == LV_KEY_RIGHT ||
             lv_key == '[' || lv_key == ']' || lv_key == ' ') {
             s_host_mode = (s_host_mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_SSH : G3K_SSH_MODE_REX;
@@ -790,7 +794,7 @@ static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, voi
         return true;
     }
 
-    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 5) ? s_host_tas[s_host_focus] : NULL;
+    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 6) ? s_host_tas[s_host_focus] : NULL;
     if (!ta) return true;
     if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; } /* Ctrl+U */
     if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
@@ -810,7 +814,7 @@ static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, voi
 static void ssh_host_modal_commit_cb(const char *utf8, void *ctx)
 {
     (void)ctx;
-    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 5) ? s_host_tas[s_host_focus] : NULL;
+    lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 6) ? s_host_tas[s_host_focus] : NULL;
     if (ta && s_host_focus != 2 && utf8 && utf8[0]) {
         lv_textarea_add_text(ta, utf8);
     }
@@ -825,7 +829,7 @@ static void on_host_field_click(lv_event_t *e)
 static void on_host_mode_click(lv_event_t *e)
 {
     (void)e;
-    focus_ssh_host_field(5);
+    focus_ssh_host_field(6);
     s_host_mode = (s_host_mode == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_SSH : G3K_SSH_MODE_REX;
     hal_audio_play(HAL_SFX_NAV);
     update_ssh_host_mode_ui();
@@ -903,22 +907,23 @@ static void open_ssh_host_modal(int edit_idx)
 
     char port_init[12];
     snprintf(port_init, sizeof(port_init), "%u", (unsigned)init_h.port);
-    const char *init_vals[5] = { init_h.name, init_h.host, port_init, init_h.user, init_h.pass };
+    const char *init_vals[6] = { init_h.name, init_h.host, port_init, init_h.user, init_h.pass, init_h.cmd };
 
     static const struct {
         const char *label;
         const char *ph;
         bool        pass;
         uint32_t    max_len;
-    } fields[5] = {
-        { "Name",     "My Server",    false, 31 },
-        { "Host",     "192.168.1.10", false, 63 },
-        { "Port",     "22",           false, 5  },
-        { "User",     "root",         false, 31 },
-        { "Password", "Optional",     true,  63 },
+    } fields[6] = {
+        { "Name",     "My Server",            false, 31  },
+        { "Host",     "192.168.1.10",         false, 63  },
+        { "Port",     "22",                   false, 5   },
+        { "User",     "root",                 false, 31  },
+        { "Password", "Optional",             true,  63  },
+        { "Command",  "Optional (e.g. btop)", false, 127 },
     };
 
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         lv_obj_t *row = lv_obj_create(body);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
@@ -2145,6 +2150,9 @@ static void execute_sub_item(int idx)
         break;
     case SUB_ACT_UTIL_CALENDAR:
         ui_shell_open_app(G3K_APP_CALENDAR);
+        break;
+    case SUB_ACT_UTIL_NETDIAG:
+        ui_shell_open_app(G3K_APP_NETDIAG);
         break;
     default:
         break;

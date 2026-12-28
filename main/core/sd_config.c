@@ -284,6 +284,7 @@ esp_err_t g3k_sd_config_load(void)
             copy_json_str(item, "host", h->host, sizeof(h->host));
             copy_json_str(item, "user", h->user, sizeof(h->user));
             copy_json_str(item, "pass", h->pass, sizeof(h->pass));
+            copy_json_str(item, "cmd",  h->cmd,  sizeof(h->cmd));
             int port = get_json_int(item, "port", 22);
             h->port = (port > 0 && port <= 65535) ? (uint16_t)port : 22;
             const cJSON *mo = cJSON_GetObjectItemCaseSensitive(item, "mode");
@@ -436,6 +437,7 @@ esp_err_t g3k_sd_config_save(void)
         cJSON_AddNumberToObject(it, "port", snap->ssh_hosts[i].port);
         cJSON_AddStringToObject(it, "user", snap->ssh_hosts[i].user);
         cJSON_AddStringToObject(it, "pass", snap->ssh_hosts[i].pass);
+        cJSON_AddStringToObject(it, "cmd",  snap->ssh_hosts[i].cmd);
         cJSON_AddStringToObject(it, "mode",
                                 snap->ssh_hosts[i].mode == G3K_SSH_MODE_REX ? "rex" : "ssh");
         cJSON_AddItemToArray(ssh, it);

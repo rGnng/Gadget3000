@@ -20,6 +20,7 @@ void         ui_editor_destroy(ui_editor_t *ed);
 /* Load / serialize UTF-8 document text */
 void   ui_editor_set_text(ui_editor_t *ed, const char *utf8);
 void   ui_editor_move_to_end(ui_editor_t *ed);
+size_t ui_editor_get_text_len(const ui_editor_t *ed);
 size_t ui_editor_get_text(const ui_editor_t *ed, char *out_buf, size_t out_size);
 
 /* Dirty flag (cleared after save) */

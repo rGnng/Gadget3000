@@ -218,11 +218,27 @@ static void update_right_selection(void);
 static lv_obj_t *s_rows[LAUNCHER_COUNT];
 static lv_obj_t *s_keys[LAUNCHER_COUNT];
 static lv_obj_t *s_titles[LAUNCHER_COUNT];
+static lv_obj_t *s_right_wrap    = NULL;
 static lv_obj_t *s_right_list    = NULL;
+static lv_obj_t *s_sticky_hdr    = NULL;
+static lv_obj_t *s_sticky_lbl    = NULL;
 static lv_obj_t *s_sub_rows[MAX_SUB_ITEMS];
 static lv_obj_t *s_sub_keys[MAX_SUB_ITEMS];
 static lv_obj_t *s_sub_lbls[MAX_SUB_ITEMS];
 static lv_obj_t *s_sub_rights[MAX_SUB_ITEMS];
+
+#define MAX_SEC_HDRS    12
+#define RIGHT_SEC_HDR_H 34
+
+typedef struct {
+    lv_obj_t *obj;
+    char      title[48];
+} sec_hdr_t;
+
+static sec_hdr_t s_sec_hdrs[MAX_SEC_HDRS];
+static size_t    s_sec_hdr_cnt = 0;
+static int8_t    s_sub_sec_idx[MAX_SUB_ITEMS];
+static bool      s_sub_is_first[MAX_SUB_ITEMS];
 
 static void add_sub(const char *section, char shortcut, const char *label, const char *right,
                     sub_act_t act, int param, const char *path)
@@ -238,6 +254,8 @@ static void add_sub(const char *section, char shortcut, const char *label, const
     it->param = param;
     if (path) snprintf(it->path, sizeof(it->path), "%s", path);
 }
+
+static bool s_todo_poll_rebuild = false;
 
 static void build_sub_items(g3k_app_id_t app_id)
 {
@@ -411,7 +429,9 @@ static void build_sub_items(g3k_app_id_t app_id)
 
     case G3K_APP_TODO: {
         g3k_caldav_load_cache();
-        g3k_caldav_sync_tasks_if_stale_async();
+        if (!s_todo_poll_rebuild) {
+            g3k_caldav_sync_tasks_if_stale_async();
+        }
 
         char cal_name[48] = {0};
         g3k_state_lock();
@@ -2167,12 +2187,12 @@ static void on_sub_click(lv_event_t *e)
     execute_sub_item(idx);
 }
 
-static void add_section_hdr(lv_obj_t *parent, const char *title)
+static int add_section_hdr(lv_obj_t *parent, const char *title)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_t *h = lv_obj_create(parent);
     lv_obj_remove_flag(h, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(h, LV_PCT(100), 34);
+    lv_obj_set_size(h, LV_PCT(100), RIGHT_SEC_HDR_H);
     lv_obj_set_style_bg_color(h, G3K_COL_SURFACE_ALT, 0);
     lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
     lv_obj_set_style_border_side(h, LV_BORDER_SIDE_BOTTOM, 0);
@@ -2187,6 +2207,108 @@ static void add_section_hdr(lv_obj_t *parent, const char *title)
     lv_obj_set_style_text_font(lbl, f->ui_xs, 0);
     lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
     lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+
+    if (s_sec_hdr_cnt < MAX_SEC_HDRS) {
+        int idx = (int)s_sec_hdr_cnt++;
+        s_sec_hdrs[idx].obj = h;
+        snprintf(s_sec_hdrs[idx].title, sizeof(s_sec_hdrs[idx].title), "%s", title ? title : "");
+        return idx;
+    }
+    return -1;
+}
+
+static void update_sticky_hdr(void)
+{
+    if (!s_right_list || !s_sticky_hdr || !s_sticky_lbl) return;
+    if (s_sec_hdr_cnt == 0) {
+        lv_obj_add_flag(s_sticky_hdr, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    int32_t sy = lv_obj_get_scroll_y(s_right_list);
+    if (sy <= 0) {
+        lv_obj_add_flag(s_sticky_hdr, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    int active = -1;
+    for (size_t k = 0; k < s_sec_hdr_cnt; k++) {
+        if (!s_sec_hdrs[k].obj) continue;
+        int32_t hy = lv_obj_get_y(s_sec_hdrs[k].obj);
+        if (hy <= sy) {
+            active = (int)k;
+        } else {
+            break;
+        }
+    }
+
+    if (active < 0) {
+        lv_obj_add_flag(s_sticky_hdr, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    int32_t sticky_y = 0;
+    if ((size_t)(active + 1) < s_sec_hdr_cnt && s_sec_hdrs[active + 1].obj) {
+        int32_t next_top = lv_obj_get_y(s_sec_hdrs[active + 1].obj) - sy;
+        if (next_top < RIGHT_SEC_HDR_H) {
+            sticky_y = next_top - RIGHT_SEC_HDR_H;
+        }
+    }
+
+    if (strcmp(lv_label_get_text(s_sticky_lbl), s_sec_hdrs[active].title) != 0) {
+        lv_label_set_text(s_sticky_lbl, s_sec_hdrs[active].title);
+    }
+    lv_obj_set_y(s_sticky_hdr, sticky_y);
+    lv_obj_remove_flag(s_sticky_hdr, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void on_right_list_scroll(lv_event_t *e)
+{
+    (void)e;
+    update_sticky_hdr();
+}
+
+static void scroll_sub_row_into_view(int idx)
+{
+    if (!s_right_list || idx < 0 || (size_t)idx >= s_sub_count || !s_sub_rows[idx]) return;
+    lv_obj_update_layout(s_right_list);
+
+    int32_t vp_h = lv_obj_get_height(s_right_list);
+    if (vp_h <= 0) return;
+
+    int32_t sy = lv_obj_get_scroll_y(s_right_list);
+    int32_t ry = lv_obj_get_y(s_sub_rows[idx]);
+    int32_t rh = lv_obj_get_height(s_sub_rows[idx]);
+    int32_t target_sy = sy;
+
+    if (idx == 0) {
+        /* First item in list: bring top section header cleanly back into view */
+        target_sy = 0;
+    } else if (s_sub_is_first[idx] && s_sub_sec_idx[idx] >= 0 &&
+               (size_t)s_sub_sec_idx[idx] < s_sec_hdr_cnt &&
+               s_sec_hdrs[s_sub_sec_idx[idx]].obj) {
+        /* First item of a section: show its header + row together without clipping */
+        int32_t hy = lv_obj_get_y(s_sec_hdrs[s_sub_sec_idx[idx]].obj);
+        if (hy < sy) {
+            target_sy = hy;
+        } else if (ry + rh > sy + vp_h) {
+            target_sy = ry + rh - vp_h;
+        }
+    } else {
+        /* Non-first item: reserve top RIGHT_SEC_HDR_H px for the sticky header */
+        int32_t top_guard = (s_sub_sec_idx[idx] >= 0) ? RIGHT_SEC_HDR_H : 0;
+        if (ry < sy + top_guard) {
+            target_sy = ry - top_guard;
+        } else if (ry + rh > sy + vp_h) {
+            target_sy = ry + rh - vp_h;
+        }
+    }
+
+    if (target_sy < 0) target_sy = 0;
+    if (target_sy != sy) {
+        lv_obj_scroll_to_y(s_right_list, target_sy, LV_ANIM_OFF);
+    }
+    update_sticky_hdr();
 }
 
 static void add_empty_hint(lv_obj_t *parent, const char *text)
@@ -2218,10 +2340,15 @@ static void render_right_pane(void)
     lv_group_t *grp = hal_input_get_group();
 
     lv_obj_clean(s_right_list);
-    memset(s_sub_rows,   0, sizeof(s_sub_rows));
-    memset(s_sub_keys,   0, sizeof(s_sub_keys));
-    memset(s_sub_lbls,   0, sizeof(s_sub_lbls));
-    memset(s_sub_rights, 0, sizeof(s_sub_rights));
+    lv_obj_scroll_to_y(s_right_list, 0, LV_ANIM_OFF);
+    memset(s_sub_rows,    0, sizeof(s_sub_rows));
+    memset(s_sub_keys,    0, sizeof(s_sub_keys));
+    memset(s_sub_lbls,    0, sizeof(s_sub_lbls));
+    memset(s_sub_rights,  0, sizeof(s_sub_rights));
+    memset(s_sec_hdrs,    0, sizeof(s_sec_hdrs));
+    memset(s_sub_sec_idx, -1, sizeof(s_sub_sec_idx));
+    memset(s_sub_is_first, 0, sizeof(s_sub_is_first));
+    s_sec_hdr_cnt = 0;
 
     if (s_items[s_sel].id == G3K_APP_MARKDOWN && !s_md_has_recent) {
         add_section_hdr(s_right_list, "RECENT");
@@ -2235,13 +2362,18 @@ static void render_right_pane(void)
     }
 
     const char *prev_sec = NULL;
+    int cur_sec_idx = -1;
     for (size_t i = 0; i < s_sub_count; i++) {
         const sub_item_t *it = &s_sub_items[i];
         const char *sec = it->section;
+        bool is_first_in_sec = false;
         if (sec && (!prev_sec || strcmp(sec, prev_sec) != 0)) {
-            add_section_hdr(s_right_list, sec);
+            cur_sec_idx = add_section_hdr(s_right_list, sec);
             prev_sec = sec;
+            is_first_in_sec = true;
         }
+        s_sub_sec_idx[i]  = (int8_t)cur_sec_idx;
+        s_sub_is_first[i] = is_first_in_sec;
         bool foc = s_right_focused && ((int)i == s_sub_idx);
 
         lv_obj_t *row = lv_button_create(s_right_list);
@@ -2301,8 +2433,11 @@ static void render_right_pane(void)
         s_sub_keys[i]   = kl;
         s_sub_lbls[i]   = tl;
         s_sub_rights[i] = mr;
-
-        if (foc) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+    }
+    if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
+        scroll_sub_row_into_view(s_sub_idx);
+    } else {
+        update_sticky_hdr();
     }
     update_launcher_hints();
 }
@@ -2325,7 +2460,11 @@ static void update_right_selection(void)
         if (s_sub_rights[i]) {
             lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
         }
-        if (foc) lv_obj_scroll_to_view(s_sub_rows[i], LV_ANIM_OFF);
+    }
+    if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
+        scroll_sub_row_into_view(s_sub_idx);
+    } else {
+        update_sticky_hdr();
     }
     update_launcher_hints();
 }
@@ -2622,7 +2761,9 @@ static void launcher_todo_poll_cb(lv_timer_t *t)
     uint32_t g = g3k_caldav_generation();
     if (g != s_todo_gen) {
         s_todo_gen = g;
+        s_todo_poll_rebuild = true;
         build_sub_items(G3K_APP_TODO);
+        s_todo_poll_rebuild = false;
         render_right_pane();
     }
 }
@@ -2713,12 +2854,41 @@ void ui_launcher_create(lv_obj_t *parent)
         s_titles[i] = title;
     }
 
-    /* ---------- Right Column: Direct Actions / Items ---------- */
-    s_right_list = g3k_ui_pane(split, G3K_COL_BG);
-    lv_obj_set_flex_grow(s_right_list, 1);
-    lv_obj_set_height(s_right_list, LV_PCT(100));
+    /* ---------- Right Column: Direct Actions / Items (with Sticky Section Header) ---------- */
+    s_right_wrap = g3k_ui_pane(split, G3K_COL_BG);
+    lv_obj_set_flex_grow(s_right_wrap, 1);
+    lv_obj_set_height(s_right_wrap, LV_PCT(100));
+    lv_obj_remove_flag(s_right_wrap, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_right_list = g3k_ui_pane(s_right_wrap, G3K_COL_BG);
+    lv_obj_set_size(s_right_list, LV_PCT(100), LV_PCT(100));
+    lv_obj_align(s_right_list, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_set_flex_flow(s_right_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_right_list, 0, 0);
+    lv_obj_set_scroll_dir(s_right_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_right_list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_event_cb(s_right_list, on_right_list_scroll, LV_EVENT_SCROLL, NULL);
+
+    s_sticky_hdr = lv_obj_create(s_right_wrap);
+    lv_obj_remove_flag(s_sticky_hdr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_sticky_hdr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(s_sticky_hdr, LV_PCT(100), RIGHT_SEC_HDR_H);
+    lv_obj_set_pos(s_sticky_hdr, 0, 0);
+    lv_obj_set_style_bg_color(s_sticky_hdr, G3K_COL_SURFACE_ALT, 0);
+    lv_obj_set_style_bg_opa(s_sticky_hdr, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(s_sticky_hdr, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(s_sticky_hdr, G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(s_sticky_hdr, 1, 0);
+    lv_obj_set_style_radius(s_sticky_hdr, 0, 0);
+    lv_obj_set_style_pad_hor(s_sticky_hdr, 16, 0);
+    lv_obj_set_style_pad_ver(s_sticky_hdr, 0, 0);
+    lv_obj_add_flag(s_sticky_hdr, LV_OBJ_FLAG_HIDDEN);
+
+    s_sticky_lbl = lv_label_create(s_sticky_hdr);
+    lv_label_set_text(s_sticky_lbl, "");
+    lv_obj_set_style_text_font(s_sticky_lbl, f->ui_xs, 0);
+    lv_obj_set_style_text_color(s_sticky_lbl, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_align(s_sticky_lbl, LV_ALIGN_LEFT_MID, 0, 0);
 
     build_sub_items(s_items[s_sel].id);
     if (s_sub_count == 0) {
@@ -2750,11 +2920,16 @@ void ui_launcher_destroy(void)
     for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
         s_rows[i] = s_keys[i] = s_titles[i] = NULL;
     }
-    memset(s_sub_rows,   0, sizeof(s_sub_rows));
-    memset(s_sub_keys,   0, sizeof(s_sub_keys));
-    memset(s_sub_lbls,   0, sizeof(s_sub_lbls));
-    memset(s_sub_rights, 0, sizeof(s_sub_rights));
-    s_right_list = NULL;
-    s_sub_count  = 0;
+    memset(s_sub_rows,    0, sizeof(s_sub_rows));
+    memset(s_sub_keys,    0, sizeof(s_sub_keys));
+    memset(s_sub_lbls,    0, sizeof(s_sub_lbls));
+    memset(s_sub_rights,  0, sizeof(s_sub_rights));
+    memset(s_sec_hdrs,    0, sizeof(s_sec_hdrs));
+    s_right_wrap  = NULL;
+    s_right_list  = NULL;
+    s_sticky_hdr  = NULL;
+    s_sticky_lbl  = NULL;
+    s_sec_hdr_cnt = 0;
+    s_sub_count   = 0;
     s_last_hint_mode = -1;
 }

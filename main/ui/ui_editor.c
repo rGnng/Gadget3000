@@ -11,13 +11,14 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include "esp_heap_caps.h"
 
 #define MAX_VIS_ROWS   36
 #define GUTTER_W       52
 #define PAD_X          12
 #define PAD_Y           8
-#define MAX_DOC_LINES  4096
 #define MAX_CLIP_LEN   32768
+#define IO_CHUNK_SZ    16384
 
 /* Persistent in-RAM clipboard shared across editor sessions */
 static char *s_clipboard = NULL;
@@ -128,30 +129,48 @@ static bool line_reserve(ed_line_t *ln, size_t need)
 {
     if (need + 1 <= ln->cap) return true;
     size_t ncap = ln->cap ? ln->cap * 2 : 64;
-    while (ncap < need + 1) ncap *= 2;
-    char *nb = realloc(ln->buf, ncap);
+    while (ncap < need + 1) {
+        if (ncap > ((size_t)-1) / 2) { ncap = need + 1; break; }
+        ncap *= 2;
+    }
+    char *nb = heap_caps_realloc(ln->buf, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nb) nb = realloc(ln->buf, ncap);
     if (!nb) return false;
     ln->buf = nb;
     ln->cap = ncap;
     return true;
 }
 
-static void line_set(ed_line_t *ln, const char *s, size_t len)
+static bool line_set(ed_line_t *ln, const char *s, size_t len)
 {
-    if (!line_reserve(ln, len)) return;
+    if (!line_reserve(ln, len)) return false;
     if (len > 0) memcpy(ln->buf, s, len);
     ln->buf[len] = '\0';
     ln->len = len;
+    return true;
+}
+
+static bool line_append(ed_line_t *ln, const char *s, size_t len)
+{
+    if (len == 0) return true;
+    if (!line_reserve(ln, ln->len + len)) return false;
+    memcpy(ln->buf + ln->len, s, len);
+    ln->len += len;
+    ln->buf[ln->len] = '\0';
+    return true;
 }
 
 static bool lines_ensure_cap(ui_editor_t *ed, size_t need)
 {
     if (need <= ed->line_cap) return true;
-    if (need > MAX_DOC_LINES) return false;
     size_t ncap = ed->line_cap ? ed->line_cap * 2 : 64;
-    while (ncap < need) ncap *= 2;
-    if (ncap > MAX_DOC_LINES) ncap = MAX_DOC_LINES;
-    ed_line_t *nl = realloc(ed->lines, ncap * sizeof(ed_line_t));
+    while (ncap < need) {
+        if (ncap > ((size_t)-1) / 2) { ncap = need; break; }
+        ncap *= 2;
+    }
+    ed_line_t *nl = heap_caps_realloc(ed->lines, ncap * sizeof(ed_line_t),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nl) nl = realloc(ed->lines, ncap * sizeof(ed_line_t));
     if (!nl) return false;
     memset(nl + ed->line_cap, 0, (ncap - ed->line_cap) * sizeof(ed_line_t));
     ed->lines = nl;
@@ -1643,21 +1662,28 @@ void ui_editor_destroy(ui_editor_t *ed)
     free(ed);
 }
 
-void ui_editor_set_text(ui_editor_t *ed, const char *utf8)
+bool ui_editor_set_text(ui_editor_t *ed, const char *utf8)
 {
-    if (!ed) return;
+    if (!ed) return false;
     free_all_lines(ed);
     if (!utf8) utf8 = "";
 
+    bool complete = true;
     const char *p = utf8;
     while (1) {
-        if (!lines_ensure_cap(ed, ed->line_cnt + 1)) break;
+        if (!lines_ensure_cap(ed, ed->line_cnt + 1)) {
+            complete = false;
+            break;
+        }
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
         if (len > 0 && p[len - 1] == '\r') len--;
         ed_line_t *ln = &ed->lines[ed->line_cnt++];
         memset(ln, 0, sizeof(*ln));
-        line_set(ln, p, len);
+        if (!line_set(ln, p, len)) {
+            complete = false;
+            break;
+        }
         if (!nl) break;
         p = nl + 1;
     }
@@ -1676,6 +1702,138 @@ void ui_editor_set_text(ui_editor_t *ed, const char *utf8)
     ed->sel_active     = false;
     ed->last_ime_bytes = 0;
     ui_editor_refresh_all(ed);
+    return complete;
+}
+
+bool ui_editor_load_file(ui_editor_t *ed, const char *path)
+{
+    if (!ed || !path || !path[0]) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+
+    char *chunk = heap_caps_malloc(IO_CHUNK_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!chunk) chunk = malloc(IO_CHUNK_SZ);
+    if (!chunk) {
+        fclose(fp);
+        return false;
+    }
+
+    free_all_lines(ed);
+    bool complete = lines_ensure_cap(ed, 1);
+    if (complete) {
+        ed_line_t *first = &ed->lines[ed->line_cnt++];
+        memset(first, 0, sizeof(*first));
+        if (!line_set(first, "", 0)) complete = false;
+    }
+
+    size_t rd;
+    while (complete && (rd = fread(chunk, 1, IO_CHUNK_SZ, fp)) > 0) {
+        size_t pos = 0;
+        while (pos < rd && complete) {
+            const char *nl = memchr(chunk + pos, '\n', rd - pos);
+            size_t seg = nl ? (size_t)(nl - (chunk + pos)) : (rd - pos);
+
+            ed_line_t *cur = &ed->lines[ed->line_cnt - 1];
+            if (!line_append(cur, chunk + pos, seg)) {
+                complete = false;
+                break;
+            }
+            if (nl) {
+                /* Strip CR from CRLF even when \r and \n straddled chunk boundary */
+                if (cur->len > 0 && cur->buf[cur->len - 1] == '\r') {
+                    cur->buf[--cur->len] = '\0';
+                }
+                if (!lines_ensure_cap(ed, ed->line_cnt + 1)) {
+                    complete = false;
+                    break;
+                }
+                ed_line_t *nxt = &ed->lines[ed->line_cnt++];
+                memset(nxt, 0, sizeof(*nxt));
+                if (!line_set(nxt, "", 0)) {
+                    complete = false;
+                    break;
+                }
+                pos += seg + 1;
+            } else {
+                pos += seg;
+            }
+        }
+    }
+    if (ferror(fp)) complete = false;
+
+    free(chunk);
+    fclose(fp);
+
+    if (ed->line_cnt == 0 && lines_ensure_cap(ed, 1)) {
+        ed_line_t *ln = &ed->lines[ed->line_cnt++];
+        memset(ln, 0, sizeof(*ln));
+        line_set(ln, "", 0);
+    }
+
+    ed->top_line       = 0;
+    ed->cur_line       = 0;
+    ed->cur_byte       = 0;
+    ed->scroll_x       = 0;
+    ed->want_x         = 0;
+    ed->dirty          = false;
+    ed->sel_active     = false;
+    ed->last_ime_bytes = 0;
+    ui_editor_refresh_all(ed);
+    return complete;
+}
+
+static bool write_buf_flush(FILE *fp, const char *buf, size_t len, size_t *total)
+{
+    if (len == 0) return true;
+    size_t wr = fwrite(buf, 1, len, fp);
+    if (total) *total += wr;
+    return (wr == len) && (ferror(fp) == 0);
+}
+
+bool ui_editor_write_file(const ui_editor_t *ed, FILE *fp, size_t *out_bytes)
+{
+    if (out_bytes) *out_bytes = 0;
+    if (!ed || !fp) return false;
+    if (!ed->lines || ed->line_cnt == 0) return true;
+
+    char *wbuf = heap_caps_malloc(IO_CHUNK_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!wbuf) wbuf = malloc(IO_CHUNK_SZ);
+    if (!wbuf) return false;
+
+    size_t wpos  = 0;
+    size_t total = 0;
+    bool ok = true;
+
+    for (size_t i = 0; i < ed->line_cnt && ok; i++) {
+        const char *s = ed->lines[i].buf ? ed->lines[i].buf : "";
+        size_t rem = ed->lines[i].len;
+        while (rem > 0 && ok) {
+            size_t avail = IO_CHUNK_SZ - wpos;
+            size_t cp = rem < avail ? rem : avail;
+            memcpy(wbuf + wpos, s, cp);
+            wpos += cp;
+            s    += cp;
+            rem  -= cp;
+            if (wpos == IO_CHUNK_SZ) {
+                ok = write_buf_flush(fp, wbuf, wpos, &total);
+                wpos = 0;
+            }
+        }
+        if (ok && i + 1 < ed->line_cnt) {
+            wbuf[wpos++] = '\n';
+            if (wpos == IO_CHUNK_SZ) {
+                ok = write_buf_flush(fp, wbuf, wpos, &total);
+                wpos = 0;
+            }
+        }
+    }
+    if (ok && wpos > 0) {
+        ok = write_buf_flush(fp, wbuf, wpos, &total);
+    }
+
+    free(wbuf);
+    if (out_bytes) *out_bytes = total;
+    return ok && (ferror(fp) == 0);
 }
 
 void ui_editor_move_to_end(ui_editor_t *ed)

@@ -40,6 +40,10 @@ static volatile uint32_t s_gen  = 1;
 static bool              s_cache_loaded = false;
 static int64_t           s_last_tasks_sync_us  = 0;
 static int64_t           s_last_events_sync_us = 0;
+static int64_t           s_tasks_next_retry_us = 0;
+static int64_t           s_events_next_retry_us = 0;
+static uint8_t           s_tasks_fail_cnt      = 0;
+static uint8_t           s_events_fail_cnt     = 0;
 static char              s_tasks_synced_ctag[96] = "";
 static char              s_status[96] = "Not synced";
 
@@ -1080,15 +1084,61 @@ static bool ics_prop_matches(const char *line, size_t len, const char *prop)
     return (line[plen] == ':' || line[plen] == ';');
 }
 
+/* Check whether the VTODO block starting at `block_start` (after BEGIN:VTODO line)
+ * carries a top-level RECURRENCE-ID (indicating an override/exception instance). */
+static bool ics_vtodo_has_recurrence_id(const char *block_start)
+{
+    int alarm_depth = 0;
+    const char *p = block_start;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t len = raw_len;
+        if (len > 0 && p[len - 1] == '\r') len--;
+
+        if (len == 12 && strncasecmp(p, "BEGIN:VALARM", 12) == 0) {
+            alarm_depth++;
+        } else if (len == 10 && strncasecmp(p, "END:VALARM", 10) == 0) {
+            if (alarm_depth > 0) alarm_depth--;
+        } else if (alarm_depth == 0) {
+            if (len == 9 && strncasecmp(p, "END:VTODO", 9) == 0) return false;
+            if (ics_prop_matches(p, len, "RECURRENCE-ID")) return true;
+        }
+        p = nl ? (nl + 1) : (p + raw_len);
+    }
+    return false;
+}
+
+/* Check whether an iCalendar payload contains a master VTODO (without RECURRENCE-ID). */
+static bool ics_has_master_vtodo(const char *ics)
+{
+    const char *p = ics;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t len = raw_len;
+        if (len > 0 && p[len - 1] == '\r') len--;
+
+        const char *next = nl ? (nl + 1) : (p + raw_len);
+        if (len == 11 && strncasecmp(p, "BEGIN:VTODO", 11) == 0) {
+            if (!ics_vtodo_has_recurrence_id(next)) return true;
+        }
+        p = next;
+    }
+    return false;
+}
+
 /* Surgically patch STATUS / PERCENT-COMPLETE / COMPLETED / DTSTAMP / LAST-MODIFIED
- * inside VTODO (outside VALARM), preserving DUE (with time/TZID), PRIORITY, CATEGORIES,
- * RRULE, VALARM, and all other server-side iCalendar properties intact. */
+ * inside the target VTODO (outside VALARM), preserving DUE (with time/TZID), PRIORITY,
+ * CATEGORIES, RRULE, VALARM, and leaving RECURRENCE-ID exception VTODOs untouched. */
 static bool patch_vtodo_ics(const char *orig, bool completed, const char *stamp,
                             char *out, size_t out_sz)
 {
     size_t opos = 0;
-    bool in_vtodo = false;
-    bool patched  = false;
+    bool in_vtodo   = false;
+    bool patch_this = false;
+    bool patched    = false;
+    bool prefer_master = ics_has_master_vtodo(orig);
     int  alarm_depth = 0;
     bool skip_folded = false;
 
@@ -1099,45 +1149,51 @@ static bool patch_vtodo_ics(const char *orig, bool completed, const char *stamp,
         size_t len = raw_len;
         if (len > 0 && p[len - 1] == '\r') len--;
 
+        const char *next = nl ? (nl + 1) : (p + raw_len);
         bool is_fold = (len > 0 && (p[0] == ' ' || p[0] == '\t'));
         if (is_fold && skip_folded) {
-            p = nl ? (nl + 1) : (p + raw_len);
+            p = next;
             continue;
         }
         skip_folded = false;
 
         if (!in_vtodo && len == 11 && strncasecmp(p, "BEGIN:VTODO", 11) == 0) {
-            in_vtodo = true;
+            in_vtodo   = true;
+            alarm_depth = 0;
+            patch_this = !patched && (!prefer_master || !ics_vtodo_has_recurrence_id(next));
         } else if (in_vtodo) {
             if (len == 12 && strncasecmp(p, "BEGIN:VALARM", 12) == 0) {
                 alarm_depth++;
             } else if (len == 10 && strncasecmp(p, "END:VALARM", 10) == 0) {
                 if (alarm_depth > 0) alarm_depth--;
             } else if (alarm_depth == 0 && len == 9 && strncasecmp(p, "END:VTODO", 9) == 0) {
-                int add = snprintf(out + opos, out_sz - opos,
-                                   "DTSTAMP:%s\r\n"
-                                   "LAST-MODIFIED:%s\r\n"
-                                   "STATUS:%s\r\n"
-                                   "PERCENT-COMPLETE:%d\r\n"
-                                   "%s%s%s",
-                                   stamp, stamp,
-                                   completed ? "COMPLETED" : "NEEDS-ACTION",
-                                   completed ? 100 : 0,
-                                   completed ? "COMPLETED:" : "",
-                                   completed ? stamp : "",
-                                   completed ? "\r\n" : "");
-                if (add < 0 || opos + (size_t)add >= out_sz) return false;
-                opos += (size_t)add;
-                in_vtodo = false;
-                patched  = true;
-            } else if (alarm_depth == 0 &&
+                if (patch_this) {
+                    int add = snprintf(out + opos, out_sz - opos,
+                                       "DTSTAMP:%s\r\n"
+                                       "LAST-MODIFIED:%s\r\n"
+                                       "STATUS:%s\r\n"
+                                       "PERCENT-COMPLETE:%d\r\n"
+                                       "%s%s%s",
+                                       stamp, stamp,
+                                       completed ? "COMPLETED" : "NEEDS-ACTION",
+                                       completed ? 100 : 0,
+                                       completed ? "COMPLETED:" : "",
+                                       completed ? stamp : "",
+                                       completed ? "\r\n" : "");
+                    if (add < 0 || opos + (size_t)add >= out_sz) return false;
+                    opos += (size_t)add;
+                    patched = true;
+                }
+                in_vtodo   = false;
+                patch_this = false;
+            } else if (patch_this && alarm_depth == 0 &&
                        (ics_prop_matches(p, len, "STATUS") ||
                         ics_prop_matches(p, len, "PERCENT-COMPLETE") ||
                         ics_prop_matches(p, len, "COMPLETED") ||
                         ics_prop_matches(p, len, "DTSTAMP") ||
                         ics_prop_matches(p, len, "LAST-MODIFIED"))) {
                 skip_folded = true;
-                p = nl ? (nl + 1) : (p + raw_len);
+                p = next;
                 continue;
             }
         }
@@ -1151,7 +1207,7 @@ static bool patch_vtodo_ics(const char *orig, bool completed, const char *stamp,
         out[opos++] = '\n';
         out[opos]   = '\0';
 
-        p = nl ? (nl + 1) : (p + raw_len);
+        p = next;
     }
     return patched;
 }
@@ -1310,6 +1366,17 @@ static void caldav_worker_task(void *pv)
             set_status("CalDAV discovery failed");
             ok = false;
         }
+        if (ok) {
+            s_tasks_fail_cnt = 0;
+            s_tasks_next_retry_us = 0;
+        } else {
+            static const uint32_t k_backoff_s[5] = { 30, 60, 120, 300, 600 };
+            uint8_t idx = s_tasks_fail_cnt < 5 ? s_tasks_fail_cnt : 4;
+            if (s_tasks_fail_cnt < 5) s_tasks_fail_cnt++;
+            s_tasks_next_retry_us = esp_timer_get_time() + (int64_t)k_backoff_s[idx] * 1000000LL;
+            ESP_LOGW(TAG, "ToDo sync failed (streak=%u), next auto-retry in %us",
+                     (unsigned)s_tasks_fail_cnt, (unsigned)k_backoff_s[idx]);
+        }
     } else if (job->kind == JOB_TOGGLE_TASK) {
         g3k_caldav_task_t t = {0};
         bool found = false;
@@ -1405,6 +1472,15 @@ static void caldav_worker_task(void *pv)
         }
     } else if (job->kind == JOB_SYNC_EVENTS) {
         if (!fetch_events_sync(session, &nc, job->year, job->month)) ok = false;
+        if (ok) {
+            s_events_fail_cnt = 0;
+            s_events_next_retry_us = 0;
+        } else {
+            static const uint32_t k_backoff_s[5] = { 30, 60, 120, 300, 600 };
+            uint8_t idx = s_events_fail_cnt < 5 ? s_events_fail_cnt : 4;
+            if (s_events_fail_cnt < 5) s_events_fail_cnt++;
+            s_events_next_retry_us = esp_timer_get_time() + (int64_t)k_backoff_s[idx] * 1000000LL;
+        }
     }
 
     esp_http_client_close(session);
@@ -1438,6 +1514,8 @@ static esp_err_t spawn_job(caldav_job_t *job)
 
 esp_err_t g3k_caldav_sync_tasks_async(void)
 {
+    s_tasks_fail_cnt = 0;
+    s_tasks_next_retry_us = 0;
     caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
     if (!j) return ESP_ERR_NO_MEM;
     j->kind  = JOB_SYNC_TASKS;
@@ -1449,6 +1527,9 @@ esp_err_t g3k_caldav_sync_tasks_if_stale_async(void)
 {
     if (hal_power_get_state() == HAL_PWR_SLEEP) return ESP_OK;
     int64_t now = esp_timer_get_time();
+    if (s_tasks_next_retry_us > 0 && now < s_tasks_next_retry_us) {
+        return ESP_OK;
+    }
     if (s_last_tasks_sync_us > 0 && (now - s_last_tasks_sync_us) < (int64_t)CALDAV_TODO_TTL_US) {
         return ESP_OK;
     }
@@ -1498,6 +1579,8 @@ esp_err_t g3k_caldav_delete_task_async(const char *uid)
 
 esp_err_t g3k_caldav_sync_events_async(int year, int month)
 {
+    s_events_fail_cnt = 0;
+    s_events_next_retry_us = 0;
     caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
     if (!j) return ESP_ERR_NO_MEM;
     j->kind  = JOB_SYNC_EVENTS;
@@ -1511,6 +1594,9 @@ esp_err_t g3k_caldav_sync_events_if_stale_async(int year, int month)
 {
     if (hal_power_get_state() == HAL_PWR_SLEEP) return ESP_OK;
     int64_t now = esp_timer_get_time();
+    if (s_events_next_retry_us > 0 && now < s_events_next_retry_us) {
+        return ESP_OK;
+    }
     if (s_ev_year == year && s_ev_month == month &&
         s_last_events_sync_us > 0 && (now - s_last_events_sync_us) < (int64_t)CALDAV_CAL_TTL_US) {
         return ESP_OK;

@@ -28,7 +28,7 @@ static const char *TAG = "app_md";
 #define MAX_TBL_COLS     10
 #define MAX_CELL_LEN     64
 #define INIT_DOC_CAP     32768
-#define MAX_DOC_HARD_CAP (4 * 1024 * 1024) /* 4 MB PSRAM safety ceiling */
+#define MAX_TBL_PROBE_SZ 32768 /* Pure 32x10x63 table is strictly under 32 KB */
 
 typedef enum {
     MD_MODE_TEXT = 0,
@@ -63,6 +63,7 @@ static int          s_unsaved_idx   = 0;
 static char  *s_doc_buf        = NULL;
 static size_t s_doc_cap        = 0;
 static bool   s_doc_truncated  = false;
+static bool   s_stream_open_pending = false;
 static char   s_cur_dir[384]   = G3K_DIR_NOTES;
 static char  s_cur_fname[128] = "";
 static char  s_cur_path[520]  = "";
@@ -100,10 +101,9 @@ static bool doc_ensure_cap(size_t need_bytes)
 {
     size_t target = need_bytes + 1;
     if (target <= s_doc_cap && s_doc_buf) return true;
-    if (target > MAX_DOC_HARD_CAP) return false;
     size_t ncap = s_doc_cap ? s_doc_cap : INIT_DOC_CAP;
     while (ncap < target) {
-        if (ncap >= MAX_DOC_HARD_CAP / 2) { ncap = MAX_DOC_HARD_CAP; break; }
+        if (ncap > ((size_t)-1) / 2) { ncap = target; break; }
         ncap *= 2;
     }
     char *nb = heap_caps_realloc(s_doc_buf, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -469,7 +469,16 @@ static void render_workspace(void)
             g3k_state_unlock();
             ui_editor_set_md_render(s_editor, ren);
             if (ezoom != 0) ui_editor_set_zoom(s_editor, ezoom);
-            ui_editor_set_text(s_editor, s_doc_buf ? s_doc_buf : "");
+            if (s_stream_open_pending && s_cur_path[0]) {
+                s_stream_open_pending = false;
+                if (!ui_editor_load_file(s_editor, s_cur_path)) {
+                    s_doc_truncated = true;
+                    ui_shell_toast("File truncated (read-only)");
+                }
+            } else if (!ui_editor_set_text(s_editor, s_doc_buf ? s_doc_buf : "")) {
+                s_doc_truncated = true;
+                ui_shell_toast("File truncated (read-only)");
+            }
             if (s_cursor_at_end) {
                 ui_editor_move_to_end(s_editor);
                 s_cursor_at_end = false;
@@ -596,40 +605,16 @@ static void make_default_stem(char *out, size_t sz)
 static void load_file_path(const char *path)
 {
     if (!path) return;
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    struct stat fst;
+    if (stat(path, &fst) != 0) {
         ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Open failed");
         return;
     }
 
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsz < 0) fsz = 0;
-
-    bool truncated = false;
-    size_t to_read = (size_t)fsz;
-    if (to_read >= MAX_DOC_HARD_CAP) {
-        to_read   = MAX_DOC_HARD_CAP - 1;
-        truncated = true;
-    }
-    if (!doc_ensure_cap(to_read)) {
-        fclose(f);
-        hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("File too large");
-        return;
-    }
-
-    size_t rd = (to_read > 0) ? fread(s_doc_buf, 1, to_read, f) : 0;
-    s_doc_buf[rd] = '\0';
-    if (!truncated && (size_t)fsz > 0 && rd < to_read) {
-        truncated = true;
-    }
-    fclose(f);
-
-    s_doc_truncated = truncated;
+    s_doc_truncated = false;
+    s_stream_open_pending = false;
     snprintf(s_cur_path, sizeof(s_cur_path), "%s", path);
     const char *base = strrchr(path, '/');
     if (base && base > path) {
@@ -644,13 +629,44 @@ static void load_file_path(const char *path)
     s_is_new_file = false;
     s_doc_dirty   = false;
 
-    /* Only auto-open in Sheet mode if the ENTIRE file is a single pure lossless table */
-    bool looks_table = !truncated && is_pure_markdown_table(s_doc_buf);
-    s_mode = looks_table ? MD_MODE_TABLE : MD_MODE_TEXT;
-    s_cursor_at_end = !looks_table;
-    if (looks_table) parse_markdown_to_table(s_doc_buf);
+    /* Only small files (<= 32 KB) can be a lossless 32x10x63 Sheet table.
+     * Larger Markdown files stream directly in 16 KB chunks without a full-file copy! */
+    bool looks_table = false;
+    if (fst.st_size > 0 && (size_t)fst.st_size <= MAX_TBL_PROBE_SZ) {
+        FILE *f = fopen(path, "rb");
+        if (!f) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Open failed");
+            return;
+        }
+        size_t to_read = (size_t)fst.st_size;
+        if (doc_ensure_cap(to_read)) {
+            size_t rd = fread(s_doc_buf, 1, to_read, f);
+            s_doc_buf[rd] = '\0';
+            if (rd < to_read || ferror(f)) {
+                s_doc_truncated = true;
+            } else {
+                looks_table = is_pure_markdown_table(s_doc_buf);
+            }
+        }
+        fclose(f);
+    }
+
+    if (looks_table) {
+        s_mode = MD_MODE_TABLE;
+        s_cursor_at_end = false;
+        parse_markdown_to_table(s_doc_buf);
+    } else {
+        s_mode = MD_MODE_TEXT;
+        s_cursor_at_end = true;
+        /* Stream directly from SD in 16 KB chunks into ui_editor (no hard size/line cap) */
+        free(s_doc_buf);
+        s_doc_buf = NULL;
+        s_doc_cap = 0;
+        s_stream_open_pending = true;
+    }
     render_workspace();
-    if (truncated) {
+    if (s_doc_truncated) {
         ui_shell_toast("File truncated (read-only)");
     }
 }
@@ -662,7 +678,7 @@ static bool write_current_file(void)
         ui_shell_toast("Read-only: file was truncated");
         return false;
     }
-    if (!sync_doc_from_active_view()) {
+    if (s_mode == MD_MODE_TABLE && !sync_doc_from_active_view()) {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Out of memory");
         return false;
@@ -700,7 +716,7 @@ static bool write_current_file(void)
         snprintf(s_cur_path, sizeof(s_cur_path), "%s/%s", s_cur_dir, fname);
     }
 
-    /* Atomic write: tmp -> fsync -> rename */
+    /* Chunked streaming write: tmp -> fsync -> safe .bak swap */
     char tmp_path[540];
     snprintf(tmp_path, sizeof(tmp_path), "%.519s.tmp", s_cur_path);
 
@@ -714,26 +730,61 @@ static bool write_current_file(void)
         ui_shell_toast(emsg);
         return false;
     }
-    size_t len = strlen(s_doc_buf ? s_doc_buf : "");
-    size_t wr = (len > 0) ? fwrite(s_doc_buf, 1, len, f) : 0;
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
 
-    if (wr != len) {
+    size_t len = 0;
+    bool io_err = false;
+    if (s_mode == MD_MODE_TEXT && s_editor) {
+        io_err = !ui_editor_write_file(s_editor, f, &len);
+    } else {
+        len = strlen(s_doc_buf ? s_doc_buf : "");
+        size_t wr = (len > 0) ? fwrite(s_doc_buf, 1, len, f) : 0;
+        io_err = (wr != len) || (ferror(f) != 0);
+    }
+    if (!io_err && fflush(f) != 0) io_err = true;
+    if (!io_err) fsync(fileno(f));
+    if (fclose(f) != 0) io_err = true;
+
+    if (io_err) {
         unlink(tmp_path);
-        ESP_LOGE(TAG, "Short write '%s': %u/%u", s_cur_path, (unsigned)wr, (unsigned)len);
+        ESP_LOGE(TAG, "Write error '%s' (%u bytes written)", s_cur_path, (unsigned)len);
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Write error");
         return false;
     }
-    unlink(s_cur_path);
+
+    /* Safe FATFS-compatible replace: move original to .bak first so rename failure
+     * can restore original and never destroys both original and temporary files. */
+    struct stat st;
+    bool had_orig = (stat(s_cur_path, &st) == 0);
+    char bak_path[540];
+    snprintf(bak_path, sizeof(bak_path), "%.519s.bak", s_cur_path);
+
+    if (had_orig) {
+        unlink(bak_path);
+        if (rename(s_cur_path, bak_path) != 0) {
+            ESP_LOGE(TAG, "Backup rename failed '%s' -> '%s' (keeping original & tmp)", s_cur_path, bak_path);
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Save backup failed");
+            return false;
+        }
+    }
+
     if (rename(tmp_path, s_cur_path) != 0) {
-        unlink(tmp_path);
-        ESP_LOGE(TAG, "Rename failed '%s' -> '%s'", tmp_path, s_cur_path);
+        bool restored = had_orig && (rename(bak_path, s_cur_path) == 0);
+        if (restored) {
+            unlink(tmp_path);
+            ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (original restored)", tmp_path, s_cur_path);
+        } else {
+            /* Keep tmp_path (and bak_path if present) intact for manual recovery */
+            ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (kept recovery file(s))", tmp_path, s_cur_path);
+        }
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Save rename failed");
         return false;
+    }
+
+    if (had_orig) {
+        unlink(bak_path);
     }
     ESP_LOGI(TAG, "Saved '%s' (%u bytes)", s_cur_path, (unsigned)len);
     g3k_nextcloud_notify_dirty();
@@ -1198,6 +1249,7 @@ static void do_new(void)
 {
     if (s_doc_buf) s_doc_buf[0] = '\0';
     s_doc_truncated = false;
+    s_stream_open_pending = false;
     strcpy(s_cur_dir, G3K_DIR_NOTES);
     s_cur_fname[0] = '\0';
     s_cur_path[0]  = '\0';
@@ -1394,6 +1446,7 @@ void app_markdown_destroy(void)
     free(s_doc_buf); s_doc_buf = NULL;
     s_doc_cap = 0;
     s_doc_truncated = false;
+    s_stream_open_pending = false;
     free(s_cells);   s_cells = NULL;
     s_mode = MD_MODE_TABLE;
     s_rows = 5;

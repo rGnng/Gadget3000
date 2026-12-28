@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -17,8 +18,10 @@ typedef void (*ui_editor_status_cb_t)(size_t line_1based, size_t col_1based, boo
 ui_editor_t *ui_editor_create(lv_obj_t *parent, ui_editor_status_cb_t status_cb, void *status_ctx);
 void         ui_editor_destroy(ui_editor_t *ed);
 
-/* Load / serialize UTF-8 document text */
-void   ui_editor_set_text(ui_editor_t *ed, const char *utf8);
+/* Load / serialize UTF-8 document text (streaming chunked I/O, no hard line/size cap) */
+bool   ui_editor_set_text(ui_editor_t *ed, const char *utf8);
+bool   ui_editor_load_file(ui_editor_t *ed, const char *path);
+bool   ui_editor_write_file(const ui_editor_t *ed, FILE *fp, size_t *out_bytes);
 void   ui_editor_move_to_end(ui_editor_t *ed);
 size_t ui_editor_get_text_len(const ui_editor_t *ed);
 size_t ui_editor_get_text(const ui_editor_t *ed, char *out_buf, size_t out_size);

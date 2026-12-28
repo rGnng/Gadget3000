@@ -4,6 +4,10 @@
 
 static g3k_theme_id_t s_theme_id = G3K_THEME_GRAY;
 static g3k_palette_t  s_pal;
+static lv_theme_t    *s_g3k_theme = NULL;
+static lv_style_t     s_sb_style;
+static lv_style_t     s_sb_scrolled_style;
+static bool           s_sb_inited = false;
 
 static void build_palette(g3k_theme_id_t id)
 {
@@ -63,29 +67,63 @@ static void build_palette(g3k_theme_id_t id)
     }
 }
 
+static void g3k_theme_apply_cb(lv_theme_t *th, lv_obj_t *obj)
+{
+    (void)th;
+    /* Strip lv_theme_default's rounded 7px-inset scrollbar styles completely */
+    lv_obj_remove_style(obj, NULL, LV_PART_SCROLLBAR | LV_STATE_ANY);
+    lv_obj_add_style(obj, &s_sb_style, LV_PART_SCROLLBAR);
+    lv_obj_add_style(obj, &s_sb_scrolled_style, LV_PART_SCROLLBAR | LV_STATE_SCROLLED);
+}
+
+static void apply_display_theme(lv_display_t *disp)
+{
+    if (!disp) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    bool is_dark = (s_theme_id == G3K_THEME_GRAY);
+    lv_theme_t *base = lv_theme_default_init(disp, s_pal.focus_bg, s_pal.border_strong, is_dark, f->ui_md);
+
+    if (!s_sb_inited) {
+        lv_style_init(&s_sb_style);
+        lv_style_init(&s_sb_scrolled_style);
+        s_sb_inited = true;
+    } else {
+        lv_style_reset(&s_sb_style);
+        lv_style_reset(&s_sb_scrolled_style);
+    }
+
+    /* Crisp 3px square industrial scrollbar flush against the container edge (0px gap) */
+    lv_style_set_radius(&s_sb_style, 0);
+    lv_style_set_width(&s_sb_style, 3);
+    lv_style_set_pad_all(&s_sb_style, 0);
+    lv_style_set_bg_color(&s_sb_style, is_dark ? lv_color_hex(0x3C3C3C) : s_pal.border);
+    lv_style_set_bg_opa(&s_sb_style, LV_OPA_COVER);
+
+    lv_style_set_bg_color(&s_sb_scrolled_style, is_dark ? lv_color_hex(0x7E7E7E) : s_pal.border_strong);
+    lv_style_set_bg_opa(&s_sb_scrolled_style, LV_OPA_COVER);
+
+    if (!s_g3k_theme) {
+        s_g3k_theme = lv_theme_create();
+    }
+    lv_theme_copy(s_g3k_theme, base);
+    lv_theme_set_parent(s_g3k_theme, base);
+    lv_theme_set_apply_cb(s_g3k_theme, g3k_theme_apply_cb);
+    lv_display_set_theme(disp, s_g3k_theme);
+}
+
 void g3k_theme_init(lv_display_t *disp)
 {
     g3k_state_lock();
     g3k_theme_id_t tid = (g3k_theme_id_t)g3k_state_get()->settings.theme;
     g3k_state_unlock();
     build_palette(tid);
-
-    const g3k_fonts_t *f = g3k_fonts_get();
-    bool is_dark = (s_theme_id == G3K_THEME_GRAY);
-    lv_theme_t *th = lv_theme_default_init(disp, s_pal.focus_bg, s_pal.border_strong, is_dark, f->ui_md);
-    lv_display_set_theme(disp, th);
+    apply_display_theme(disp);
 }
 
 void g3k_theme_set(g3k_theme_id_t theme_id)
 {
     build_palette(theme_id);
-    lv_display_t *disp = lv_display_get_default();
-    if (disp) {
-        const g3k_fonts_t *f = g3k_fonts_get();
-        bool is_dark = (s_theme_id == G3K_THEME_GRAY);
-        lv_theme_t *th = lv_theme_default_init(disp, s_pal.focus_bg, s_pal.border_strong, is_dark, f->ui_md);
-        lv_display_set_theme(disp, th);
-    }
+    apply_display_theme(lv_display_get_default());
 }
 
 g3k_theme_id_t g3k_theme_get(void)

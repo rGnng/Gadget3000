@@ -154,15 +154,26 @@ static bool    s_hist_browsing       = false;
 static int     s_hist_pos            = 0;
 static char    s_hist_prefix[SSH_HIST_LEN];
 
+typedef struct {
+    uint32_t      gen;
+    ssh_profile_t prof;
+    uint8_t       term_idx;
+    uint16_t      keepalive;
+    uint16_t      timeout_s;
+    bool          used_caps;
+    volatile bool running;
+    volatile int  sock;
+} ssh_worker_ctx_t;
+
 /* SSH session state */
 static bool                  s_live_mode      = true;
 static uint8_t               s_term_idx       = 1;
 static volatile bool         s_running        = false;
 static volatile bool         s_connected      = false;
-static volatile bool         s_worker_alive   = false;
-static volatile bool         s_worker_used_caps = false;
+static volatile uint32_t     s_session_gen    = 0;
+static volatile int32_t      s_worker_cnt     = 0;
+static ssh_worker_ctx_t     *s_active_ctx     = NULL;
 static volatile bool         s_winch_pending  = false;
-static volatile int          s_active_sock    = -1;
 static volatile ssh_prompt_t s_prompt_mode    = SSH_PROMPT_NONE;
 static ssh_prompt_t          s_last_prompt    = (ssh_prompt_t)-1;
 static bool                  s_last_live      = true;
@@ -197,9 +208,6 @@ static bool is_rex_mode(void)
 {
     return s_has_prof && s_active_prof.mode == G3K_SSH_MODE_REX;
 }
-
-/* Keyboard-interactive auth password carrier (used strictly on ssh_worker_task) */
-static const char *s_kbdint_pass = NULL;
 
 static bool ssh_tx_queue(const void *s, size_t n);
 
@@ -1248,15 +1256,72 @@ static void on_term_touch(lv_event_t *e)
 }
 
 /* ==================== RX / TX RING & PROMPT SYNC ==================== */
+static bool worker_is_current(const ssh_worker_ctx_t *wctx)
+{
+    return wctx && wctx->running && wctx->gen == s_session_gen;
+}
+
+static size_t ssh_rx_free_space_ctx(const ssh_worker_ctx_t *wctx)
+{
+    if (!s_io_mtx || !worker_is_current(wctx)) return 0;
+    size_t avail = 0;
+    if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (wctx->running && wctx->gen == s_session_gen && s_rx_buf) {
+            avail = SSH_RX_RING_SZ - s_rx_len;
+        }
+        xSemaphoreGive(s_io_mtx);
+    }
+    return avail;
+}
+
+/* Backpressure-safe RX append: blocks in small 5ms slices if the ring is full
+ * instead of silently discarding terminal output, and aborts immediately if cancelled. */
+static void ssh_rx_append_ctx(const ssh_worker_ctx_t *wctx, const void *s, size_t n)
+{
+    if (!s_io_mtx || !s || n == 0 || !wctx) return;
+    const uint8_t *p = (const uint8_t *)s;
+    size_t rem = n;
+    while (rem > 0 && wctx->running && wctx->gen == s_session_gen) {
+        size_t wrote = 0;
+        if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+            if (!wctx->running || wctx->gen != s_session_gen || !s_rx_buf) {
+                xSemaphoreGive(s_io_mtx);
+                return;
+            }
+            size_t avail = SSH_RX_RING_SZ - s_rx_len;
+            if (avail > 0) {
+                wrote = rem < avail ? rem : avail;
+                memcpy(s_rx_buf + s_rx_len, p, wrote);
+                s_rx_len += wrote;
+            }
+            xSemaphoreGive(s_io_mtx);
+        }
+        if (wrote > 0) {
+            p   += wrote;
+            rem -= wrote;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+}
+
+static void ssh_rx_str_ctx(const ssh_worker_ctx_t *wctx, const char *s)
+{
+    if (s && s[0]) ssh_rx_append_ctx(wctx, s, strlen(s));
+}
+
+/* UI-thread RX append (echoing local prompts / ^C / static notices) */
 static void ssh_rx_append(const void *s, size_t n)
 {
-    if (!s_io_mtx || !s_rx_buf || !s || n == 0) return;
+    if (!s_io_mtx || !s || n == 0) return;
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
-        size_t avail = SSH_RX_RING_SZ - s_rx_len;
-        if (n > avail) n = avail;
-        if (n > 0) {
-            memcpy(s_rx_buf + s_rx_len, s, n);
-            s_rx_len += n;
+        if (s_rx_buf) {
+            size_t avail = SSH_RX_RING_SZ - s_rx_len;
+            if (n > avail) n = avail;
+            if (n > 0) {
+                memcpy(s_rx_buf + s_rx_len, s, n);
+                s_rx_len += n;
+            }
         }
         xSemaphoreGive(s_io_mtx);
     }
@@ -1267,12 +1332,14 @@ static void ssh_rx_str(const char *s)
     if (s && s[0]) ssh_rx_append(s, strlen(s));
 }
 
-static void ssh_queue_toast(const char *msg)
+static void ssh_queue_toast_ctx(const ssh_worker_ctx_t *wctx, const char *msg)
 {
-    if (!s_io_mtx || !msg) return;
+    if (!s_io_mtx || !msg || !wctx) return;
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
-        snprintf(s_pending_toast, sizeof(s_pending_toast), "%s", msg);
-        s_has_toast = true;
+        if (wctx->running && wctx->gen == s_session_gen) {
+            snprintf(s_pending_toast, sizeof(s_pending_toast), "%s", msg);
+            s_has_toast = true;
+        }
         xSemaphoreGive(s_io_mtx);
     }
 }
@@ -1311,28 +1378,32 @@ static void rex_queue_cmd_safe(rex_cmd_type_t type, const char *id1, const char 
 
 static void rex_on_rx(const uint8_t *data, size_t len, void *ctx)
 {
-    (void)ctx;
-    ssh_rx_append(data, len);
+    ssh_rx_append_ctx((const ssh_worker_ctx_t *)ctx, data, len);
 }
 
 static void rex_on_toast(const char *msg, void *ctx)
 {
-    (void)ctx;
-    ssh_queue_toast(msg);
+    ssh_queue_toast_ctx((const ssh_worker_ctx_t *)ctx, msg);
 }
 
 static void rex_on_state_changed(void *ctx)
 {
-    (void)ctx;
-    s_rex_dirty = true;
+    const ssh_worker_ctx_t *wctx = (const ssh_worker_ctx_t *)ctx;
+    if (worker_is_current(wctx)) {
+        s_rex_dirty = true;
+    }
 }
 
-static bool wait_for_prompt(ssh_prompt_t mode, char *out, size_t out_sz)
+static bool wait_for_prompt_ctx(const ssh_worker_ctx_t *wctx, ssh_prompt_t mode, char *out, size_t out_sz)
 {
     if (out && out_sz) out[0] = '\0';
-    if (!s_io_mtx || !s_prompt_sem) return false;
+    if (!s_io_mtx || !s_prompt_sem || !worker_is_current(wctx)) return false;
 
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (!worker_is_current(wctx)) {
+            xSemaphoreGive(s_io_mtx);
+            return false;
+        }
         s_prompt_submitted = false;
         s_prompt_aborted   = false;
         s_prompt_reply[0]  = '\0';
@@ -1342,16 +1413,18 @@ static bool wait_for_prompt(ssh_prompt_t mode, char *out, size_t out_sz)
     while (xSemaphoreTake(s_prompt_sem, 0) == pdTRUE) {}
 
     bool ok = false;
-    while (s_running) {
+    while (worker_is_current(wctx)) {
         if (xSemaphoreTake(s_prompt_sem, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-                if (s_prompt_submitted && !s_prompt_aborted) {
-                    if (out && out_sz > 0) snprintf(out, out_sz, "%s", s_prompt_reply);
-                    ok = true;
+                if (worker_is_current(wctx)) {
+                    if (s_prompt_submitted && !s_prompt_aborted) {
+                        if (out && out_sz > 0) snprintf(out, out_sz, "%s", s_prompt_reply);
+                        ok = true;
+                    }
+                    memset(s_prompt_reply, 0, sizeof(s_prompt_reply));
+                    s_prompt_submitted = false;
+                    s_prompt_mode      = SSH_PROMPT_NONE;
                 }
-                memset(s_prompt_reply, 0, sizeof(s_prompt_reply));
-                s_prompt_submitted = false;
-                s_prompt_mode      = SSH_PROMPT_NONE;
                 xSemaphoreGive(s_io_mtx);
             }
             return ok;
@@ -1359,9 +1432,11 @@ static bool wait_for_prompt(ssh_prompt_t mode, char *out, size_t out_sz)
     }
 
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-        memset(s_prompt_reply, 0, sizeof(s_prompt_reply));
-        s_prompt_submitted = false;
-        s_prompt_mode      = SSH_PROMPT_NONE;
+        if (wctx->gen == s_session_gen) {
+            memset(s_prompt_reply, 0, sizeof(s_prompt_reply));
+            s_prompt_submitted = false;
+            s_prompt_mode      = SSH_PROMPT_NONE;
+        }
         xSemaphoreGive(s_io_mtx);
     }
     return false;
@@ -1375,10 +1450,11 @@ static void kbdint_auth_cb(const char *name, int name_len,
                            void **abstract)
 {
     (void)name; (void)name_len; (void)instruction; (void)instruction_len;
-    (void)prompts; (void)abstract;
-    if (num_prompts > 0 && s_kbdint_pass) {
+    (void)prompts;
+    const char *kbdint_pass = (abstract && *abstract) ? (const char *)(*abstract) : NULL;
+    if (num_prompts > 0 && kbdint_pass) {
         for (int i = 0; i < num_prompts; i++) {
-            responses[i].text = strdup(s_kbdint_pass);
+            responses[i].text = strdup(kbdint_pass);
             responses[i].length = responses[i].text ? (unsigned int)strlen(responses[i].text) : 0;
         }
     }
@@ -1394,9 +1470,10 @@ static bool try_password_auth(LIBSSH2_SESSION *session, const char *user, const 
         err == LIBSSH2_ERROR_SOCKET_DISCONNECT || err == LIBSSH2_ERROR_SOCKET_TIMEOUT) {
         return false;
     }
-    s_kbdint_pass = pass;
+    void **abs = libssh2_session_abstract(session);
+    if (abs) *abs = (void *)pass;
     int rc = libssh2_userauth_keyboard_interactive(session, user, kbdint_auth_cb);
-    s_kbdint_pass = NULL;
+    if (abs) *abs = NULL;
     return rc == 0;
 }
 
@@ -1552,17 +1629,34 @@ static void save_known_host(LIBSSH2_SESSION *session, const char *host, uint16_t
         int add = snprintf(out_buf + opos, 32768 - opos, "%s%s\n", prefix, b64);
         if (add > 0 && opos + (size_t)add < 32768) {
             opos += (size_t)add;
-            char tmp_path[128];
+            char tmp_path[128], bak_path[128];
             snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", SSH_KNOWN_HOSTS);
+            snprintf(bak_path, sizeof(bak_path), "%s.bak", SSH_KNOWN_HOSTS);
             FILE *wf = fopen(tmp_path, "wb");
             if (wf) {
-                fwrite(out_buf, 1, opos, wf);
-                fflush(wf);
-                fsync(fileno(wf));
-                fclose(wf);
-                unlink(SSH_KNOWN_HOSTS);
-                rename(tmp_path, SSH_KNOWN_HOSTS);
-                ESP_LOGI(TAG, "Saved host key for %s (%s) to %s", host_tok, type_str, SSH_KNOWN_HOSTS);
+                size_t wr = fwrite(out_buf, 1, opos, wf);
+                bool werr = (wr != opos) || (ferror(wf) != 0) || (fflush(wf) != 0);
+                if (!werr) fsync(fileno(wf));
+                if (fclose(wf) != 0) werr = true;
+                if (!werr) {
+                    struct stat st;
+                    bool had = (stat(SSH_KNOWN_HOSTS, &st) == 0);
+                    bool backed = false;
+                    if (had) {
+                        unlink(bak_path);
+                        backed = (rename(SSH_KNOWN_HOSTS, bak_path) == 0);
+                    }
+                    if (!had || backed) {
+                        if (rename(tmp_path, SSH_KNOWN_HOSTS) == 0) {
+                            if (backed) unlink(bak_path);
+                            ESP_LOGI(TAG, "Saved host key for %s (%s) to %s", host_tok, type_str, SSH_KNOWN_HOSTS);
+                        } else if (backed) {
+                            rename(bak_path, SSH_KNOWN_HOSTS);
+                        }
+                    }
+                } else {
+                    unlink(tmp_path);
+                }
             }
         }
     }
@@ -1571,7 +1665,7 @@ static void save_known_host(LIBSSH2_SESSION *session, const char *host, uint16_t
     free(b64);
 }
 
-static void audit_negotiated_crypto(LIBSSH2_SESSION *session)
+static void audit_negotiated_crypto(const ssh_worker_ctx_t *wctx, LIBSSH2_SESSION *session)
 {
     const char *kex   = libssh2_session_methods(session, LIBSSH2_METHOD_KEX);
     const char *hk    = libssh2_session_methods(session, LIBSSH2_METHOD_HOSTKEY);
@@ -1608,9 +1702,9 @@ static void audit_negotiated_crypto(LIBSSH2_SESSION *session)
         snprintf(msg, sizeof(msg),
                  "\x1b[33mWARNING: Legacy/weak SSH algorithm negotiated (%s) - connection is less secure.\x1b[0m\r\n",
                  weak);
-        ssh_rx_str(msg);
+        ssh_rx_str_ctx(wctx, msg);
         ESP_LOGW(TAG, "Weak SSH crypto negotiated: %s", weak);
-        ssh_queue_toast("Warning: legacy SSH crypto");
+        ssh_queue_toast_ctx(wctx, "Warning: legacy SSH crypto");
     }
 }
 
@@ -1718,20 +1812,22 @@ static void hist_step(int dir)
 /* ==================== SSH WORKER TASK ==================== */
 static void ssh_worker_task(void *arg)
 {
-    (void)arg;
-    s_worker_alive = true;
+    ssh_worker_ctx_t *wctx = (ssh_worker_ctx_t *)arg;
+    if (!wctx) { vTaskDelete(NULL); return; }
+
     int sock = -1;
     LIBSSH2_SESSION *session = NULL;
     LIBSSH2_CHANNEL *channel = NULL;
+    uint16_t port = wctx->prof.port ? wctx->prof.port : 22;
 
     char user[64] = {0};
     char pass[96] = {0};
-    snprintf(user, sizeof(user), "%s", s_active_prof.user);
+    snprintf(user, sizeof(user), "%s", wctx->prof.user);
 
     /* PuTTY-style interactive username prompt when no username is saved */
-    while (s_running && !user[0]) {
-        ssh_rx_str("login as: ");
-        if (!wait_for_prompt(SSH_PROMPT_USER, user, sizeof(user))) {
+    while (worker_is_current(wctx) && !user[0]) {
+        ssh_rx_str_ctx(wctx, "login as: ");
+        if (!wait_for_prompt_ctx(wctx, SSH_PROMPT_USER, user, sizeof(user))) {
             goto cleanup;
         }
         char *p = user;
@@ -1740,32 +1836,42 @@ static void ssh_worker_task(void *arg)
         size_t ul = strlen(user);
         while (ul > 0 && isspace((unsigned char)user[ul - 1])) user[--ul] = '\0';
     }
-    if (!s_running) goto cleanup;
+    if (!worker_is_current(wctx)) goto cleanup;
 
     char banner[160];
     int bn = snprintf(banner, sizeof(banner), "Connecting to %.31s@%.63s:%u...\r\n",
-                      user, s_active_prof.host,
-                      (unsigned)(s_active_prof.port ? s_active_prof.port : 22));
-    if (bn > 0) ssh_rx_append(banner, (size_t)bn);
+                      user, wctx->prof.host, (unsigned)port);
+    if (bn > 0) ssh_rx_append_ctx(wctx, banner, (size_t)bn);
 
-    g3k_state_lock();
-    uint8_t  term_idx  = g3k_state_get()->settings.ssh_term_type;
-    uint16_t keepalive = g3k_state_get()->settings.ssh_keepalive;
-    uint16_t timeout_s = g3k_state_get()->settings.ssh_timeout;
-    g3k_state_unlock();
-    if (timeout_s < 3) timeout_s = 10;
+    uint8_t  term_idx  = wctx->term_idx;
+    uint16_t keepalive = wctx->keepalive;
+    uint16_t timeout_s = wctx->timeout_s >= 3 ? wctx->timeout_s : 10;
 
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
     struct addrinfo *res = NULL;
     char port_s[16];
-    snprintf(port_s, sizeof(port_s), "%u", (unsigned)(s_active_prof.port ? s_active_prof.port : 22));
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
 
-    if (getaddrinfo(s_active_prof.host, port_s, &hints, &res) != 0 || !res) {
-        ssh_rx_str("DNS lookup failed\r\n");
+    if (getaddrinfo(wctx->prof.host, port_s, &hints, &res) != 0 || !res) {
+        ssh_rx_str_ctx(wctx, "DNS lookup failed\r\n");
         goto cleanup;
     }
+    if (!worker_is_current(wctx)) {
+        freeaddrinfo(res);
+        goto cleanup;
+    }
+
     sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    s_active_sock = sock;
+    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        wctx->sock = sock;
+        xSemaphoreGive(s_io_mtx);
+    } else {
+        wctx->sock = sock;
+    }
+    if (!worker_is_current(wctx)) {
+        freeaddrinfo(res);
+        goto cleanup;
+    }
     if (sock >= 0) {
         int one = 1;
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1775,54 +1881,56 @@ static void ssh_worker_task(void *arg)
     }
     if (sock < 0 || connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
         freeaddrinfo(res);
-        ssh_rx_str("TCP connect failed\r\n");
+        ssh_rx_str_ctx(wctx, "TCP connect failed\r\n");
         goto cleanup;
     }
     freeaddrinfo(res);
+    if (!worker_is_current(wctx)) goto cleanup;
 
     if (!s_ssh2_inited) {
         libssh2_init(0);
         s_ssh2_inited = true;
     }
     session = libssh2_session_init();
-    if (!session) { ssh_rx_str("Session init failed\r\n"); goto cleanup; }
+    if (!session) { ssh_rx_str_ctx(wctx, "Session init failed\r\n"); goto cleanup; }
 
     configure_all_ssh_methods(session);
     libssh2_session_set_timeout(session, (long)timeout_s * 1000L);
     libssh2_session_set_blocking(session, 1);
     int hs_rc = libssh2_session_handshake(session, sock);
+    if (!worker_is_current(wctx)) goto cleanup;
     if (hs_rc != 0) {
         char *emsg = NULL;
         libssh2_session_last_error(session, &emsg, NULL, 0);
         char ebuf[160];
         snprintf(ebuf, sizeof(ebuf), "SSH handshake failed (%d: %.80s)\r\n", hs_rc, emsg ? emsg : "unknown");
-        ssh_rx_str(ebuf);
+        ssh_rx_str_ctx(wctx, ebuf);
         ESP_LOGW(TAG, "SSH handshake failed rc=%d (%s)", hs_rc, emsg ? emsg : "");
         goto cleanup;
     }
 
-    audit_negotiated_crypto(session);
-    save_known_host(session, s_active_prof.host, s_active_prof.port ? s_active_prof.port : 22);
+    audit_negotiated_crypto(wctx, session);
+    save_known_host(session, wctx->prof.host, port);
 
     char priv_path[96] = {0}, pub_path[96] = {0};
     bool has_key = g3k_ssh_key_find_pair(priv_path, sizeof(priv_path), pub_path, sizeof(pub_path));
     bool authed = false;
 
     /* 1. Try saved password if provided */
-    if (s_active_prof.pass[0] != '\0') {
-        if (try_password_auth(session, user, s_active_prof.pass)) {
+    if (wctx->prof.pass[0] != '\0') {
+        if (try_password_auth(session, user, wctx->prof.pass)) {
             authed = true;
             ESP_LOGI(TAG, "SSH auth OK (saved password)");
         }
     }
 
     /* 2. Try SD card SSH key */
-    if (!authed && has_key) {
+    if (!authed && has_key && worker_is_current(wctx)) {
         int pk_rc = libssh2_userauth_publickey_fromfile(
                 session, user, pub_path[0] ? pub_path : NULL, priv_path, NULL);
         if (pk_rc == 0) {
             authed = true;
-            ssh_rx_str("Authenticating with public key\r\n");
+            ssh_rx_str_ctx(wctx, "Authenticating with public key\r\n");
             ESP_LOGI(TAG, "SSH auth OK (publickey: %s)", priv_path);
         } else {
             char *emsg = NULL;
@@ -1833,36 +1941,37 @@ static void ssh_worker_task(void *arg)
     }
 
     /* 3. PuTTY-style interactive password prompt (up to 3 attempts) */
-    for (int attempt = 0; !authed && s_running && attempt < 3; attempt++) {
+    for (int attempt = 0; !authed && worker_is_current(wctx) && attempt < 3; attempt++) {
         int err = libssh2_session_last_errno(session);
         if (err == LIBSSH2_ERROR_SOCKET_SEND || err == LIBSSH2_ERROR_SOCKET_RECV ||
             err == LIBSSH2_ERROR_SOCKET_DISCONNECT) {
             break;
         }
         char pmsg[140];
-        snprintf(pmsg, sizeof(pmsg), "%.31s@%.63s's password: ", user, s_active_prof.host);
-        ssh_rx_str(pmsg);
-        if (!wait_for_prompt(SSH_PROMPT_PASS, pass, sizeof(pass))) {
+        snprintf(pmsg, sizeof(pmsg), "%.31s@%.63s's password: ", user, wctx->prof.host);
+        ssh_rx_str_ctx(wctx, pmsg);
+        if (!wait_for_prompt_ctx(wctx, SSH_PROMPT_PASS, pass, sizeof(pass))) {
             goto cleanup;
         }
         if (try_password_auth(session, user, pass)) {
             authed = true;
             ESP_LOGI(TAG, "SSH auth OK (interactive password)");
         } else {
-            ssh_rx_str("Access denied\r\n");
+            ssh_rx_str_ctx(wctx, "Access denied\r\n");
         }
         memset(pass, 0, sizeof(pass));
     }
 
+    if (!worker_is_current(wctx)) goto cleanup;
     if (!authed) {
-        ssh_rx_str("Authentication failed\r\n");
+        ssh_rx_str_ctx(wctx, "Authentication failed\r\n");
         goto cleanup;
     }
 
     int pty_cols = s_vis_cols > 20 ? (int)s_vis_cols : 80;
     int pty_rows = s_vis_rows > 4  ? (int)s_vis_rows : 24;
 
-    if (s_active_prof.mode == G3K_SSH_MODE_REX) {
+    if (wctx->prof.mode == G3K_SSH_MODE_REX) {
         if (keepalive > 0) {
             libssh2_keepalive_config(session, 1, keepalive);
         }
@@ -1870,37 +1979,43 @@ static void ssh_worker_task(void *arg)
             .on_rx            = rex_on_rx,
             .on_toast         = rex_on_toast,
             .on_state_changed = rex_on_state_changed,
-            .ctx              = NULL,
+            .ctx              = wctx,
         };
         rex_client_t *rex = rex_client_create(session, &cbs, pty_cols, pty_rows);
         if (!rex) {
-            ssh_rx_str("Rex alloc failed\r\n");
+            ssh_rx_str_ctx(wctx, "Rex alloc failed\r\n");
             goto cleanup;
         }
+        bool attached = false;
         if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-            s_rex = rex;
+            if (worker_is_current(wctx)) {
+                s_rex = rex;
+                attached = true;
+            }
             xSemaphoreGive(s_io_mtx);
         }
-        if (!rex_client_start(rex, &s_running)) {
+        if (!attached || !rex_client_start(rex, &wctx->running)) {
             if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-                s_rex = NULL;
+                if (s_rex == rex) s_rex = NULL;
                 xSemaphoreGive(s_io_mtx);
             }
             rex_client_destroy(rex);
             goto cleanup;
         }
-        s_connected = true;
-        s_rex_dirty = true;
+        if (worker_is_current(wctx)) {
+            s_connected = true;
+            s_rex_dirty = true;
+        }
 
         TickType_t last_ka = xTaskGetTickCount();
-        while (s_running) {
+        while (worker_is_current(wctx)) {
             if (s_winch_pending) {
                 s_winch_pending = false;
                 int wc = s_vis_cols > 20 ? (int)s_vis_cols : 80;
                 int wr = s_vis_rows > 4  ? (int)s_vis_rows : 24;
                 rex_client_queue_resize(rex, wc, wr);
             }
-            if (!rex_client_poll(rex, &s_running)) {
+            if (!rex_client_poll(rex, &wctx->running)) {
                 break;
             }
             if (keepalive > 0 && (xTaskGetTickCount() - last_ka) >= pdMS_TO_TICKS(keepalive * 1000U)) {
@@ -1912,23 +2027,23 @@ static void ssh_worker_task(void *arg)
         }
 
         if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-            s_rex = NULL;
+            if (s_rex == rex) s_rex = NULL;
             xSemaphoreGive(s_io_mtx);
         }
         rex_client_destroy(rex);
-        s_rex_dirty = true;
+        if (wctx->gen == s_session_gen) s_rex_dirty = true;
         goto cleanup;
     }
 
     channel = libssh2_channel_open_session(session);
-    if (!channel) { ssh_rx_str("Channel open failed\r\n"); goto cleanup; }
+    if (!channel) { ssh_rx_str_ctx(wctx, "Channel open failed\r\n"); goto cleanup; }
 
     static const char *const k_terms[3] = { "dumb", "vt100", "xterm-256color" };
     const char *term_s = k_terms[term_idx < 3 ? term_idx : 1];
     libssh2_channel_request_pty_ex(channel, term_s, (unsigned int)strlen(term_s),
                                    NULL, 0, pty_cols, pty_rows, 0, 0);
     if (libssh2_channel_shell(channel) != 0) {
-        ssh_rx_str("Shell request failed\r\n");
+        ssh_rx_str_ctx(wctx, "Shell request failed\r\n");
         goto cleanup;
     }
 
@@ -1936,16 +2051,17 @@ static void ssh_worker_task(void *arg)
         libssh2_keepalive_config(session, 1, keepalive);
     }
     libssh2_session_set_blocking(session, 0);
+    if (!worker_is_current(wctx)) goto cleanup;
     s_connected = true;
 
     uint8_t raw[2048];
     TickType_t last_ka = xTaskGetTickCount();
-    bool       cmd_pending      = (s_active_prof.cmd[0] != '\0');
+    bool       cmd_pending      = (wctx->prof.cmd[0] != '\0');
     bool       saw_shell_rx     = false;
     TickType_t shell_start_tick = last_ka;
     TickType_t last_rx_tick     = last_ka;
 
-    while (s_running) {
+    while (worker_is_current(wctx)) {
         if (s_winch_pending) {
             s_winch_pending = false;
             int wc = s_vis_cols > 20 ? (int)s_vis_cols : 80;
@@ -1956,10 +2072,18 @@ static void ssh_worker_task(void *arg)
         bool io_active = false;
         size_t burst = 0;
         bool chan_err = false;
-        while (s_running && burst < 32768) {
-            ssize_t n = libssh2_channel_read(channel, (char *)raw, sizeof(raw));
+        bool rx_stalled = false;
+        while (worker_is_current(wctx) && burst < 32768) {
+            /* Backpressure: never read more bytes than s_rx_buf can accept */
+            size_t room = ssh_rx_free_space_ctx(wctx);
+            if (room == 0) {
+                rx_stalled = true;
+                break;
+            }
+            size_t want = room < sizeof(raw) ? room : sizeof(raw);
+            ssize_t n = libssh2_channel_read(channel, (char *)raw, want);
             if (n > 0) {
-                ssh_rx_append(raw, (size_t)n);
+                ssh_rx_append_ctx(wctx, raw, (size_t)n);
                 saw_shell_rx = true;
                 last_rx_tick = xTaskGetTickCount();
                 burst += (size_t)n;
@@ -1973,12 +2097,18 @@ static void ssh_worker_task(void *arg)
         }
         if (chan_err) break;
 
-        ssize_t ne = libssh2_channel_read_stderr(channel, (char *)raw, sizeof(raw));
-        if (ne > 0) {
-            ssh_rx_append(raw, (size_t)ne);
-            saw_shell_rx = true;
-            last_rx_tick = xTaskGetTickCount();
-            io_active = true;
+        if (!rx_stalled) {
+            size_t room = ssh_rx_free_space_ctx(wctx);
+            if (room > 0) {
+                size_t want = room < sizeof(raw) ? room : sizeof(raw);
+                ssize_t ne = libssh2_channel_read_stderr(channel, (char *)raw, want);
+                if (ne > 0) {
+                    ssh_rx_append_ctx(wctx, raw, (size_t)ne);
+                    saw_shell_rx = true;
+                    last_rx_tick = xTaskGetTickCount();
+                    io_active = true;
+                }
+            }
         }
 
         /* Run optional post-connect startup command once shell prompt settles */
@@ -1989,10 +2119,10 @@ static void ssh_worker_task(void *arg)
             if (ready) {
                 cmd_pending = false;
                 char cmd_line[132];
-                int clen = snprintf(cmd_line, sizeof(cmd_line), "%s\r", s_active_prof.cmd);
+                int clen = snprintf(cmd_line, sizeof(cmd_line), "%s\r", wctx->prof.cmd);
                 if (clen > 0) {
                     size_t sent = 0;
-                    while (sent < (size_t)clen && s_running) {
+                    while (sent < (size_t)clen && worker_is_current(wctx)) {
                         ssize_t wr = libssh2_channel_write(channel, cmd_line + sent, (size_t)clen - sent);
                         if (wr > 0) sent += (size_t)wr;
                         else if (wr == LIBSSH2_ERROR_EAGAIN) vTaskDelay(pdMS_TO_TICKS(5));
@@ -2005,13 +2135,17 @@ static void ssh_worker_task(void *arg)
         uint8_t tx_local[SSH_TX_BUF_SZ];
         size_t tx_n = 0;
         if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
-            if (s_tx_len > 0) { tx_n = s_tx_len; memcpy(tx_local, s_tx_buf, tx_n); s_tx_len = 0; }
+            if (worker_is_current(wctx) && s_tx_len > 0) {
+                tx_n = s_tx_len;
+                memcpy(tx_local, s_tx_buf, tx_n);
+                s_tx_len = 0;
+            }
             xSemaphoreGive(s_io_mtx);
         }
         if (tx_n > 0) {
             io_active = true;
             size_t sent = 0;
-            while (sent < tx_n && s_running) {
+            while (sent < tx_n && worker_is_current(wctx)) {
                 ssize_t wr = libssh2_channel_write(channel, (const char *)(tx_local + sent), tx_n - sent);
                 if (wr > 0) sent += (size_t)wr;
                 else if (wr == LIBSSH2_ERROR_EAGAIN) vTaskDelay(pdMS_TO_TICKS(5));
@@ -2023,25 +2157,44 @@ static void ssh_worker_task(void *arg)
             libssh2_keepalive_send(session, &next_ka);
             last_ka = xTaskGetTickCount();
         }
-        if (libssh2_channel_eof(channel)) break;
-        vTaskDelay(pdMS_TO_TICKS(io_active ? 1 : 5));
+        if (!rx_stalled && libssh2_channel_eof(channel)) break;
+        vTaskDelay(pdMS_TO_TICKS(rx_stalled ? 5 : (io_active ? 1 : 5)));
     }
 
 cleanup:
     memset(pass, 0, sizeof(pass));
-    s_connected   = false;
-    s_running     = false;
-    s_prompt_mode = SSH_PROMPT_NONE;
     if (channel) { libssh2_channel_close(channel); libssh2_channel_free(channel); }
     if (session) { libssh2_session_disconnect(session, "bye"); libssh2_session_free(session); }
     if (sock >= 0) {
-        s_active_sock = -1;
+        if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            wctx->sock = -1;
+            xSemaphoreGive(s_io_mtx);
+        } else {
+            wctx->sock = -1;
+        }
         close(sock);
     }
-    ssh_rx_str("\x1b[?1049l\x1b[0m\r\n[Disconnected - press Enter to reconnect]\r\n");
-    ESP_LOGI(TAG, "SSH worker exited");
-    bool used_caps = s_worker_used_caps;
-    s_worker_alive = false;
+
+    bool was_current = false;
+    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (wctx->gen == s_session_gen) {
+            was_current   = true;
+            s_connected   = false;
+            s_running     = false;
+            s_prompt_mode = SSH_PROMPT_NONE;
+            if (s_active_ctx == wctx) s_active_ctx = NULL;
+        }
+        xSemaphoreGive(s_io_mtx);
+    }
+    if (was_current) {
+        ssh_rx_str("\x1b[?1049l\x1b[0m\r\n[Disconnected - press Enter to reconnect]\r\n");
+    }
+    ESP_LOGI(TAG, "SSH worker exited (gen=%lu current=%d)", (unsigned long)wctx->gen, (int)was_current);
+
+    bool used_caps = wctx->used_caps;
+    memset(&wctx->prof, 0, sizeof(wctx->prof));
+    free(wctx);
+    s_worker_cnt--;
     if (used_caps) vTaskDeleteWithCaps(NULL);
     else           vTaskDelete(NULL);
 }
@@ -2114,44 +2267,108 @@ static void update_chrome(bool force)
     ui_shell_set_status_right(right);
 }
 
+static void stop_session(void)
+{
+    int sock_to_shut = -1;
+    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_session_gen++;
+        s_running        = false;
+        s_connected      = false;
+        s_prompt_aborted = true;
+        s_prompt_mode    = SSH_PROMPT_NONE;
+        if (s_active_ctx) {
+            s_active_ctx->running = false;
+            sock_to_shut = s_active_ctx->sock;
+            s_active_ctx = NULL;
+        }
+        xSemaphoreGive(s_io_mtx);
+    } else {
+        s_session_gen++;
+        s_running   = false;
+        s_connected = false;
+    }
+    if (s_prompt_sem) xSemaphoreGive(s_prompt_sem);
+    if (sock_to_shut >= 0) shutdown(sock_to_shut, SHUT_RDWR);
+    s_last_hdr_st = -1;
+    update_chrome(true);
+}
+
 static void start_session(void)
 {
-    if (s_running || s_worker_alive || !s_has_prof || !s_active_prof.host[0]) return;
-    s_rx_len       = 0;
-    s_tx_len       = 0;
-    s_esc_state    = 0;
-    s_utf8_rem     = 0;
-    s_running      = true;
-    s_last_hdr_st  = -1;
-    s_last_prompt  = (ssh_prompt_t)-1;
+    if (s_running || !s_has_prof || !s_active_prof.host[0]) return;
+
+    /* Snapshot settings & profile into a dedicated per-session worker context so a
+     * lingering worker from an earlier connection can NEVER read or mutate this session. */
+    ssh_worker_ctx_t *wctx = heap_caps_calloc(1, sizeof(ssh_worker_ctx_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!wctx) wctx = calloc(1, sizeof(ssh_worker_ctx_t));
+    if (!wctx) {
+        ui_shell_toast("Out of memory");
+        return;
+    }
+
+    wctx->prof    = s_active_prof;
+    wctx->running = true;
+    wctx->sock    = -1;
+
+    g3k_state_lock();
+    wctx->term_idx  = g3k_state_get()->settings.ssh_term_type;
+    wctx->keepalive = g3k_state_get()->settings.ssh_keepalive;
+    wctx->timeout_s = g3k_state_get()->settings.ssh_timeout;
+    g3k_state_unlock();
+
+    int old_sock = -1;
+    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_active_ctx) {
+            s_active_ctx->running = false;
+            old_sock = s_active_ctx->sock;
+        }
+        wctx->gen    = ++s_session_gen;
+        s_active_ctx = wctx;
+        s_rx_len     = 0;
+        s_tx_len     = 0;
+        s_has_toast  = false;
+        s_connected  = false;
+        s_running    = true;
+        xSemaphoreGive(s_io_mtx);
+    } else {
+        wctx->gen    = ++s_session_gen;
+        s_active_ctx = wctx;
+        s_rx_len     = 0;
+        s_tx_len     = 0;
+        s_connected  = false;
+        s_running    = true;
+    }
+    if (old_sock >= 0) shutdown(old_sock, SHUT_RDWR);
+
+    s_esc_state   = 0;
+    s_utf8_rem    = 0;
+    s_last_hdr_st = -1;
+    s_last_prompt = (ssh_prompt_t)-1;
     memset(&s_rex_snap, 0, sizeof(s_rex_snap));
     update_chrome(true);
 
     /* Allocate SSH worker stack in L1/L2-cached PSRAM so it NEVER spills into uncached slow LP_RAM */
-    s_worker_used_caps = true;
-    if (xTaskCreatePinnedToCoreWithCaps(ssh_worker_task, "g3k_ssh", 24576, NULL, 5, NULL,
+    s_worker_cnt++;
+    wctx->used_caps = true;
+    if (xTaskCreatePinnedToCoreWithCaps(ssh_worker_task, "g3k_ssh", 24576, wctx, 5, NULL,
                                         1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
-        s_worker_used_caps = false;
-        if (xTaskCreate(ssh_worker_task, "g3k_ssh", 24576, NULL, 5, NULL) != pdTRUE) {
-            s_running = false;
+        wctx->used_caps = false;
+        if (xTaskCreate(ssh_worker_task, "g3k_ssh", 24576, wctx, 5, NULL) != pdTRUE) {
+            s_worker_cnt--;
+            if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (s_active_ctx == wctx) s_active_ctx = NULL;
+                s_running = false;
+                xSemaphoreGive(s_io_mtx);
+            } else {
+                s_running = false;
+            }
+            memset(&wctx->prof, 0, sizeof(wctx->prof));
+            free(wctx);
             ui_shell_toast("Task error");
             update_chrome(true);
         }
     }
-}
-
-static void stop_session(void)
-{
-    s_running = false;
-    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
-        s_prompt_aborted = true;
-        xSemaphoreGive(s_io_mtx);
-    }
-    if (s_prompt_sem) xSemaphoreGive(s_prompt_sem);
-    int sock = s_active_sock;
-    if (sock >= 0) shutdown(sock, SHUT_RDWR);
-    s_last_hdr_st = -1;
-    update_chrome(true);
 }
 
 static void send_ctrlc(void)
@@ -2197,7 +2414,7 @@ static void on_send_line(lv_event_t *e)
         return;
     }
 
-    if (!s_running && !s_worker_alive && s_has_prof) {
+    if (!s_running && s_has_prof) {
         hal_audio_play(HAL_SFX_CONFIRM);
         start_session();
         return;
@@ -2277,7 +2494,7 @@ static bool ssh_live_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     }
 
     if (lv_key == LV_KEY_ENTER) {
-        if (!s_running && !s_worker_alive && s_has_prof) {
+        if (!s_running && s_has_prof) {
             hal_audio_play(HAL_SFX_CONFIRM);
             start_session();
             return true;
@@ -2931,21 +3148,27 @@ void app_ssh_destroy(void)
 {
     stop_session();
     int wait = 0;
-    while (s_worker_alive && wait++ < 40) {
-        vTaskDelay(pdMS_TO_TICKS(50));
+    while (s_worker_cnt > 0 && wait++ < 12) {
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
     if (s_tmr) { lv_timer_delete(s_tmr); s_tmr = NULL; }
     ui_shell_clear_custom_input(s_tx_ta);
     ui_shell_clear_custom_input(s_term_pane);
-    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+    /* Free s_rx_buf under s_io_mtx after bumping s_session_gen so any lingering
+     * superseded worker sees gen mismatch / NULL s_rx_buf safely with zero UAF. */
+    if (s_io_mtx && xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
         s_rx_len = 0;
         s_tx_len = 0;
         s_has_toast = false;
         memset(s_prompt_reply, 0, sizeof(s_prompt_reply));
         s_prompt_mode = SSH_PROMPT_NONE;
+        free(s_rx_buf);
+        s_rx_buf = NULL;
         xSemaphoreGive(s_io_mtx);
+    } else {
+        free(s_rx_buf);
+        s_rx_buf = NULL;
     }
-    free(s_rx_buf);     s_rx_buf     = NULL;
     free(s_scroll_buf); s_scroll_buf = NULL;
     free(s_main_scr);   s_main_scr   = NULL;
     free(s_alt_scr);    s_alt_scr    = NULL;

@@ -129,8 +129,8 @@ esp_err_t g3k_sd_config_load(void)
         if (om >= 0 && om <= 480) s->settings.poweroff_after_min = (uint16_t)om;
 
         int fd = get_json_int(set, "font_delta", s->settings.font_delta);
-        if (fd >= 6 && fd <= 12) s->settings.font_delta = (fd >= 9) ? 9 : 6;
-        else                     s->settings.font_delta = 6;
+        if (fd >= 12 && fd <= 15) s->settings.font_delta = 12;
+        else                      s->settings.font_delta = 9;
 
         int vol = get_json_int(set, "sound_volume", s->settings.sound_volume);
         if (vol >= 0 && vol <= 100) s->settings.sound_volume = vol;

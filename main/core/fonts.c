@@ -307,9 +307,9 @@ static void build_fonts(int delta_px)
     const sd_font_buf_t *semi_src = s_ttf_inter_semi.data ? &s_ttf_inter_semi : &s_ttf_inter_reg;
 
     /* Shared CJK fallback instances -> chain to LVGL Montserrat symbols.
-     * Step up fallback bitmap sizes for Large (delta >= 9) so font sizing visibly works even without SD. */
-    const lv_font_t *fb_sm = (delta_px >= 9) ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
-    const lv_font_t *fb_md = (delta_px >= 9) ? &lv_font_montserrat_24 : &lv_font_montserrat_20;
+     * Step up fallback bitmap sizes for Large (delta >= 12) so font sizing visibly works even without SD. */
+    const lv_font_t *fb_sm = (delta_px >= 12) ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
+    const lv_font_t *fb_md = (delta_px >= 12) ? &lv_font_montserrat_24 : &lv_font_montserrat_20;
     s_fonts.cjk_sm = make_ttf_buf(&s_ttf_noto_cjk, 15 + delta_px, 256 * 1024, fb_sm);
     s_fonts.cjk_md = make_ttf_buf(&s_ttf_noto_cjk, 18 + delta_px, 192 * 1024, fb_md);
     s_fonts.cjk_lg = make_ttf_buf(&s_ttf_noto_cjk, 22 + delta_px,  96 * 1024, &lv_font_montserrat_24);

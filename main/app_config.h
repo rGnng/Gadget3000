@@ -10,8 +10,8 @@
 /* Landscape 1280x720 (rotated from native 720x1280 MIPI-DSI) */
 #define G3K_SCREEN_W          1280
 #define G3K_SCREEN_H          720
-#define G3K_STATUS_BAR_H      44
-#define G3K_KEYBAR_H          34
+#define G3K_STATUS_BAR_H      48
+#define G3K_KEYBAR_H          32
 #define G3K_CONTENT_H         (G3K_SCREEN_H - G3K_STATUS_BAR_H - G3K_KEYBAR_H)
 
 /* Storage mount points & unified Gadget3000 workspace */

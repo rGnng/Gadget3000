@@ -31,6 +31,7 @@ void         ui_shell_open_app(g3k_app_id_t app_id);
 void         ui_shell_open_markdown_file(const char *filepath);
 void         ui_shell_refresh_fonts(void);
 void         ui_shell_refresh_theme(void);
+void         ui_shell_invalidate_display(void);
 bool         ui_shell_is_refreshing(void);
 g3k_app_id_t ui_shell_current_app(void);
 

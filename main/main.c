@@ -109,6 +109,8 @@ void app_main(void)
     g3k_ime_init();
     g3k_ime_set_cn_scheme(ime_scheme == 1 ? G3K_IME_WB86 : G3K_IME_PY);
 
+    hal_power_prepare_brightness(brightness);
+
     bsp_display_lock(0);
     bsp_display_rotate(disp, LV_DISPLAY_ROTATION_90);
     g3k_fonts_init(font_delta);
@@ -117,8 +119,8 @@ void app_main(void)
     ui_shell_init();
     bsp_display_unlock();
 
-    /* Turn on backlight with saved brightness */
-    bsp_display_brightness_set(brightness);
+    /* Turn on backlight with saved brightness (PWM floored at 50% to prevent Tab5 flicker) */
+    hal_power_apply_brightness(brightness);
 
     /* 4. Hardware peripherals */
     hal_power_init();

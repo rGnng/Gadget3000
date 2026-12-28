@@ -97,10 +97,50 @@ static bool  s_chg_latched   = false;
 static int   s_chg_on_cnt    = 0;
 static int   s_chg_off_cnt   = 0;
 
-static volatile hal_pwr_state_t s_pwr_state      = HAL_PWR_AWAKE;
-static volatile int64_t         s_last_act_us    = 0;
-static volatile bool            s_idle_inhibited = false;
-static hal_pwr_state_cb_t       s_pwr_state_cb   = NULL;
+static volatile hal_pwr_state_t s_pwr_state       = HAL_PWR_AWAKE;
+static volatile int64_t         s_last_act_us     = 0;
+static volatile bool            s_idle_inhibited  = false;
+static volatile uint32_t        s_contrast_scale5 = 32U;
+static hal_pwr_state_cb_t       s_pwr_state_cb    = NULL;
+
+static uint32_t calc_contrast_scale5(int br)
+{
+    if (br <= 0 || br >= HAL_BACKLIGHT_PWM_MIN) return 32U;
+    /* Smooth perceptual mapping for 1..49% -> 8..31 (/32):
+     *   50% -> 32/32 (bypassed, 0 overhead)
+     *   40% -> 27/32   30% -> 22/32   20% -> 17/32   10% -> 12/32 */
+    uint32_t s = 7U + (uint32_t)((br * 25 + 25) / HAL_BACKLIGHT_PWM_MIN);
+    if (s < 8U)  s = 8U;
+    if (s > 31U) s = 31U;
+    return s;
+}
+
+void hal_power_prepare_brightness(int brightness_pct)
+{
+    if (brightness_pct < 0)   brightness_pct = 0;
+    if (brightness_pct > 100) brightness_pct = 100;
+    s_contrast_scale5 = calc_contrast_scale5(brightness_pct);
+}
+
+bool hal_power_apply_brightness(int brightness_pct)
+{
+    if (brightness_pct < 0)   brightness_pct = 0;
+    if (brightness_pct > 100) brightness_pct = 100;
+
+    uint32_t next_scale = calc_contrast_scale5(brightness_pct);
+    bool scale_changed  = (next_scale != s_contrast_scale5);
+    s_contrast_scale5   = next_scale;
+
+    int hw_pwm = (brightness_pct == 0) ? 0
+                 : (brightness_pct < HAL_BACKLIGHT_PWM_MIN ? HAL_BACKLIGHT_PWM_MIN : brightness_pct);
+    bsp_display_brightness_set(hw_pwm);
+    return scale_changed;
+}
+
+uint32_t hal_power_get_contrast_scale5(void)
+{
+    return s_contrast_scale5;
+}
 
 static void set_pwr_state(hal_pwr_state_t next)
 {
@@ -114,11 +154,11 @@ static void set_pwr_state(hal_pwr_state_t next)
     if (user_br > 100) user_br = 100;
 
     if (next == HAL_PWR_AWAKE) {
-        bsp_display_brightness_set(user_br);
+        hal_power_apply_brightness(user_br);
         hal_wifi_set_power_save(false);
     } else if (next == HAL_PWR_DIMMED) {
-        int dim_br = (user_br > 10) ? 10 : (user_br > 4 ? user_br / 2 : 4);
-        bsp_display_brightness_set(dim_br);
+        /* Keep hardware PWM at flicker-free 50% floor; display flush renders dim monochrome */
+        bsp_display_brightness_set(HAL_BACKLIGHT_PWM_MIN);
     } else if (next == HAL_PWR_SLEEP) {
         bsp_display_brightness_set(0);
         hal_wifi_set_power_save(true);

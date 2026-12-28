@@ -91,7 +91,7 @@ esp_err_t g3k_state_init(void)
     s_state.settings.dim_after_min      = 5;
     s_state.settings.sleep_after_min    = 10;
     s_state.settings.poweroff_after_min = 0;
-    s_state.settings.font_delta = 6;
+    s_state.settings.font_delta = 9;
     s_state.settings.usbc_mode     = G3K_USBC_SERIAL_JTAG;
     s_state.settings.theme         = G3K_THEME_GRAY;
     s_state.settings.sound_enabled = true;
@@ -252,9 +252,9 @@ static void load_legacy_nvs_for_migration(void)
         if (nvs_get_u16(h, "dim_m", &pm) == ESP_OK && pm <= 120) s_state.settings.dim_after_min = pm;
         if (nvs_get_u16(h, "slp_m", &pm) == ESP_OK && pm <= 240) s_state.settings.sleep_after_min = pm;
         if (nvs_get_u16(h, "off_m", &pm) == ESP_OK && pm <= 480) s_state.settings.poweroff_after_min = pm;
-        int32_t fd = 6;
-        if (nvs_get_i32(h, "fdelta", &fd) == ESP_OK && fd >= 6 && fd <= 12) {
-            s_state.settings.font_delta = (fd >= 9) ? 9 : 6;
+        int32_t fd = 9;
+        if (nvs_get_i32(h, "fdelta", &fd) == ESP_OK && fd >= 6 && fd <= 15) {
+            s_state.settings.font_delta = (fd >= 12) ? 12 : 9;
         }
         if (nvs_get_u8(h, "usbc", &u8) == ESP_OK && u8 <= 1) s_state.settings.usbc_mode = u8;
         if (nvs_get_u8(h, "theme", &u8) == ESP_OK && u8 <= 1) s_state.settings.theme = u8;

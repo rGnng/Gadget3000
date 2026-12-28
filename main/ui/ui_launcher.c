@@ -228,7 +228,8 @@ static lv_obj_t *s_sub_lbls[MAX_SUB_ITEMS];
 static lv_obj_t *s_sub_rights[MAX_SUB_ITEMS];
 
 #define MAX_SEC_HDRS    12
-#define RIGHT_SEC_HDR_H 34
+#define RIGHT_ROW_H     64
+#define RIGHT_SEC_HDR_H 32
 
 typedef struct {
     lv_obj_t *obj;
@@ -477,11 +478,11 @@ static void build_sub_items(g3k_app_id_t app_id)
     }
 
     case G3K_APP_UTILITY:
-        add_sub("UTILITY", '1', "Dictionary",   "", SUB_ACT_UTIL_DICT,     0, NULL);
-        add_sub("UTILITY", '2', "Calculator",   "", SUB_ACT_UTIL_CALC,     0, NULL);
-        add_sub("UTILITY", '3', "Weather",      "", SUB_ACT_UTIL_WEATHER,  0, NULL);
-        add_sub("UTILITY", '4', "Calendar",     "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
-        add_sub("UTILITY", '5', "NetDiag",      "", SUB_ACT_UTIL_NETDIAG,  0, NULL);
+        add_sub(NULL, '1', "Dictionary",   "", SUB_ACT_UTIL_DICT,     0, NULL);
+        add_sub(NULL, '2', "Calculator",   "", SUB_ACT_UTIL_CALC,     0, NULL);
+        add_sub(NULL, '3', "Weather",      "", SUB_ACT_UTIL_WEATHER,  0, NULL);
+        add_sub(NULL, '4', "Calendar",     "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
+        add_sub(NULL, '5', "NetDiag",      "", SUB_ACT_UTIL_NETDIAG,  0, NULL);
         break;
 
     default:
@@ -2320,7 +2321,7 @@ static void add_empty_hint(lv_obj_t *parent, const char *text)
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_t *row = lv_obj_create(parent);
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(row, LV_PCT(100), 46);
+    lv_obj_set_size(row, LV_PCT(100), RIGHT_ROW_H);
     lv_obj_set_style_bg_color(row, G3K_COL_SURFACE, 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
     lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
@@ -2381,7 +2382,7 @@ static void render_right_pane(void)
         bool foc = s_right_focused && ((int)i == s_sub_idx);
 
         lv_obj_t *row = lv_button_create(s_right_list);
-        lv_obj_set_size(row, LV_PCT(100), 56);
+        lv_obj_set_size(row, LV_PCT(100), RIGHT_ROW_H);
         lv_obj_set_style_bg_color(row, foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
         lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
@@ -2821,7 +2822,7 @@ void ui_launcher_create(lv_obj_t *parent)
         }
 
         lv_obj_t *row = lv_button_create(menu);
-        lv_obj_set_size(row, LV_PCT(100), 62);
+        lv_obj_set_size(row, LV_PCT(100), RIGHT_ROW_H);
         lv_obj_set_style_bg_color(row, G3K_COL_SURFACE, 0);
         lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);

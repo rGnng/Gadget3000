@@ -92,7 +92,7 @@ typedef struct {
     uint16_t dim_after_min;      /* Auto-dim display minutes (0=Off, default 5) */
     uint16_t sleep_after_min;    /* Auto-sleep (screen off) minutes (0=Off, default 10) */
     uint16_t poweroff_after_min; /* Auto turn-off minutes (0=Disabled, default 0) */
-    int  font_delta;     /* +6 (Normal), +9 (Large) */
+    int  font_delta;     /* +9 (Normal), +12 (Large) */
     uint8_t usbc_mode;   /* g3k_usbc_mode_t */
     uint8_t theme;       /* g3k_theme_id_t */
     bool sound_enabled;  /* UI sound effects on/off */

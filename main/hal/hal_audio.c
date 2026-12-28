@@ -16,11 +16,13 @@
 static const char *TAG = "hal_audio";
 
 #define AUDIO_SR              48000
-#define AUDIO_BLOCK_FRAMES    256   /* 5.3 ms DMA-aligned blocks (1024 B stereo 16-bit) */
+#define AUDIO_BLOCK_FRAMES    256     /* 5.3 ms DMA-aligned blocks (1024 B stereo 16-bit) */
 #define HEADPHONE_DETECT_PIN  IO_EXPANDER_PIN_NUM_7
-#define JACK_POLL_US          30000 /* 30 ms */
+#define JACK_POLL_US          30000   /* 30 ms */
 #define SPEAKER_DEBOUNCE_US   100000
-#define SPEAKER_IDLE_SLEEP_US 280000 /* Auto-mute Class-D amp 280 ms after click -> 0 hiss */
+#define SPEAKER_IDLE_SLEEP_US 3000000 /* Auto-mute Class-D amp 3.0 s after last click -> 0 hiss */
+#define AMP_WAKE_SPK_US       45000   /* NS4150B Class-D amp hardware depop/wake-up time */
+#define AMP_WAKE_HP_US        20000   /* ES8388 DAC soft-unmute ramp time */
 #define MAX_VOICES            4
 
 typedef struct {
@@ -235,6 +237,8 @@ static void audio_task(void *arg)
     int64_t unplugged_since = 0;
     int64_t jack_mute_until = 0;
     int64_t last_active_us  = 0;
+    int64_t amp_ready_us    = 0;
+    bool    need_tail_zero  = false;
 
     voice_t voices[MAX_VOICES];
     memset(voices, 0, sizeof(voices));
@@ -244,11 +248,11 @@ static void audio_task(void *arg)
     /* Start muted with zeroed DMA buffers until a sound plays */
     esp_codec_dev_set_out_mute(codec, true);
     codec_muted = true;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 2; k++) {
         esp_codec_dev_write(codec, out, sizeof(out));
     }
 
-    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz stereo, jack-switch + idle amp mute)");
+    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz stereo, low-latency + amp-wake guard)");
 
     while (1) {
         int64_t now = esp_timer_get_time();
@@ -286,10 +290,20 @@ static void audio_task(void *arg)
         while (xQueueReceive(s_sfx_q, &req, 0) == pdTRUE) {
             if (!s_enabled || s_volume <= 0) continue;
             if (req >= HAL_SFX_COUNT || !s_clips[req].samples) continue;
-            int slot = 0;
+            int slot = -1;
+            int oldest_slot = 0;
+            uint32_t oldest_pos = 0;
             for (int v = 0; v < MAX_VOICES; v++) {
-                if (voices[v].pos >= voices[v].count) { slot = v; break; }
+                if (voices[v].pos >= voices[v].count) {
+                    slot = v;
+                    break;
+                }
+                if (voices[v].pos >= oldest_pos) {
+                    oldest_pos  = voices[v].pos;
+                    oldest_slot = v;
+                }
             }
+            if (slot < 0) slot = oldest_slot;
             voices[slot].samples = s_clips[req].samples;
             voices[slot].count   = s_clips[req].count;
             voices[slot].pos     = 0;
@@ -320,43 +334,56 @@ static void audio_task(void *arg)
         bool want_mute   = !keep_awake || (jack_mute_until && now < jack_mute_until);
         if (jack_mute_until && now >= jack_mute_until) jack_mute_until = 0;
 
-        /* Clean wake sequence: drain silence -> unmute DAC -> power ON speaker amp.
-         * Clean sleep sequence: drain silence -> power OFF speaker amp -> mute DAC. */
+        /* Clean wake sequence: unmute DAC -> power ON speaker amp -> wait real hardware
+         * depop/wake-up time BEFORE writing clip samples (otherwise short 12ms clicks get
+         * swallowed while NS4150B / ES8388 are still unmuting!).
+         * Clean sleep sequence: power OFF speaker amp -> wait 5ms -> mute DAC. */
         if (want_mute && !codec_muted) {
-            memset(out, 0, sizeof(out));
-            for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
             if (exp0 && speaker_on) {
                 esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
                 speaker_on = 0;
+                vTaskDelay(pdMS_TO_TICKS(5));
             }
             if (esp_codec_dev_set_out_mute(codec, true) == ESP_CODEC_DEV_OK) {
                 codec_muted = true;
             }
+            amp_ready_us = 0;
         } else if (!want_mute && codec_muted) {
-            memset(out, 0, sizeof(out));
-            for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
             if (esp_codec_dev_set_out_mute(codec, false) == ESP_CODEC_DEV_OK) {
                 codec_muted = false;
             }
+            int64_t wake_lead = AMP_WAKE_HP_US;
             if (exp0 && want_speaker && !speaker_on) {
                 esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 1);
                 speaker_on = 1;
-                for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
+                wake_lead = AMP_WAKE_SPK_US;
             }
+            amp_ready_us = esp_timer_get_time() + wake_lead;
         } else if (exp0 && want_speaker != speaker_on) {
-            if (!want_speaker) {
-                memset(out, 0, sizeof(out));
-                esp_codec_dev_write(codec, out, sizeof(out));
-            }
             esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, want_speaker);
             speaker_on = want_speaker;
             if (want_speaker) {
-                memset(out, 0, sizeof(out));
-                for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
+                amp_ready_us = esp_timer_get_time() + AMP_WAKE_SPK_US;
             }
         }
 
-        /* 4. Mix active voices or sleep cleanly when idle */
+        /* 4. Hold clip playback until amp/DAC hardware wake-up completes (I2S auto_clear
+         * continuously clocks pure digital 0x0000 zeros during this wait -> zero pop). */
+        now = esp_timer_get_time();
+        if (any_active && !want_mute && amp_ready_us > now) {
+            int64_t rem_us = amp_ready_us - now;
+            TickType_t wait_ticks = pdMS_TO_TICKS((rem_us + 999) / 1000);
+            if (wait_ticks < 1) wait_ticks = 1;
+            if (wait_ticks > pdMS_TO_TICKS(10)) wait_ticks = pdMS_TO_TICKS(10);
+            /* Use queue wait so any additional clicks arriving during wake-up are never delayed */
+            if (xQueueReceive(s_sfx_q, &req, wait_ticks) == pdTRUE) {
+                xQueueSendToFront(s_sfx_q, &req, 0);
+            }
+            continue;
+        }
+
+        /* 5. Mix active voices; when idle, let I2S auto_clear output pure silence so the
+         * DMA ring stays empty and the next click starts with <5 ms latency! */
         if (any_active && !want_mute) {
             int scale = map_pcm_scale(s_volume);
             for (int i = 0; i < AUDIO_BLOCK_FRAMES; i++) {
@@ -373,13 +400,18 @@ static void audio_task(void *arg)
                 out[i * 2 + 1] = (int16_t)acc;
             }
             esp_codec_dev_write(codec, out, sizeof(out));
-        } else if (keep_awake) {
-            /* Write silence while keeping low-latency window open */
+            need_tail_zero = true;
+        } else if (need_tail_zero) {
+            /* Flush 1 clean zero block after the final sample so waveform returns to 0 */
             memset(out, 0, sizeof(out));
             esp_codec_dev_write(codec, out, sizeof(out));
+            need_tail_zero = false;
         } else {
-            /* Fully muted & amp off -> sleep cleanly with zero CPU / zero noise */
-            vTaskDelay(pdMS_TO_TICKS(15));
+            /* Block directly on the SFX queue (25 ms timeout for jack poll & 3s idle sleep) ->
+             * wakes in <0.05 ms on keypress instead of polling with vTaskDelay(15)! */
+            if (xQueueReceive(s_sfx_q, &req, pdMS_TO_TICKS(25)) == pdTRUE) {
+                xQueueSendToFront(s_sfx_q, &req, 0);
+            }
         }
     }
 }

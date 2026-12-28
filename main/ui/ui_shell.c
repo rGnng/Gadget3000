@@ -23,6 +23,7 @@
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
 #include "hal/hal_audio.h"
+#include "hal/hal_sdcard.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,11 @@ static lv_obj_t *s_root       = NULL;
 static lv_obj_t *s_bar        = NULL;
 static lv_obj_t *s_content    = NULL;
 static lv_obj_t *s_keybar     = NULL;
+static lv_obj_t *s_sd_missing_pane = NULL;
+static lv_obj_t *s_sd_missing_img  = NULL;
+static bool      s_sd_missing_active = false;
+static bool      s_sd_state_inited   = false;
+static bool      s_fullscreen        = false;
 static lv_obj_t *s_key_left   = NULL;
 static lv_obj_t *s_key_hints  = NULL;
 static lv_obj_t *s_key_right  = NULL;
@@ -46,6 +52,7 @@ static lv_obj_t *s_ime_bar    = NULL;
 static lv_obj_t *s_sleep_overlay = NULL;
 static lv_display_flush_cb_t s_orig_flush_cb = NULL;
 static hal_pwr_state_t s_last_ui_pwr_state = HAL_PWR_AWAKE;
+static uint32_t        s_last_ui_scale5    = 32U;
 static lv_obj_t *s_focus_sink = NULL;
 
 /* Status bar widgets */
@@ -1033,7 +1040,15 @@ void ui_shell_set_top_title(const char *primary, const char *secondary)
 
 void ui_shell_set_fullscreen(bool fullscreen)
 {
+    s_fullscreen = fullscreen;
     if (!s_bar || !s_keybar || !s_content) return;
+    if (s_sd_missing_active) {
+        /* Keep top bar visible and hide content + bottom tooltip while SD is missing */
+        lv_obj_remove_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_content, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_keybar, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
     if (fullscreen) {
         lv_obj_add_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_keybar, LV_OBJ_FLAG_HIDDEN);
@@ -1168,6 +1183,16 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         return true;
     }
 
+    /* 1b. While SD card is missing/abnormal, hide menu & block app navigation (Alt+Z Settings still allowed) */
+    if (s_sd_missing_active) {
+        if (HAL_IS_MENU_KEY(lv_key, mod, hid)) {
+            hal_audio_play(HAL_SFX_MENU);
+            s_ctx_set_col = 0;
+            ui_shell_open_settings();
+        }
+        return true;
+    }
+
     /* 2. Alt + Q exits current app back to Home (unless blocked by exit guard) */
     if (HAL_IS_QUIT_KEY(lv_key, mod, hid) && s_cur_app != G3K_APP_LAUNCHER) {
         if (g3k_ime_is_composing()) {
@@ -1244,6 +1269,7 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
 static void on_back_click(lv_event_t *e)
 {
     (void)e;
+    if (s_sd_missing_active) return;
     if (s_cur_app != G3K_APP_LAUNCHER) {
         if (s_exit_guard_cb && s_exit_guard_cb(s_exit_guard_ctx)) {
             return;
@@ -1312,6 +1338,7 @@ static void update_breadcrumb(g3k_app_id_t app_id)
 }
 
 static void apply_shell_styles(void);
+static void sync_sd_missing_state(bool sd_ok, bool force);
 
 static void open_app_now(g3k_app_id_t app_id, const char *md_path)
 {
@@ -1352,6 +1379,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     if (!s_custom_key_cb) {
         ui_shell_blur_input();
     }
+    sync_sd_missing_state(hal_sdcard_is_mounted(), true);
     log_mem_stats("switch");
 }
 
@@ -1467,6 +1495,8 @@ static void apply_shell_styles(void)
     if (s_img_periph) lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_MUTED, 0);
     if (s_lbl_bat)    lv_obj_set_style_text_font(s_lbl_bat, f->mono_md, 0);
     if (s_content)    lv_obj_set_style_bg_color(s_content, G3K_COL_BG, 0);
+    if (s_sd_missing_pane) lv_obj_set_style_bg_color(s_sd_missing_pane, G3K_COL_BG, 0);
+    if (s_sd_missing_img)  lv_obj_set_style_image_recolor(s_sd_missing_img, G3K_COL_TEXT_MUTED, 0);
     if (s_keybar) {
         lv_obj_set_style_bg_color(s_keybar, G3K_COL_PANEL, 0);
         lv_obj_set_style_border_color(s_keybar, G3K_COL_BORDER, 0);
@@ -1496,6 +1526,13 @@ void ui_shell_refresh_theme(void)
     }
 }
 
+void ui_shell_invalidate_display(void)
+{
+    s_last_ui_scale5 = hal_power_get_contrast_scale5();
+    if (s_root) lv_obj_invalidate(s_root);
+    lv_obj_invalidate(lv_layer_top());
+}
+
 static void nc_spin_timer_cb(lv_timer_t *t)
 {
     (void)t;
@@ -1516,29 +1553,118 @@ static void nc_spin_set_active(bool active)
     }
 }
 
-static inline uint16_t rgb565_to_dim_mono(uint16_t p)
+/* Zero-branch RGB565 channel multiply (scale5 in 1..31 -> scale5 / 32).
+ * Packing R/G/B into 0x07E0F81F leaves >= 5 zero bits above each channel, so
+ * a single 32-bit multiply scales all three channels in parallel with no overflow. */
+static inline uint16_t scale_rgb565_px(uint16_t p, uint32_t scale5)
+{
+    uint32_t c = ((uint32_t)p | ((uint32_t)p << 16)) & 0x07E0F81FU;
+    c = ((c * scale5) >> 5) & 0x07E0F81FU;
+    return (uint16_t)(c | (c >> 16));
+}
+
+static inline uint32_t scale_rgb565_pair(uint32_t pair, uint32_t scale5)
+{
+    uint32_t lo = pair & 0xFFFFU;
+    uint32_t hi = pair >> 16;
+    uint32_t c0 = (lo | (lo << 16)) & 0x07E0F81FU;
+    uint32_t c1 = (hi | (hi << 16)) & 0x07E0F81FU;
+    c0 = ((c0 * scale5) >> 5) & 0x07E0F81FU;
+    c1 = ((c1 * scale5) >> 5) & 0x07E0F81FU;
+    uint32_t r0 = (c0 | (c0 >> 16)) & 0xFFFFU;
+    uint32_t r1 = (c1 | (c1 >> 16)) & 0xFFFFU;
+    return r0 | (r1 << 16);
+}
+
+static inline uint16_t rgb565_to_dim_mono(uint16_t p, uint32_t dim_mul5)
 {
     uint32_t r  = (p >> 11) & 0x1FU;
     uint32_t g  = (p >> 5)  & 0x3FU;
     uint32_t b  =  p        & 0x1FU;
-    /* Rec.601 luma scaled to ~45% brightness pure neutral monochrome */
-    uint32_t y6 = (r * 36U + g * 36U + b * 7U) >> 7;
+    /* Rec.601 luma (0..63), then scaled by dim_mul5 / 32 for flicker-free 50% PWM dim */
+    uint32_t y6 = ((r * 38U + g * 38U + b * 15U) >> 6);
+    y6 = (y6 * dim_mul5) >> 5;
     uint32_t y5 = y6 >> 1;
     return (uint16_t)((y5 << 11) | (y6 << 5) | y5);
 }
 
+static inline uint32_t dim_mono_pair(uint32_t pair, uint32_t dim_mul5)
+{
+    uint32_t r0 = rgb565_to_dim_mono((uint16_t)(pair & 0xFFFFU), dim_mul5);
+    uint32_t r1 = rgb565_to_dim_mono((uint16_t)(pair >> 16),     dim_mul5);
+    return r0 | (r1 << 16);
+}
+
+static void scale_rgb565_span(uint16_t *px, size_t n, uint32_t scale5)
+{
+    size_t i = 0;
+    if ((((uintptr_t)px) & 3U) == 0 && n >= 2) {
+        uint32_t *p32     = (uint32_t *)px;
+        size_t    n32     = n >> 1;
+        uint32_t  last_in = 0;
+        uint32_t  last_out = 0;
+        for (size_t j = 0; j < n32; j++) {
+            uint32_t v = p32[j];
+            if (v == last_in) {
+                if (last_out != v) p32[j] = last_out;
+                continue;
+            }
+            last_in  = v;
+            last_out = scale_rgb565_pair(v, scale5);
+            p32[j]   = last_out;
+        }
+        i = n32 << 1;
+    }
+    for (; i < n; i++) {
+        uint16_t v = px[i];
+        if (v != 0) px[i] = scale_rgb565_px(v, scale5);
+    }
+}
+
+static void dim_mono_span(uint16_t *px, size_t n, uint32_t dim_mul5)
+{
+    size_t i = 0;
+    if ((((uintptr_t)px) & 3U) == 0 && n >= 2) {
+        uint32_t *p32      = (uint32_t *)px;
+        size_t    n32      = n >> 1;
+        uint32_t  last_in  = 0;
+        uint32_t  last_out = 0;
+        for (size_t j = 0; j < n32; j++) {
+            uint32_t v = p32[j];
+            if (v == last_in) {
+                if (last_out != v) p32[j] = last_out;
+                continue;
+            }
+            last_in  = v;
+            last_out = dim_mono_pair(v, dim_mul5);
+            p32[j]   = last_out;
+        }
+        i = n32 << 1;
+    }
+    for (; i < n; i++) {
+        uint16_t v = px[i];
+        if (v != 0) px[i] = rgb565_to_dim_mono(v, dim_mul5);
+    }
+}
+
 static void dim_mono_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    if (hal_power_get_state() == HAL_PWR_DIMMED && area && px_map) {
+    bool     is_dim = (hal_power_get_state() == HAL_PWR_DIMMED);
+    uint32_t scale5 = hal_power_get_contrast_scale5();
+
+    /* Fast path: when awake and brightness >= 50% (scale5 == 32), literally zero pixel work */
+    if ((is_dim || scale5 < 32U) && area && px_map) {
         lv_display_render_mode_t mode = lv_display_get_render_mode(disp);
         uint16_t *px = (uint16_t *)px_map;
+        uint32_t dim_mul5 = (scale5 < 16U) ? 6U : 8U;
+
         if (mode == LV_DISPLAY_RENDER_MODE_DIRECT) {
             int32_t stride = lv_display_get_horizontal_resolution(disp);
+            size_t  w      = (size_t)(area->x2 - area->x1 + 1);
             for (int32_t y = area->y1; y <= area->y2; y++) {
-                uint16_t *row = px + (size_t)y * (size_t)stride;
-                for (int32_t x = area->x1; x <= area->x2; x++) {
-                    row[x] = rgb565_to_dim_mono(row[x]);
-                }
+                uint16_t *row = px + (size_t)y * (size_t)stride + (size_t)area->x1;
+                if (is_dim) dim_mono_span(row, w, dim_mul5);
+                else        scale_rgb565_span(row, w, scale5);
             }
         } else {
             size_t w = (size_t)(area->x2 - area->x1 + 1);
@@ -1547,9 +1673,8 @@ static void dim_mono_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t
                        ? (size_t)lv_display_get_horizontal_resolution(disp) *
                          (size_t)lv_display_get_vertical_resolution(disp)
                        : (w * h);
-            for (size_t i = 0; i < n; i++) {
-                px[i] = rgb565_to_dim_mono(px[i]);
-            }
+            if (is_dim) dim_mono_span(px, n, dim_mul5);
+            else        scale_rgb565_span(px, n, scale5);
         }
     }
     if (s_orig_flush_cb) {
@@ -1563,10 +1688,15 @@ static void sync_sleep_overlay(hal_pwr_state_t st)
         if (st == HAL_PWR_SLEEP) lv_obj_remove_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
         else                     lv_obj_add_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
     }
-    if (st != s_last_ui_pwr_state) {
-        bool mono_changed = (st == HAL_PWR_DIMMED) || (s_last_ui_pwr_state == HAL_PWR_DIMMED);
+    uint32_t cur_scale5 = hal_power_get_contrast_scale5();
+    bool state_changed = (st != s_last_ui_pwr_state);
+    bool scale_changed = (cur_scale5 != s_last_ui_scale5);
+    if (state_changed || scale_changed) {
+        bool need_redraw = scale_changed ||
+                           (st == HAL_PWR_DIMMED) || (s_last_ui_pwr_state == HAL_PWR_DIMMED);
         s_last_ui_pwr_state = st;
-        if (mono_changed) {
+        s_last_ui_scale5    = cur_scale5;
+        if (need_redraw) {
             if (s_root) lv_obj_invalidate(s_root);
             lv_obj_invalidate(lv_layer_top());
         }
@@ -1597,6 +1727,34 @@ static void on_pointer_activity(lv_event_t *e)
     }
 }
 
+static void sync_sd_missing_state(bool sd_ok, bool force)
+{
+    bool want_missing = !sd_ok;
+    if (!force && s_sd_state_inited && want_missing == s_sd_missing_active) {
+        return;
+    }
+    s_sd_state_inited   = true;
+    s_sd_missing_active = want_missing;
+
+    if (!s_sd_missing_pane || !s_content || !s_keybar || !s_bar) return;
+
+    if (want_missing) {
+        ui_shell_blur_input();
+        lv_obj_remove_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
+        if (s_lbl_sep) lv_obj_add_flag(s_lbl_sep, LV_OBJ_FLAG_HIDDEN);
+        if (s_lbl_app) lv_obj_add_flag(s_lbl_app, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_content, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_keybar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_sd_missing_pane, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_sd_missing_pane);
+    } else {
+        lv_obj_add_flag(s_sd_missing_pane, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_content, LV_OBJ_FLAG_HIDDEN);
+        ui_shell_set_fullscreen(s_fullscreen);
+        update_breadcrumb(s_cur_app);
+    }
+}
+
 /* ==================== STATUS BAR LIVE UPDATE ==================== */
 static void status_timer_cb(lv_timer_t *t)
 {
@@ -1604,6 +1762,7 @@ static void status_timer_cb(lv_timer_t *t)
 
     /* Status bar live update */
     sync_sleep_overlay(hal_power_get_state());
+    sync_sd_missing_state(hal_sdcard_is_mounted(), false);
 
     time_t now = 0;
     struct tm tm_now = {0};
@@ -1981,8 +2140,27 @@ void ui_shell_init(void)
     lv_label_set_text(s_key_right, "");
     lv_obj_set_style_text_font(s_key_right, f->mono_sm, 0);
 
+    /* ---------- SD Missing / Abnormal Overlay (covers menu + bottom tooltip) ---------- */
+    s_sd_missing_pane = lv_obj_create(s_root);
+    lv_obj_set_size(s_sd_missing_pane, G3K_SCREEN_W, G3K_SCREEN_H - G3K_STATUS_BAR_H);
+    lv_obj_align(s_sd_missing_pane, LV_ALIGN_TOP_LEFT, 0, G3K_STATUS_BAR_H);
+    lv_obj_remove_flag(s_sd_missing_pane, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_sd_missing_pane, G3K_COL_BG, 0);
+    lv_obj_set_style_bg_opa(s_sd_missing_pane, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_sd_missing_pane, 0, 0);
+    lv_obj_set_style_radius(s_sd_missing_pane, 0, 0);
+    lv_obj_set_style_pad_all(s_sd_missing_pane, 0, 0);
+    lv_obj_add_flag(s_sd_missing_pane, LV_OBJ_FLAG_HIDDEN);
+
+    s_sd_missing_img = lv_image_create(s_sd_missing_pane);
+    lv_image_set_src(s_sd_missing_img, &g3k_st_icon_sd_missing);
+    lv_obj_set_style_image_recolor(s_sd_missing_img, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_set_style_image_recolor_opa(s_sd_missing_img, LV_OPA_COVER, 0);
+    lv_obj_center(s_sd_missing_img);
+
     apply_shell_styles();
 
+    s_last_ui_scale5 = hal_power_get_contrast_scale5();
     lv_timer_create(status_timer_cb, 1000, NULL);
     status_timer_cb(NULL);
 

@@ -318,6 +318,19 @@ ICONS = [
     ("bat_chg_low",  36, 20, make_bat_svg(0.35, True)),
     ("bat_chg_mid",  36, 20, make_bat_svg(0.68, True)),
     ("bat_chg_full", 36, 20, make_bat_svg(1.00, True)),
+
+    # Minimalist SD Card + '?' icon (144x176, shown centered when SD card is missing/abnormal)
+    ("sd_missing", 144, 176,
+     '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="176" viewBox="0 0 144 176">'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" '
+     'd="M28 14 H88 Q92 14 95 17 L123 45 Q126 48 126 52 V152 Q126 162 116 162 H28 Q18 162 18 152 V24 Q18 14 28 14 Z"/>'
+     '<rect x="35" y="29" width="7" height="22" rx="3.5" fill="#FFFFFF"/>'
+     '<rect x="51" y="29" width="7" height="22" rx="3.5" fill="#FFFFFF"/>'
+     '<rect x="67" y="29" width="7" height="22" rx="3.5" fill="#FFFFFF"/>'
+     '<path fill="none" stroke="#FFFFFF" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round" '
+     'd="M55 86 C55 75.5 62.5 69 72 69 C81.5 69 89 75.2 89 84.5 C89 92.5 83.5 96.5 76.5 100.5 C73.5 102.3 72 104.5 72 108.5 V114"/>'
+     '<circle cx="72" cy="133" r="5.5" fill="#FFFFFF"/>'
+     '</svg>'),
 ]
 
 

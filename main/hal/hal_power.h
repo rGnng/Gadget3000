@@ -33,6 +33,17 @@ void            hal_power_sleep_manual(void);
 void            hal_power_set_state_cb(hal_pwr_state_cb_t cb);
 void            hal_power_shutdown(void);
 
+/* Tab5 backlight PWM flickers below ~46-50%; floor hardware PWM at 50% when on,
+ * and compress display contrast/luminance below 50% with zero overhead at >= 50%. */
+#define HAL_BACKLIGHT_PWM_MIN 50
+
+/* Prepare contrast scale before first frame (without turning backlight on yet) */
+void     hal_power_prepare_brightness(int brightness_pct);
+/* Apply effective brightness (0 = off, 1..100 = on). Returns true if contrast scale changed. */
+bool     hal_power_apply_brightness(int brightness_pct);
+/* 5-bit fixed-point contrast scale (32 = 100% bypass / zero overhead, 8..31 = compressed) */
+uint32_t hal_power_get_contrast_scale5(void);
+
 /* Read/write RX8130CE hardware RTC and sync with system clock */
 esp_err_t hal_rtc_read(struct tm *out_tm);
 esp_err_t hal_rtc_write(const struct tm *tm_val);

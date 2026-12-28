@@ -311,7 +311,7 @@ static void cycle_font_size(void)
 {
     g3k_state_lock();
     int cur = g3k_state_get()->settings.font_delta;
-    int next = (cur >= 9) ? 6 : 9;
+    int next = (cur >= 12) ? 9 : 12;
     g3k_state_get()->settings.font_delta = next;
     g3k_state_unlock();
     g3k_state_save_settings();
@@ -327,7 +327,9 @@ static void set_brightness_val(int br)
     g3k_state_lock();
     g3k_state_get()->settings.brightness = br;
     g3k_state_unlock();
-    bsp_display_brightness_set(br);
+    if (hal_power_apply_brightness(br)) {
+        ui_shell_invalidate_display();
+    }
     g3k_state_save_settings();
     render_panel();
 }
@@ -379,7 +381,7 @@ static void step_brightness(void)
     g3k_state_lock();
     int br = g3k_state_get()->settings.brightness;
     g3k_state_unlock();
-    set_brightness_val(br >= 100 ? 20 : br + 10);
+    set_brightness_val(br >= 100 ? 10 : br + 10);
 }
 
 static void toggle_sound_enabled(void)
@@ -905,8 +907,8 @@ static bool adjust_item(int delta)
             g3k_state_lock();
             int cur = g3k_state_get()->settings.font_delta;
             g3k_state_unlock();
-            int want = (delta > 0) ? 9 : 6;
-            if ((want >= 9) != (cur >= 9)) { hal_audio_play(HAL_SFX_NAV); cycle_font_size(); }
+            int want = (delta > 0) ? 12 : 9;
+            if ((want >= 12) != (cur >= 12)) { hal_audio_play(HAL_SFX_NAV); cycle_font_size(); }
             return true;
         }
         if (s_idx == 2) { hal_audio_play(HAL_SFX_NAV); adjust_brightness(delta * 10); return true; }
@@ -1195,7 +1197,7 @@ static void render_panel(void)
         fmt_min_opt(off_m, off_s, sizeof(off_s));
 
         make_opt_row(s_body, "Theme",          g3k_theme_get() == G3K_THEME_GRAY ? "Gray" : "Aqua", foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Font Size",      fdelta >= 9 ? "Large" : "Normal",                    foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_opt_row(s_body, "Font Size",      fdelta >= 12 ? "Large" : "Normal",                   foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_opt_row(s_body, "Brightness",     br,                                                  foc && s_idx == 2, on_row_click, (void *)2, NULL);
         make_opt_row(s_body, "Dim After",      dim_s,                                               foc && s_idx == 3, on_row_click, (void *)3, NULL);
         make_opt_row(s_body, "Sleep After",    slp_s,                                               foc && s_idx == 4, on_row_click, (void *)4, NULL);

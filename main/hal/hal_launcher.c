@@ -26,6 +26,7 @@
 #include "bsp/esp-bsp.h"
 #include <sys/stat.h>
 #include <dirent.h>
+#include <unistd.h>
 
 static const char *TAG = "hal_launcher";
 
@@ -227,20 +228,44 @@ static void sd_fetch_task(void *pv)
         if (fwrite(buf, 1, (size_t)r, fp) != (size_t)r) { ok = false; break; }
         total += (size_t)r;
     }
-    fclose(fp);
+    if (ok && (ferror(fp) != 0 || fflush(fp) != 0)) ok = false;
+    if (ok && fsync(fileno(fp)) != 0) ok = false;
+    if (fclose(fp) != 0) ok = false;
     esp_http_client_close(cli);
     esp_http_client_cleanup(cli);
     free(buf);
 
     if (ok && (clen <= 0 || (int64_t)total == clen)) {
-        remove(j->dst);
+        /* Safe FATFS replacement: move existing file to .bak first so rename failure
+         * restores the original and never destroys it before replacement succeeds. */
+        struct stat st;
+        bool had_orig = (stat(j->dst, &st) == 0);
+        char bak[280];
+        snprintf(bak, sizeof(bak), "%.250s.bak", j->dst);
+
+        if (had_orig) {
+            unlink(bak);
+            if (rename(j->dst, bak) != 0) {
+                unlink(tmp);
+                printf("@FETCH_ERR backup\n");
+                fflush(stdout);
+                free(j);
+                vTaskDeleteWithCaps(NULL);
+                return;
+            }
+        }
+
         if (rename(tmp, j->dst) == 0) {
+            if (had_orig) unlink(bak);
             printf("@FETCH_OK dst=%s bytes=%u\n", j->dst, (unsigned)total);
         } else {
+            if (had_orig && rename(bak, j->dst) == 0) {
+                unlink(tmp);
+            }
             printf("@FETCH_ERR rename\n");
         }
     } else {
-        remove(tmp);
+        unlink(tmp);
         printf("@FETCH_ERR trunc=%u/%lld\n", (unsigned)total, (long long)clen);
     }
     fflush(stdout);

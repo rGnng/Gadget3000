@@ -1350,9 +1350,10 @@ static bool ssh_tx_queue(const void *s, size_t n)
     bool ok = false;
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
         if (s_rex) {
-            rex_client_t *rc = s_rex;
+            /* Keep s_io_mtx held across the call so worker cleanup cannot destroy s_rex mid-call */
+            ok = rex_client_queue_input(s_rex, (const uint8_t *)s, n);
             xSemaphoreGive(s_io_mtx);
-            return rex_client_queue_input(rc, (const uint8_t *)s, n);
+            return ok;
         }
         size_t avail = SSH_TX_BUF_SZ - s_tx_len;
         if (n > avail) n = avail;
@@ -1370,9 +1371,8 @@ static void rex_queue_cmd_safe(rex_cmd_type_t type, const char *id1, const char 
 {
     if (!s_io_mtx) return;
     if (xSemaphoreTake(s_io_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
-        rex_client_t *rc = s_rex;
+        if (s_rex) rex_client_queue_cmd(s_rex, type, id1, id2);
         xSemaphoreGive(s_io_mtx);
-        if (rc) rex_client_queue_cmd(rc, type, id1, id2);
     }
 }
 
@@ -2933,15 +2933,13 @@ static void ssh_poll_cb(lv_timer_t *t)
 {
     (void)t;
     if (s_rex_dirty && s_io_mtx) {
-        s_rex_dirty = false;
-        rex_client_t *rc = NULL;
         if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
-            rc = s_rex;
+            s_rex_dirty = false;
+            if (s_rex) rex_client_get_snapshot(s_rex, &s_rex_snap);
+            else       memset(&s_rex_snap, 0, sizeof(s_rex_snap));
             xSemaphoreGive(s_io_mtx);
+            update_chrome(true);
         }
-        if (rc) rex_client_get_snapshot(rc, &s_rex_snap);
-        else    memset(&s_rex_snap, 0, sizeof(s_rex_snap));
-        update_chrome(true);
     }
     update_chrome(false);
     sync_input_mode_ui(false);
@@ -3216,4 +3214,5 @@ void app_ssh_destroy(void)
     memset(&s_active_prof, 0, sizeof(s_active_prof));
     s_term_pane = s_tx_bar = s_ps_lbl = s_tx_ta = NULL;
     ui_shell_set_top_title(NULL, NULL);
+    ui_shell_set_status_right("");
 }

@@ -1,4 +1,5 @@
 #include "core/fonts.h"
+#include "hal/hal_sdcard.h"
 #include "app_config.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,10 @@ static sd_font_buf_t s_ttf_noto_cjk;
 
 static void load_sd_font_once(sd_font_buf_t *dst, const char *filename)
 {
-    if (!dst || dst->attempted) return;
+    if (!dst || dst->data) return;
+    /* Do NOT lock out future loads if the SD card has not mounted yet! */
+    if (!hal_sdcard_is_mounted()) return;
+    if (dst->attempted) return;
     dst->attempted = true;
 
     char path[160];
@@ -260,6 +264,26 @@ static void destroy_ttf(lv_font_t *f)
     }
 }
 
+/* Deduplicate shared fallback pointers (e.g. partial SD font install where ui_* falls
+ * back to dynamically created cjk_*) so no TinyTTF instance is ever destroyed twice. */
+static void destroy_ttf_unique(lv_font_t *const *fonts, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        lv_font_t *f = fonts[i];
+        if (!f || is_fallback_font(f)) continue;
+        bool seen = false;
+        for (size_t j = 0; j < i; j++) {
+            if (fonts[j] == f) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            destroy_ttf(f);
+        }
+    }
+}
+
 static lv_font_t *make_ttf_buf(const sd_font_buf_t *src, int32_t px,
                                size_t cache_size, const lv_font_t *fallback)
 {
@@ -282,9 +306,12 @@ static void build_fonts(int delta_px)
     ensure_sd_fonts_loaded();
     const sd_font_buf_t *semi_src = s_ttf_inter_semi.data ? &s_ttf_inter_semi : &s_ttf_inter_reg;
 
-    /* Shared CJK fallback instances -> chain to LVGL Montserrat symbols */
-    s_fonts.cjk_sm = make_ttf_buf(&s_ttf_noto_cjk, 15 + delta_px, 256 * 1024, &lv_font_montserrat_16);
-    s_fonts.cjk_md = make_ttf_buf(&s_ttf_noto_cjk, 18 + delta_px, 192 * 1024, &lv_font_montserrat_20);
+    /* Shared CJK fallback instances -> chain to LVGL Montserrat symbols.
+     * Step up fallback bitmap sizes for Large (delta >= 9) so font sizing visibly works even without SD. */
+    const lv_font_t *fb_sm = (delta_px >= 9) ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
+    const lv_font_t *fb_md = (delta_px >= 9) ? &lv_font_montserrat_24 : &lv_font_montserrat_20;
+    s_fonts.cjk_sm = make_ttf_buf(&s_ttf_noto_cjk, 15 + delta_px, 256 * 1024, fb_sm);
+    s_fonts.cjk_md = make_ttf_buf(&s_ttf_noto_cjk, 18 + delta_px, 192 * 1024, fb_md);
     s_fonts.cjk_lg = make_ttf_buf(&s_ttf_noto_cjk, 22 + delta_px,  96 * 1024, &lv_font_montserrat_24);
 
     s_fonts.ui_xs      = make_ttf_buf(&s_ttf_inter_reg, 13 + delta_px, 32 * 1024, s_fonts.cjk_sm);
@@ -318,18 +345,21 @@ void g3k_fonts_release_old(void)
 {
     if (!s_has_old) return;
     s_has_old = false;
-    destroy_ttf(s_old_fonts.ui_xs);
-    destroy_ttf(s_old_fonts.ui_sm);
-    destroy_ttf(s_old_fonts.ui_md);
-    destroy_ttf(s_old_fonts.ui_bold_sm);
-    destroy_ttf(s_old_fonts.ui_bold_md);
-    destroy_ttf(s_old_fonts.ui_lg);
-    destroy_ttf(s_old_fonts.ui_xl);
-    destroy_ttf(s_old_fonts.mono_sm);
-    destroy_ttf(s_old_fonts.mono_md);
-    destroy_ttf(s_old_fonts.cjk_sm);
-    destroy_ttf(s_old_fonts.cjk_md);
-    destroy_ttf(s_old_fonts.cjk_lg);
+    lv_font_t *all[] = {
+        s_old_fonts.ui_xs,
+        s_old_fonts.ui_sm,
+        s_old_fonts.ui_md,
+        s_old_fonts.ui_bold_sm,
+        s_old_fonts.ui_bold_md,
+        s_old_fonts.ui_lg,
+        s_old_fonts.ui_xl,
+        s_old_fonts.mono_sm,
+        s_old_fonts.mono_md,
+        s_old_fonts.cjk_sm,
+        s_old_fonts.cjk_md,
+        s_old_fonts.cjk_lg,
+    };
+    destroy_ttf_unique(all, sizeof(all) / sizeof(all[0]));
     memset(&s_old_fonts, 0, sizeof(s_old_fonts));
 }
 
@@ -358,6 +388,12 @@ int g3k_fonts_get_delta(void)
     return s_delta_px;
 }
 
+bool g3k_fonts_has_sd_ttf(void)
+{
+    return s_ttf_inter_reg.data != NULL || s_ttf_inter_semi.data != NULL ||
+           s_ttf_jb_mono.data != NULL || s_ttf_noto_cjk.data != NULL;
+}
+
 bool g3k_fonts_create_editor_set(g3k_editor_fonts_t *out, int zoom_delta)
 {
     if (!out) return false;
@@ -384,14 +420,17 @@ bool g3k_fonts_create_editor_set(g3k_editor_fonts_t *out, int zoom_delta)
 void g3k_fonts_destroy_editor_set(g3k_editor_fonts_t *set)
 {
     if (!set) return;
-    destroy_ttf(set->mono_sm);
-    destroy_ttf(set->mono_md);
-    destroy_ttf(set->ui_md);
-    destroy_ttf(set->ui_bold_sm);
-    destroy_ttf(set->ui_bold_md);
-    destroy_ttf(set->ui_lg);
-    destroy_ttf(set->cjk_sm);
-    destroy_ttf(set->cjk_md);
-    destroy_ttf(set->cjk_lg);
+    lv_font_t *all[] = {
+        set->mono_sm,
+        set->mono_md,
+        set->ui_md,
+        set->ui_bold_sm,
+        set->ui_bold_md,
+        set->ui_lg,
+        set->cjk_sm,
+        set->cjk_md,
+        set->cjk_lg,
+    };
+    destroy_ttf_unique(all, sizeof(all) / sizeof(all[0]));
     memset(set, 0, sizeof(*set));
 }

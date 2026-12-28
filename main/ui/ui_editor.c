@@ -17,7 +17,6 @@
 #define GUTTER_W       52
 #define PAD_X          12
 #define PAD_Y           8
-#define MAX_CLIP_LEN   32768
 #define IO_CHUNK_SZ    16384
 
 /* Persistent in-RAM clipboard shared across editor sessions */
@@ -664,23 +663,6 @@ static void refresh_from_slot(ui_editor_t *ed, int32_t start_slot)
 }
 
 /* ---------- Editing Operations ---------- */
-static bool insert_single_line_bytes(ui_editor_t *ed, const char *s, size_t n)
-{
-    if (n == 0) return true;
-    if (ed->cur_line >= ed->line_cnt) return false;
-    ed_line_t *ln = &ed->lines[ed->cur_line];
-    if (!line_reserve(ln, ln->len + n)) {
-        ui_shell_toast("Out of memory");
-        return false;
-    }
-    memmove(ln->buf + ed->cur_byte + n, ln->buf + ed->cur_byte, ln->len - ed->cur_byte + 1);
-    memcpy(ln->buf + ed->cur_byte, s, n);
-    ln->len += n;
-    ed->cur_byte += n;
-    ed->dirty = true;
-    return true;
-}
-
 static bool insert_newline(ui_editor_t *ed)
 {
     if (!ed->lines || ed->cur_line >= ed->line_cnt) return false;
@@ -765,14 +747,15 @@ static sel_del_res_t delete_selection(ui_editor_t *ed)
     return SEL_DEL_DONE;
 }
 
-static void clipboard_set(const char *txt, size_t len)
+static bool clipboard_set(const char *txt, size_t len)
 {
-    if (len >= MAX_CLIP_LEN) len = MAX_CLIP_LEN - 1;
-    char *nb = realloc(s_clipboard, len + 1);
-    if (!nb) return;
+    char *nb = heap_caps_realloc(s_clipboard, len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nb) nb = realloc(s_clipboard, len + 1);
+    if (!nb) return false;
     s_clipboard = nb;
     if (len > 0) memcpy(s_clipboard, txt, len);
     s_clipboard[len] = '\0';
+    return true;
 }
 
 static void copy_selection_or_line(ui_editor_t *ed, bool cut)
@@ -783,7 +766,10 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
     if (!has_sel) {
         /* Copy current line */
         const ed_line_t *ln = &ed->lines[ed->cur_line];
-        clipboard_set(ln->buf ? ln->buf : "", ln->len);
+        if (!clipboard_set(ln->buf ? ln->buf : "", ln->len)) {
+            ui_shell_toast("Out of memory");
+            return;
+        }
         if (cut) {
             if (ed->line_cnt > 1) {
                 free(ed->lines[ed->cur_line].buf);
@@ -810,7 +796,7 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
         return;
     }
 
-    /* Calculate exact UTF-8 byte length across selected lines */
+    /* Calculate exact UTF-8 byte length across selected lines (no artificial 32 KB cap) */
     size_t total = 0;
     if (sl == el) {
         total = eb - sb;
@@ -819,36 +805,37 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
         for (size_t i = sl + 1; i < el; i++) total += ed->lines[i].len + 1;
         total += eb;
     }
-    if (total >= MAX_CLIP_LEN) total = MAX_CLIP_LEN - 1;
 
-    char *buf = malloc(total + 1);
-    if (!buf) return;
+    char *buf = heap_caps_malloc(total + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = malloc(total + 1);
+    if (!buf) {
+        ui_shell_toast("Out of memory");
+        return;
+    }
     size_t pos = 0;
     if (sl == el) {
         size_t n = eb - sb;
-        if (n > total) n = total;
         memcpy(buf, ed->lines[sl].buf + sb, n);
         pos = n;
     } else {
         size_t n = ed->lines[sl].len - sb;
-        if (pos + n > total) n = total - pos;
         memcpy(buf + pos, ed->lines[sl].buf + sb, n); pos += n;
-        if (pos < total) buf[pos++] = '\n';
-        for (size_t i = sl + 1; i < el && pos < total; i++) {
+        buf[pos++] = '\n';
+        for (size_t i = sl + 1; i < el; i++) {
             n = ed->lines[i].len;
-            if (pos + n > total) n = total - pos;
             memcpy(buf + pos, ed->lines[i].buf, n); pos += n;
-            if (pos < total) buf[pos++] = '\n';
+            buf[pos++] = '\n';
         }
-        if (pos < total) {
-            n = eb;
-            if (pos + n > total) n = total - pos;
-            memcpy(buf + pos, ed->lines[el].buf, n); pos += n;
-        }
+        n = eb;
+        memcpy(buf + pos, ed->lines[el].buf, n); pos += n;
     }
     buf[pos] = '\0';
-    clipboard_set(buf, pos);
+    bool copied = clipboard_set(buf, pos);
     free(buf);
+    if (!copied) {
+        ui_shell_toast("Out of memory");
+        return;
+    }
 
     if (cut) {
         if (delete_selection(ed) == SEL_DEL_OOM) return;
@@ -861,36 +848,147 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
 
 void ui_editor_insert_utf8(ui_editor_t *ed, const char *utf8)
 {
-    if (!ed || !ed->lines || !utf8 || !utf8[0]) return;
-    sel_del_res_t sr = delete_selection(ed);
-    if (sr == SEL_DEL_OOM) return;
-    bool had_sel = (sr == SEL_DEL_DONE);
-    bool multi = had_sel || (strchr(utf8, '\n') != NULL);
+    if (!ed || !ed->lines || ed->line_cnt == 0 || !utf8 || !utf8[0]) return;
+
+    size_t sl, sb, el, eb;
+    bool had_sel = get_sel_range(ed, &sl, &sb, &el, &eb);
+    if (!had_sel) {
+        ed->sel_active = false;
+        sl = el = ed->cur_line;
+        sb = eb = ed->cur_byte;
+    }
+
+    size_t nl_cnt = 0;
+    for (const char *p = utf8; *p; p++) {
+        if (*p == '\n') nl_cnt++;
+    }
+
+    if (nl_cnt == 0) {
+        /* Single-line atomic replace: pre-reserve target line BEFORE mutating or deleting selection */
+        size_t ulen = strlen(utf8);
+        if (ulen > 0 && utf8[ulen - 1] == '\r') ulen--;
+        ed_line_t *first = &ed->lines[sl];
+        ed_line_t *last  = &ed->lines[el];
+        size_t tail_len = last->len - eb;
+        if (!line_reserve(first, sb + ulen + tail_len)) {
+            ui_shell_toast("Out of memory");
+            return;
+        }
+        /* All remaining operations are infallible */
+        if (sl == el) {
+            memmove(first->buf + sb + ulen, first->buf + eb, tail_len + 1);
+            if (ulen > 0) memcpy(first->buf + sb, utf8, ulen);
+            first->len = sb + ulen + tail_len;
+        } else {
+            if (ulen > 0) memcpy(first->buf + sb, utf8, ulen);
+            if (tail_len > 0) memcpy(first->buf + sb + ulen, last->buf + eb, tail_len);
+            first->buf[sb + ulen + tail_len] = '\0';
+            first->len = sb + ulen + tail_len;
+            for (size_t i = sl + 1; i <= el; i++) {
+                free(ed->lines[i].buf);
+            }
+            size_t del_cnt = el - sl;
+            memmove(&ed->lines[sl + 1], &ed->lines[el + 1],
+                    (ed->line_cnt - el - 1) * sizeof(ed_line_t));
+            ed->line_cnt -= del_cnt;
+        }
+        ed->cur_line       = sl;
+        ed->cur_byte       = sb + ulen;
+        ed->sel_active     = false;
+        ed->dirty          = true;
+        ed->last_ime_bytes = 0;
+        if (had_sel) ed->scroll_x = 0;
+        ed->want_x = measure_prefix_px(ed, &ed->lines[ed->cur_line], ed->cur_byte);
+        bool fence_changed = ed->md_render && is_fence_line(ed->lines[ed->cur_line].buf);
+        if (ensure_cursor_visible(ed) || had_sel || fence_changed) {
+            ui_editor_refresh_all(ed);
+        } else {
+            update_single_row(ed, (int32_t)(ed->cur_line - ed->top_line));
+            update_cursor_pos(ed);
+        }
+        return;
+    }
+
+    /* Multi-line atomic replace: pre-allocate every replacement line AND grow ed->lines
+     * BEFORE touching or deleting the existing selection. */
+    size_t old_span = el - sl + 1;
+    size_t new_span = nl_cnt + 1;
+    ed_line_t *rep = heap_caps_calloc(new_span, sizeof(ed_line_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rep) rep = calloc(new_span, sizeof(ed_line_t));
+    if (!rep) {
+        ui_shell_toast("Out of memory");
+        return;
+    }
+
+    bool ok = true;
+    const ed_line_t *first = &ed->lines[sl];
+    const ed_line_t *last  = &ed->lines[el];
+    size_t tail_len = last->len - eb;
+    size_t idx = 0;
+    size_t last_seg_len = 0;
     const char *p = utf8;
-    while (*p) {
+
+    while (ok) {
         const char *nl = strchr(p, '\n');
+        size_t seg = nl ? (size_t)(nl - p) : strlen(p);
+        if (seg > 0 && p[seg - 1] == '\r') seg--;
+
+        if (idx == 0) {
+            if (!line_set(&rep[0], first->buf ? first->buf : "", sb) ||
+                !line_append(&rep[0], p, seg)) {
+                ok = false;
+                break;
+            }
+        } else {
+            if (!line_set(&rep[idx], p, seg)) {
+                ok = false;
+                break;
+            }
+        }
         if (!nl) {
-            insert_single_line_bytes(ed, p, strlen(p));
+            last_seg_len = seg;
+            if (tail_len > 0 && !line_append(&rep[idx], last->buf + eb, tail_len)) {
+                ok = false;
+            }
             break;
         }
-        if (nl > p) {
-            size_t seg = (size_t)(nl - p);
-            if (seg > 0 && p[seg - 1] == '\r') seg--;
-            if (!insert_single_line_bytes(ed, p, seg)) break;
-        }
-        if (!insert_newline(ed)) break;
+        idx++;
         p = nl + 1;
     }
+
+    if (ok && new_span > old_span) {
+        if (!lines_ensure_cap(ed, ed->line_cnt + (new_span - old_span))) {
+            ok = false;
+        }
+    }
+
+    if (!ok) {
+        free_line_vec(rep, new_span);
+        ui_shell_toast("Out of memory");
+        return;
+    }
+
+    /* All allocations succeeded — commit replacement atomically */
+    for (size_t i = sl; i <= el; i++) {
+        free(ed->lines[i].buf);
+    }
+    if (new_span != old_span) {
+        memmove(&ed->lines[sl + new_span], &ed->lines[el + 1],
+                (ed->line_cnt - el - 1) * sizeof(ed_line_t));
+        ed->line_cnt = ed->line_cnt - old_span + new_span;
+    }
+    memcpy(&ed->lines[sl], rep, new_span * sizeof(ed_line_t));
+    free(rep);
+
+    ed->cur_line       = sl + nl_cnt;
+    ed->cur_byte       = last_seg_len;
+    ed->sel_active     = false;
+    ed->scroll_x       = 0;
+    ed->dirty          = true;
     ed->last_ime_bytes = 0;
     ed->want_x = measure_prefix_px(ed, &ed->lines[ed->cur_line], ed->cur_byte);
-    bool fence_changed = ed->md_render && is_fence_line(ed->lines[ed->cur_line].buf);
-    if (ensure_cursor_visible(ed) || multi || fence_changed) {
-        ui_editor_refresh_all(ed);
-    } else {
-        /* Hot path: ONLY 1 single row label redrawn! */
-        update_single_row(ed, (int32_t)(ed->cur_line - ed->top_line));
-        update_cursor_pos(ed);
-    }
+    ensure_cursor_visible(ed);
+    ui_editor_refresh_all(ed);
 }
 
 static bool is_cjk_punct(uint32_t cp)
@@ -1309,14 +1407,15 @@ bool ui_editor_handle_key(ui_editor_t *ed, uint32_t lv_key, uint8_t mod, uint8_t
         return true;
     }
     case LV_KEY_ENTER: {
-        sel_del_res_t sr = delete_selection(ed);
-        if (sr == SEL_DEL_OOM) return true;
-        bool had_sel = (sr == SEL_DEL_DONE);
-        if (!insert_newline(ed)) {
-            if (had_sel) ui_editor_refresh_all(ed);
+        size_t sl, sb, el, eb;
+        if (get_sel_range(ed, &sl, &sb, &el, &eb)) {
+            /* Atomic selection replacement: preserves selection if OOM */
+            ui_editor_insert_utf8(ed, "\n");
             return true;
         }
-        if (ensure_cursor_visible(ed) || had_sel) {
+        ed->sel_active = false;
+        if (!insert_newline(ed)) return true;
+        if (ensure_cursor_visible(ed)) {
             ui_editor_refresh_all(ed);
         } else {
             int32_t slot = (int32_t)(ed->cur_line - ed->top_line) - 1;
@@ -1799,7 +1898,22 @@ bool ui_editor_load_file(ui_editor_t *ed, const char *path)
     }
 
     size_t rd;
+    bool first_chunk = true;
     while (complete && (rd = fread(chunk, 1, IO_CHUNK_SZ, fp)) > 0) {
+        /* Reject UTF-16 BOM or embedded NUL bytes so binary/UTF-16 files are never
+         * silently truncated when displayed or saved as UTF-8. */
+        if (first_chunk) {
+            first_chunk = false;
+            const unsigned char *u = (const unsigned char *)chunk;
+            if (rd >= 2 && ((u[0] == 0xFF && u[1] == 0xFE) || (u[0] == 0xFE && u[1] == 0xFF))) {
+                complete = false;
+                break;
+            }
+        }
+        if (memchr(chunk, '\0', rd) != NULL) {
+            complete = false;
+            break;
+        }
         size_t pos = 0;
         while (pos < rd && complete) {
             const char *nl = memchr(chunk + pos, '\n', rd - pos);

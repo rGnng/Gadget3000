@@ -15,13 +15,13 @@
 
 static const char *TAG = "hal_audio";
 
-#define AUDIO_SR             48000
-#define AUDIO_BLOCK_FRAMES   192   /* 4 ms blocks at 48 kHz -> crisp latency */
-#define HEADPHONE_DETECT_PIN IO_EXPANDER_PIN_NUM_7
-#define JACK_POLL_US         15000 /* 15 ms */
-#define SPEAKER_DEBOUNCE_US  100000
-#define SPEAKER_IDLE_SLEEP_US 2500000 /* Auto-mute Class-D amp after 2.5s idle -> 0 noise floor */
-#define MAX_VOICES           4
+#define AUDIO_SR              48000
+#define AUDIO_BLOCK_FRAMES    256   /* 5.3 ms DMA-aligned blocks (1024 B stereo 16-bit) */
+#define HEADPHONE_DETECT_PIN  IO_EXPANDER_PIN_NUM_7
+#define JACK_POLL_US          30000 /* 30 ms */
+#define SPEAKER_DEBOUNCE_US   100000
+#define SPEAKER_IDLE_SLEEP_US 280000 /* Auto-mute Class-D amp 280 ms after click -> 0 hiss */
+#define MAX_VOICES            4
 
 typedef struct {
     int16_t *samples;
@@ -183,6 +183,23 @@ static void synth_all_clips(void)
 static void audio_task(void *arg)
 {
     (void)arg;
+
+    /* Pre-initialize I2S in true 48 kHz 16-bit Philips STEREO before bsp_audio_codec_speaker_init()
+     * so full-duplex TX & RX never suffer BSP default MONO->STEREO slot/clock mismatch noise. */
+    i2s_std_config_t stereo_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_SR),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = BSP_I2S_MCLK,
+            .bclk = BSP_I2S_SCLK,
+            .ws   = BSP_I2S_LCLK,
+            .dout = BSP_I2S_DOUT,
+            .din  = BSP_I2S_DSIN,
+            .invert_flags = { false, false, false },
+        },
+    };
+    bsp_audio_init(&stereo_cfg);
+
     esp_codec_dev_handle_t codec = bsp_audio_codec_speaker_init();
     if (!codec) {
         ESP_LOGW(TAG, "ES8388 codec init failed");
@@ -222,12 +239,16 @@ static void audio_task(void *arg)
     voice_t voices[MAX_VOICES];
     memset(voices, 0, sizeof(voices));
     int16_t out[AUDIO_BLOCK_FRAMES * 2];
+    memset(out, 0, sizeof(out));
 
-    /* Start muted until a sound plays */
+    /* Start muted with zeroed DMA buffers until a sound plays */
     esp_codec_dev_set_out_mute(codec, true);
     codec_muted = true;
+    for (int k = 0; k < 4; k++) {
+        esp_codec_dev_write(codec, out, sizeof(out));
+    }
 
-    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz, jack-switch + idle amp mute)");
+    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz stereo, jack-switch + idle amp mute)");
 
     while (1) {
         int64_t now = esp_timer_get_time();
@@ -245,13 +266,13 @@ static void audio_task(void *arg)
                     ESP_LOGI(TAG, "3.5mm jack %s", plugged ? "plugged in" : "unplugged");
                     if (plugged) {
                         unplugged_since = 0;
-                        /* Briefly mute DAC while cutting speaker amp to avoid pop */
+                        /* Cut speaker amp BEFORE muting DAC to avoid pop */
                         if (speaker_on) {
+                            esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
+                            speaker_on = 0;
                             esp_codec_dev_set_out_mute(codec, true);
                             codec_muted = true;
                             jack_mute_until = now + SPEAKER_DEBOUNCE_US;
-                            esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
-                            speaker_on = 0;
                         }
                     } else {
                         unplugged_since = now;
@@ -262,7 +283,6 @@ static void audio_task(void *arg)
 
         /* 2. Dequeue incoming UI sound requests */
         hal_sfx_t req;
-        bool new_sound = false;
         while (xQueueReceive(s_sfx_q, &req, 0) == pdTRUE) {
             if (!s_enabled || s_volume <= 0) continue;
             if (req >= HAL_SFX_COUNT || !s_clips[req].samples) continue;
@@ -274,7 +294,6 @@ static void audio_task(void *arg)
             voices[slot].count   = s_clips[req].count;
             voices[slot].pos     = 0;
             last_active_us = now;
-            new_sound = true;
         }
 
         /* 3. Determine active voices & hardware mute / amp state */
@@ -295,28 +314,45 @@ static void audio_task(void *arg)
             }
         }
 
-        /* Manage speaker Class-D amp: OFF when headphones plugged, audio disabled, or idle > 2.5s */
         bool can_speaker = keep_awake && !s_hp_plugged &&
                            (unplugged_since == 0 || (now - unplugged_since) >= SPEAKER_DEBOUNCE_US);
         int want_speaker = can_speaker ? 1 : 0;
-        if (exp0 && want_speaker != speaker_on) {
+        bool want_mute   = !keep_awake || (jack_mute_until && now < jack_mute_until);
+        if (jack_mute_until && now >= jack_mute_until) jack_mute_until = 0;
+
+        /* Clean wake sequence: drain silence -> unmute DAC -> power ON speaker amp.
+         * Clean sleep sequence: drain silence -> power OFF speaker amp -> mute DAC. */
+        if (want_mute && !codec_muted) {
+            memset(out, 0, sizeof(out));
+            for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
+            if (exp0 && speaker_on) {
+                esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
+                speaker_on = 0;
+            }
+            if (esp_codec_dev_set_out_mute(codec, true) == ESP_CODEC_DEV_OK) {
+                codec_muted = true;
+            }
+        } else if (!want_mute && codec_muted) {
+            memset(out, 0, sizeof(out));
+            for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
+            if (esp_codec_dev_set_out_mute(codec, false) == ESP_CODEC_DEV_OK) {
+                codec_muted = false;
+            }
+            if (exp0 && want_speaker && !speaker_on) {
+                esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 1);
+                speaker_on = 1;
+                for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
+            }
+        } else if (exp0 && want_speaker != speaker_on) {
+            if (!want_speaker) {
+                memset(out, 0, sizeof(out));
+                esp_codec_dev_write(codec, out, sizeof(out));
+            }
             esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, want_speaker);
             speaker_on = want_speaker;
-            if (want_speaker && new_sound) {
-                /* Write 12 ms of silence while Class-D amp wakes smoothly */
+            if (want_speaker) {
                 memset(out, 0, sizeof(out));
-                for (int k = 0; k < 3; k++) {
-                    esp_codec_dev_write(codec, out, sizeof(out));
-                }
-            }
-        }
-
-        /* Manage codec DAC mute */
-        bool want_mute = !keep_awake || (jack_mute_until && now < jack_mute_until);
-        if (jack_mute_until && now >= jack_mute_until) jack_mute_until = 0;
-        if (want_mute != codec_muted) {
-            if (esp_codec_dev_set_out_mute(codec, want_mute) == ESP_CODEC_DEV_OK) {
-                codec_muted = want_mute;
+                for (int k = 0; k < 2; k++) esp_codec_dev_write(codec, out, sizeof(out));
             }
         }
 
@@ -359,7 +395,7 @@ esp_err_t hal_audio_init(void)
     s_sfx_q = xQueueCreate(16, sizeof(hal_sfx_t));
     if (!s_sfx_q) return ESP_ERR_NO_MEM;
 
-    if (xTaskCreatePinnedToCore(audio_task, "g3k_audio", 4096, NULL, 6, NULL, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(audio_task, "g3k_audio", 6144, NULL, 6, NULL, 0) != pdPASS) {
         return ESP_FAIL;
     }
     return ESP_OK;

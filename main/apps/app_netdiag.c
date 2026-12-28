@@ -77,19 +77,28 @@ typedef struct {
     uint8_t col;
 } log_line_t;
 
-static SemaphoreHandle_t s_log_mtx    = NULL;
-static SemaphoreHandle_t s_worker_sem = NULL;
-static log_line_t       *s_lines      = NULL;
-static int               s_line_n     = 0;
-static int               s_scroll     = 0;
-static bool              s_auto_follow = true;
-static volatile uint32_t s_log_gen    = 0;
-static uint32_t          s_drawn_gen  = 0;
+typedef struct {
+    netdiag_tool_t tool;
+    char           target[128];
+    uint32_t       gen;
+    volatile bool  cancel;
+    bool           used_caps;
+} netdiag_job_t;
 
-static volatile bool     s_running    = false;
-static volatile bool     s_cancel     = false;
-static char              s_status[24] = "IDLE";
-static uint8_t           s_status_col = LC_DIM;
+static SemaphoreHandle_t s_log_mtx     = NULL;
+static log_line_t       *s_lines       = NULL;
+static int               s_line_n      = 0;
+static int               s_scroll      = 0;
+static bool              s_auto_follow = true;
+static volatile uint32_t s_log_gen     = 0;
+static uint32_t          s_drawn_gen   = 0;
+
+static volatile bool     s_running     = false;
+static uint32_t          s_active_gen  = 0;
+static netdiag_job_t    *s_active_job  = NULL;
+static int               s_worker_cnt  = 0;
+static char              s_status[24]  = "IDLE";
+static uint8_t           s_status_col  = LC_DIM;
 
 static netdiag_tool_t    s_tool       = TOOL_INFO;
 static bool              s_editing    = false;
@@ -125,9 +134,22 @@ static void log_clear(void)
     xSemaphoreGive(s_log_mtx);
 }
 
+static void log_append_locked(log_col_t col, const char *tmp)
+{
+    if (!s_lines) return;
+    if (s_line_n >= LOG_MAX_LINES) {
+        memmove(&s_lines[0], &s_lines[1], (LOG_MAX_LINES - 1) * sizeof(log_line_t));
+        s_line_n = LOG_MAX_LINES - 1;
+    }
+    snprintf(s_lines[s_line_n].text, LOG_LINE_LEN, "%s", tmp);
+    s_lines[s_line_n].col = (uint8_t)col;
+    s_line_n++;
+    s_log_gen++;
+}
+
 static void log_add(log_col_t col, const char *fmt, ...)
 {
-    if (!s_log_mtx || !s_lines) return;
+    if (!s_log_mtx) return;
     char tmp[LOG_LINE_LEN];
     va_list ap;
     va_start(ap, fmt);
@@ -135,15 +157,22 @@ static void log_add(log_col_t col, const char *fmt, ...)
     va_end(ap);
 
     xSemaphoreTake(s_log_mtx, portMAX_DELAY);
-    if (s_lines) {
-        if (s_line_n >= LOG_MAX_LINES) {
-            memmove(&s_lines[0], &s_lines[1], (LOG_MAX_LINES - 1) * sizeof(log_line_t));
-            s_line_n = LOG_MAX_LINES - 1;
-        }
-        snprintf(s_lines[s_line_n].text, LOG_LINE_LEN, "%s", tmp);
-        s_lines[s_line_n].col = (uint8_t)col;
-        s_line_n++;
-        s_log_gen++;
+    log_append_locked(col, tmp);
+    xSemaphoreGive(s_log_mtx);
+}
+
+static void job_log_add(const netdiag_job_t *job, log_col_t col, const char *fmt, ...)
+{
+    if (!s_log_mtx || !job || job->cancel) return;
+    char tmp[LOG_LINE_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    if (!job->cancel && job->gen == s_active_gen && s_lines) {
+        log_append_locked(col, tmp);
     }
     xSemaphoreGive(s_log_mtx);
 }
@@ -155,6 +184,18 @@ static void set_status(const char *txt, log_col_t col)
     snprintf(s_status, sizeof(s_status), "%s", txt ? txt : "");
     s_status_col = (uint8_t)col;
     s_log_gen++;
+    xSemaphoreGive(s_log_mtx);
+}
+
+static void job_set_status(const netdiag_job_t *job, const char *txt, log_col_t col)
+{
+    if (!s_log_mtx || !job || job->cancel) return;
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    if (!job->cancel && job->gen == s_active_gen) {
+        snprintf(s_status, sizeof(s_status), "%s", txt ? txt : "");
+        s_status_col = (uint8_t)col;
+        s_log_gen++;
+    }
     xSemaphoreGive(s_log_mtx);
 }
 
@@ -232,8 +273,8 @@ static bool get_wifi_net_info(esp_netif_ip_info_t *ip_out, esp_netif_dns_info_t 
 }
 
 /* Single ICMP Echo probe; returns 0=EchoReply, 1=TimeExceeded, -1=Timeout/Err */
-static int icmp_probe_once(int sock, struct in_addr dst, uint16_t id, uint16_t seq,
-                           int ttl, int timeout_ms, struct in_addr *from_ip,
+static int icmp_probe_once(const netdiag_job_t *job, int sock, struct in_addr dst, uint16_t id,
+                           uint16_t seq, int ttl, int timeout_ms, struct in_addr *from_ip,
                            uint8_t *reply_ttl, float *rtt_ms)
 {
     if (ttl > 0) {
@@ -265,7 +306,7 @@ static int icmp_probe_once(int sock, struct in_addr dst, uint16_t id, uint16_t s
     uint8_t rx[128];
     int64_t deadline = t0 + (int64_t)timeout_ms * 1000LL;
 
-    while (!s_cancel) {
+    while (!job->cancel) {
         int64_t rem_us = deadline - esp_timer_get_time();
         if (rem_us <= 0) return -1;
         if (rem_us > 200000LL) rem_us = 200000LL; /* Check s_cancel every 200ms */
@@ -318,29 +359,29 @@ static int icmp_probe_once(int sock, struct in_addr dst, uint16_t id, uint16_t s
 }
 
 /* ==================== TOOL 1: NET INFO ==================== */
-static void run_net_info(void)
+static void run_net_info(const netdiag_job_t *job)
 {
     g3k_state_lock();
     g3k_wifi_state_t w = g3k_state_get()->wifi;
     g3k_state_unlock();
 
-    log_add(LC_TEXT, "=== INTERFACE & LINK ===");
-    log_add(LC_MUTED, "Wi-Fi      : %s", w.enabled ? (w.connected ? "Connected" : "Enabled (Offline)") : "Off");
+    job_log_add(job, LC_TEXT, "=== INTERFACE & LINK ===");
+    job_log_add(job, LC_MUTED, "Wi-Fi      : %s", w.enabled ? (w.connected ? "Connected" : "Enabled (Offline)") : "Off");
 
     wifi_ap_record_t ap = {0};
     if (w.connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        log_add(LC_TEXT,  "SSID       : %.32s", (const char *)ap.ssid);
-        log_add(LC_MUTED, "BSSID      : %02X:%02X:%02X:%02X:%02X:%02X  |  Ch %u  |  %d dBm",
-                ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
-                (unsigned)ap.primary, (int)ap.rssi);
+        job_log_add(job, LC_TEXT,  "SSID       : %.32s", (const char *)ap.ssid);
+        job_log_add(job, LC_MUTED, "BSSID      : %02X:%02X:%02X:%02X:%02X:%02X  |  Ch %u  |  %d dBm",
+                    ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                    (unsigned)ap.primary, (int)ap.rssi);
     } else if (w.ssid[0]) {
-        log_add(LC_MUTED, "SSID       : %s", w.ssid);
+        job_log_add(job, LC_MUTED, "SSID       : %s", w.ssid);
     }
 
     uint8_t mac[6] = {0};
     if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
-        log_add(LC_MUTED, "MAC        : %02X:%02X:%02X:%02X:%02X:%02X",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        job_log_add(job, LC_MUTED, "MAC        : %02X:%02X:%02X:%02X:%02X:%02X",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 
     esp_netif_ip_info_t ip = {0};
@@ -352,16 +393,16 @@ static void run_net_info(void)
         snprintf(s_gw, sizeof(s_gw), IPSTR, IP2STR(&ip.gw));
         snprintf(s_d1, sizeof(s_d1), IPSTR, IP2STR(&d1.ip.u_addr.ip4));
         snprintf(s_d2, sizeof(s_d2), IPSTR, IP2STR(&d2.ip.u_addr.ip4));
-        log_add(LC_TEXT,  "IPv4       : %s", s_ip);
-        log_add(LC_MUTED, "Netmask    : %s", s_nm);
-        log_add(LC_TEXT,  "Gateway    : %s", s_gw);
-        log_add(LC_MUTED, "DNS        : %s%s%s",
-                d1.ip.u_addr.ip4.addr ? s_d1 : "-",
-                d2.ip.u_addr.ip4.addr ? " | " : "",
-                d2.ip.u_addr.ip4.addr ? s_d2 : "");
+        job_log_add(job, LC_TEXT,  "IPv4       : %s", s_ip);
+        job_log_add(job, LC_MUTED, "Netmask    : %s", s_nm);
+        job_log_add(job, LC_TEXT,  "Gateway    : %s", s_gw);
+        job_log_add(job, LC_MUTED, "DNS        : %s%s%s",
+                    d1.ip.u_addr.ip4.addr ? s_d1 : "-",
+                    d2.ip.u_addr.ip4.addr ? " | " : "",
+                    d2.ip.u_addr.ip4.addr ? s_d2 : "");
 
-        log_add(LC_DIM, "");
-        log_add(LC_TEXT, "=== QUICK HEALTH CHECK ===");
+        job_log_add(job, LC_DIM, "");
+        job_log_add(job, LC_TEXT, "=== QUICK HEALTH CHECK ===");
 
         int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
         if (sock >= 0) {
@@ -371,95 +412,96 @@ static void run_net_info(void)
             uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF);
 
             struct in_addr gw_addr = { .s_addr = ip.gw.addr };
-            if (gw_addr.s_addr != 0 && !s_cancel) {
-                int r = icmp_probe_once(sock, gw_addr, id, 1, 64, 1000, &from, &rttl, &rtt);
-                if (r == 0) log_add(LC_OK,  "Gateway (%s)  OK  |  %.1f ms  ttl=%u", s_gw, rtt, (unsigned)rttl);
-                else        log_add(LC_ERR, "Gateway (%s)  TIMEOUT", s_gw);
+            if (gw_addr.s_addr != 0 && !job->cancel) {
+                int r = icmp_probe_once(job, sock, gw_addr, id, 1, 64, 1000, &from, &rttl, &rtt);
+                if (r == 0) job_log_add(job, LC_OK,  "Gateway (%s)  OK  |  %.1f ms  ttl=%u", s_gw, rtt, (unsigned)rttl);
+                else        job_log_add(job, LC_ERR, "Gateway (%s)  TIMEOUT", s_gw);
             }
 
             struct in_addr pub = {0};
             inet_pton(AF_INET, "1.1.1.1", &pub);
-            if (!s_cancel) {
-                int r = icmp_probe_once(sock, pub, id, 2, 64, 1500, &from, &rttl, &rtt);
-                if (r == 0) log_add(LC_OK,  "Internet (1.1.1.1) OK  |  %.1f ms  ttl=%u", rtt, (unsigned)rttl);
-                else        log_add(LC_ERR, "Internet (1.1.1.1) TIMEOUT");
+            if (!job->cancel) {
+                int r = icmp_probe_once(job, sock, pub, id, 2, 64, 1500, &from, &rttl, &rtt);
+                if (r == 0) job_log_add(job, LC_OK,  "Internet (1.1.1.1) OK  |  %.1f ms  ttl=%u", rtt, (unsigned)rttl);
+                else        job_log_add(job, LC_ERR, "Internet (1.1.1.1) TIMEOUT");
             }
             close(sock);
         }
 
-        if (!s_cancel) {
+        if (!job->cancel) {
             int64_t dt0 = esp_timer_get_time();
             struct in_addr test_ip = {0};
             char tip[20] = "";
             bool ok = resolve_ipv4("cloudflare.com", &test_ip, tip, sizeof(tip));
             float dms = (float)(esp_timer_get_time() - dt0) / 1000.0f;
-            if (ok) log_add(LC_OK,  "DNS (cloudflare.com) OK  |  %s  (%.1f ms)", tip, dms);
-            else    log_add(LC_ERR, "DNS (cloudflare.com) FAILED");
+            if (ok) job_log_add(job, LC_OK,  "DNS (cloudflare.com) OK  |  %s  (%.1f ms)", tip, dms);
+            else    job_log_add(job, LC_ERR, "DNS (cloudflare.com) FAILED");
         }
     } else {
-        log_add(LC_WARN, "No IPv4 address assigned.");
+        job_log_add(job, LC_WARN, "No IPv4 address assigned.");
     }
 }
 
 /* ==================== TOOL 2: ICMP PING ==================== */
-static void run_ping(const char *target)
+static void run_ping(const netdiag_job_t *job)
 {
-    if (!target || !target[0]) { log_add(LC_ERR, "No target specified."); return; }
+    const char *target = job->target;
+    if (!target || !target[0]) { job_log_add(job, LC_ERR, "No target specified."); return; }
 
     struct in_addr dst = {0};
     char ip_str[20] = "";
-    log_add(LC_MUTED, "Resolving %s...", target);
+    job_log_add(job, LC_MUTED, "Resolving %s...", target);
     if (!resolve_ipv4(target, &dst, ip_str, sizeof(ip_str))) {
-        log_add(LC_ERR, "Cannot resolve host: %s", target);
+        job_log_add(job, LC_ERR, "Cannot resolve host: %s", target);
         return;
     }
 
     int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (sock < 0) {
-        log_add(LC_ERR, "Raw ICMP socket failed (errno=%d)", errno);
+        job_log_add(job, LC_ERR, "Raw ICMP socket failed (errno=%d)", errno);
         return;
     }
 
     const int count = 8;
     uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF);
-    log_add(LC_TEXT, "PING %s (%s): 40 data bytes, %d packets", target, ip_str, count);
+    job_log_add(job, LC_TEXT, "PING %s (%s): 40 data bytes, %d packets", target, ip_str, count);
 
     int sent = 0, recv_n = 0;
     float rtt_min = 1e9f, rtt_max = 0.0f, rtt_sum = 0.0f;
 
-    for (int seq = 1; seq <= count && !s_cancel; seq++) {
+    for (int seq = 1; seq <= count && !job->cancel; seq++) {
         sent++;
         struct in_addr from = {0};
         uint8_t rttl = 0;
         float rtt = 0;
-        int rc = icmp_probe_once(sock, dst, id, (uint16_t)seq, 64, 1500, &from, &rttl, &rtt);
+        int rc = icmp_probe_once(job, sock, dst, id, (uint16_t)seq, 64, 1500, &from, &rttl, &rtt);
         if (rc == 0) {
             char fip[20];
             inet_ntop(AF_INET, &from, fip, sizeof(fip));
-            log_add(LC_OK, "40 bytes from %s: icmp_seq=%d ttl=%u time=%.1f ms",
-                    fip, seq, (unsigned)rttl, rtt);
+            job_log_add(job, LC_OK, "40 bytes from %s: icmp_seq=%d ttl=%u time=%.1f ms",
+                        fip, seq, (unsigned)rttl, rtt);
             recv_n++;
             if (rtt < rtt_min) rtt_min = rtt;
             if (rtt > rtt_max) rtt_max = rtt;
             rtt_sum += rtt;
-        } else if (!s_cancel) {
-            log_add(LC_ERR, "Request timeout for icmp_seq=%d", seq);
+        } else if (!job->cancel) {
+            job_log_add(job, LC_ERR, "Request timeout for icmp_seq=%d", seq);
         }
 
-        for (int w = 0; w < 8 && seq < count && !s_cancel; w++) {
+        for (int w = 0; w < 8 && seq < count && !job->cancel; w++) {
             vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 
     close(sock);
-    log_add(LC_DIM, "");
+    job_log_add(job, LC_DIM, "");
     int loss = sent > 0 ? ((sent - recv_n) * 100) / sent : 0;
-    log_add(LC_TEXT, "--- %s ping statistics ---", target);
-    log_add(recv_n > 0 ? LC_MUTED : LC_ERR, "%d transmitted, %d received, %d%% packet loss",
-            sent, recv_n, loss);
+    job_log_add(job, LC_TEXT, "--- %s ping statistics ---", target);
+    job_log_add(job, recv_n > 0 ? LC_MUTED : LC_ERR, "%d transmitted, %d received, %d%% packet loss",
+                sent, recv_n, loss);
     if (recv_n > 0) {
-        log_add(LC_MUTED, "rtt min/avg/max = %.1f / %.1f / %.1f ms",
-                rtt_min, rtt_sum / (float)recv_n, rtt_max);
+        job_log_add(job, LC_MUTED, "rtt min/avg/max = %.1f / %.1f / %.1f ms",
+                    rtt_min, rtt_sum / (float)recv_n, rtt_max);
     }
 }
 
@@ -518,8 +560,8 @@ static int dns_decode_name(const uint8_t *msg, size_t mlen, size_t off, char *ou
     return consumed > 0 ? consumed : -1;
 }
 
-static int dns_query_type(struct in_addr dns_srv, const char *qname, uint16_t qtype,
-                          const char *type_lbl, float *out_ms)
+static int dns_query_type(const netdiag_job_t *job, struct in_addr dns_srv, const char *qname,
+                          uint16_t qtype, const char *type_lbl, float *out_ms)
 {
     uint8_t req[256];
     memset(req, 0, sizeof(req));
@@ -557,7 +599,7 @@ static int dns_query_type(struct in_addr dns_srv, const char *qname, uint16_t qt
 
     ssize_t rlen = -1;
     int64_t deadline = t0 + 2000000LL;
-    while (!s_cancel) {
+    while (!job->cancel) {
         int64_t rem = deadline - esp_timer_get_time();
         if (rem <= 0) break;
         if (rem > 200000LL) rem = 200000LL;
@@ -613,25 +655,25 @@ static int dns_query_type(struct in_addr dns_srv, const char *qname, uint16_t qt
         if (rtype == 1 && rdlen == 4) {
             char ip[20];
             inet_ntop(AF_INET, rx + off, ip, sizeof(ip));
-            log_add(LC_OK, "%-6s %s  (TTL %lus)", "A", ip, (unsigned long)ttl);
+            job_log_add(job, LC_OK, "%-6s %s  (TTL %lus)", "A", ip, (unsigned long)ttl);
             printed++;
         } else if (rtype == 28 && rdlen == 16) {
             char ip6[48];
             inet_ntop(AF_INET6, rx + off, ip6, sizeof(ip6));
-            log_add(LC_OK, "%-6s %s  (TTL %lus)", "AAAA", ip6, (unsigned long)ttl);
+            job_log_add(job, LC_OK, "%-6s %s  (TTL %lus)", "AAAA", ip6, (unsigned long)ttl);
             printed++;
         } else if (rtype == 5 || rtype == 2 || rtype == 12) {
             char val[96] = "";
             dns_decode_name(rx, (size_t)rlen, off, val, sizeof(val));
             const char *tl = (rtype == 5) ? "CNAME" : (rtype == 2 ? "NS" : "PTR");
-            log_add(rtype == 5 ? LC_MUTED : LC_OK, "%-6s %.72s  (TTL %lus)",
-                    tl, val, (unsigned long)ttl);
+            job_log_add(job, rtype == 5 ? LC_MUTED : LC_OK, "%-6s %.72s  (TTL %lus)",
+                        tl, val, (unsigned long)ttl);
             printed++;
         } else if (rtype == 15 && rdlen > 2) {
             uint16_t prio = ((uint16_t)rx[off] << 8) | rx[off + 1];
             char val[96] = "";
             dns_decode_name(rx, (size_t)rlen, off + 2, val, sizeof(val));
-            log_add(LC_OK, "%-6s [%u] %.64s  (TTL %lus)", "MX", (unsigned)prio, val, (unsigned long)ttl);
+            job_log_add(job, LC_OK, "%-6s [%u] %.64s  (TTL %lus)", "MX", (unsigned)prio, val, (unsigned long)ttl);
             printed++;
         } else if (rtype == 16 && rdlen >= 1) {
             char txt[84] = "";
@@ -644,10 +686,10 @@ static int dns_query_type(struct in_addr dns_srv, const char *qname, uint16_t qt
                 }
             }
             txt[tpos] = '\0';
-            log_add(LC_MUTED, "%-6s \"%s\"", "TXT", txt);
+            job_log_add(job, LC_MUTED, "%-6s \"%s\"", "TXT", txt);
             printed++;
         } else if (type_lbl) {
-            log_add(LC_DIM, "%-6s (%u bytes)", type_lbl, (unsigned)rdlen);
+            job_log_add(job, LC_DIM, "%-6s (%u bytes)", type_lbl, (unsigned)rdlen);
         }
         off += rdlen;
     }
@@ -656,9 +698,10 @@ static int dns_query_type(struct in_addr dns_srv, const char *qname, uint16_t qt
     return printed;
 }
 
-static void run_nslookup(const char *target)
+static void run_nslookup(const netdiag_job_t *job)
 {
-    if (!target || !target[0]) { log_add(LC_ERR, "No domain or IP specified."); return; }
+    const char *target = job->target;
+    if (!target || !target[0]) { job_log_add(job, LC_ERR, "No domain or IP specified."); return; }
 
     /* Pick active DHCP DNS, fallback to 1.1.1.1 */
     struct in_addr dns_srv = {0};
@@ -670,7 +713,7 @@ static void run_nslookup(const char *target)
     }
     char dns_str[20];
     inet_ntop(AF_INET, &dns_srv, dns_str, sizeof(dns_str));
-    log_add(LC_TEXT, "DNS Server : %s:53", dns_str);
+    job_log_add(job, LC_TEXT, "DNS Server : %s:53", dns_str);
 
     /* Reverse PTR lookup if target is an IPv4 address */
     struct in_addr ip_in = {0};
@@ -678,19 +721,19 @@ static void run_nslookup(const char *target)
         const uint8_t *b = (const uint8_t *)&ip_in.s_addr;
         char rev[64];
         snprintf(rev, sizeof(rev), "%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
-        log_add(LC_MUTED, "Reverse PTR: %s", rev);
-        log_add(LC_DIM, "");
+        job_log_add(job, LC_MUTED, "Reverse PTR: %s", rev);
+        job_log_add(job, LC_DIM, "");
         float qms = 0;
-        int n = dns_query_type(dns_srv, rev, 12, "PTR", &qms);
-        if (n > 0)       log_add(LC_MUTED, "Query time : %.1f ms", qms);
-        else if (n == -2) log_add(LC_WARN,  "NXDOMAIN (no PTR record)  |  %.1f ms", qms);
-        else if (n == 0)  log_add(LC_WARN,  "No PTR record  |  %.1f ms", qms);
-        else              log_add(LC_ERR,   "DNS query timeout");
+        int n = dns_query_type(job, dns_srv, rev, 12, "PTR", &qms);
+        if (n > 0)        job_log_add(job, LC_MUTED, "Query time : %.1f ms", qms);
+        else if (n == -2) job_log_add(job, LC_WARN,  "NXDOMAIN (no PTR record)  |  %.1f ms", qms);
+        else if (n == 0)  job_log_add(job, LC_WARN,  "No PTR record  |  %.1f ms", qms);
+        else              job_log_add(job, LC_ERR,   "DNS query timeout");
         return;
     }
 
-    log_add(LC_TEXT, "Query      : %s", target);
-    log_add(LC_DIM, "");
+    job_log_add(job, LC_TEXT, "Query      : %s", target);
+    job_log_add(job, LC_DIM, "");
 
     static const struct { uint16_t type; const char *lbl; } k_q[] = {
         { 1,  "A"    },
@@ -702,69 +745,70 @@ static void run_nslookup(const char *target)
 
     int total = 0;
     float first_ms = 0;
-    for (size_t i = 0; i < sizeof(k_q) / sizeof(k_q[0]) && !s_cancel; i++) {
+    for (size_t i = 0; i < sizeof(k_q) / sizeof(k_q[0]) && !job->cancel; i++) {
         float qms = 0;
-        int n = dns_query_type(dns_srv, target, k_q[i].type, k_q[i].lbl, &qms);
+        int n = dns_query_type(job, dns_srv, target, k_q[i].type, k_q[i].lbl, &qms);
         if (i == 0) first_ms = qms;
         if (n == -2) {
-            log_add(LC_ERR, "NXDOMAIN: %s does not exist  (%.1f ms)", target, qms);
+            job_log_add(job, LC_ERR, "NXDOMAIN: %s does not exist  (%.1f ms)", target, qms);
             return;
         }
-        if (n == -1 && i == 0) {
-            log_add(LC_WARN, "Primary DNS %s timed out; retrying via 1.1.1.1...", dns_str);
+        if (n == -1 && i == 0 && !job->cancel) {
+            job_log_add(job, LC_WARN, "Primary DNS %s timed out; retrying via 1.1.1.1...", dns_str);
             inet_pton(AF_INET, "1.1.1.1", &dns_srv);
-            n = dns_query_type(dns_srv, target, k_q[i].type, k_q[i].lbl, &qms);
+            n = dns_query_type(job, dns_srv, target, k_q[i].type, k_q[i].lbl, &qms);
             first_ms = qms;
             if (n < 0) {
-                log_add(LC_ERR, "DNS lookup failed (no response)");
+                job_log_add(job, LC_ERR, "DNS lookup failed (no response)");
                 return;
             }
         }
         if (n > 0) total += n;
     }
 
-    log_add(LC_DIM, "");
-    if (total > 0) log_add(LC_MUTED, "%d record(s) returned  |  A latency %.1f ms", total, first_ms);
-    else           log_add(LC_WARN,  "No records found for %s", target);
+    job_log_add(job, LC_DIM, "");
+    if (total > 0) job_log_add(job, LC_MUTED, "%d record(s) returned  |  A latency %.1f ms", total, first_ms);
+    else           job_log_add(job, LC_WARN,  "No records found for %s", target);
 }
 
 /* ==================== TOOL 4: TRACEROUTE ==================== */
-static void run_traceroute(const char *target)
+static void run_traceroute(const netdiag_job_t *job)
 {
-    if (!target || !target[0]) { log_add(LC_ERR, "No target specified."); return; }
+    const char *target = job->target;
+    if (!target || !target[0]) { job_log_add(job, LC_ERR, "No target specified."); return; }
 
     struct in_addr dst = {0};
     char ip_str[20] = "";
-    log_add(LC_MUTED, "Resolving %s...", target);
+    job_log_add(job, LC_MUTED, "Resolving %s...", target);
     if (!resolve_ipv4(target, &dst, ip_str, sizeof(ip_str))) {
-        log_add(LC_ERR, "Cannot resolve host: %s", target);
+        job_log_add(job, LC_ERR, "Cannot resolve host: %s", target);
         return;
     }
 
     int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (sock < 0) {
-        log_add(LC_ERR, "Raw ICMP socket failed (errno=%d)", errno);
+        job_log_add(job, LC_ERR, "Raw ICMP socket failed (errno=%d)", errno);
         return;
     }
 
     const int max_hops = 20;
     uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF);
-    log_add(LC_TEXT, "traceroute to %s (%s), %d hops max (ICMP)", target, ip_str, max_hops);
+    job_log_add(job, LC_TEXT, "traceroute to %s (%s), %d hops max (ICMP)", target, ip_str, max_hops);
 
     bool reached = false;
     uint16_t seq = 1;
 
-    for (int hop = 1; hop <= max_hops && !s_cancel && !reached; hop++) {
+    for (int hop = 1; hop <= max_hops && !job->cancel && !reached; hop++) {
         struct in_addr hop_ip = {0};
         bool got_any = false;
         char rtt_buf[48] = "";
         size_t rpos = 0;
 
-        for (int p = 0; p < 2 && !s_cancel; p++) {
+        for (int p = 0; p < 2 && !job->cancel; p++) {
             struct in_addr from = {0};
             uint8_t rttl = 0;
             float rtt = 0;
-            int rc = icmp_probe_once(sock, dst, id, seq++, hop, 1000, &from, &rttl, &rtt);
+            int rc = icmp_probe_once(job, sock, dst, id, seq++, hop, 1000, &from, &rttl, &rtt);
             if (rc >= 0) {
                 hop_ip = from;
                 got_any = true;
@@ -782,17 +826,17 @@ static void run_traceroute(const char *target)
         if (got_any) {
             char hip[20];
             inet_ntop(AF_INET, &hop_ip, hip, sizeof(hip));
-            log_add(reached ? LC_OK : LC_TEXT, "%2d  %-16s  %s%s",
-                    hop, hip, rtt_buf, reached ? "  [DEST]" : "");
-        } else if (!s_cancel) {
-            log_add(LC_DIM, "%2d  *                 *  *", hop);
+            job_log_add(job, reached ? LC_OK : LC_TEXT, "%2d  %-16s  %s%s",
+                        hop, hip, rtt_buf, reached ? "  [DEST]" : "");
+        } else if (!job->cancel) {
+            job_log_add(job, LC_DIM, "%2d  *                 *  *", hop);
         }
     }
 
     close(sock);
-    if (!s_cancel) {
-        log_add(LC_DIM, "");
-        log_add(reached ? LC_OK : LC_WARN, reached ? "Destination reached." : "Max hops reached without final reply.");
+    if (!job->cancel) {
+        job_log_add(job, LC_DIM, "");
+        job_log_add(job, reached ? LC_OK : LC_WARN, reached ? "Destination reached." : "Max hops reached without final reply.");
     }
 }
 
@@ -843,9 +887,10 @@ static void grab_banner(int sock, char *out, size_t sz)
     out[o] = '\0';
 }
 
-static void run_portscan(const char *target)
+static void run_portscan(const netdiag_job_t *job)
 {
-    if (!target || !target[0]) { log_add(LC_ERR, "No target specified."); return; }
+    const char *target = job->target;
+    if (!target || !target[0]) { job_log_add(job, LC_ERR, "No target specified."); return; }
 
     char host[96] = "";
     uint16_t ports[256];
@@ -865,7 +910,7 @@ static void run_portscan(const char *target)
             ports[port_n++] = (uint16_t)p1;
         }
     } else {
-        snprintf(host, sizeof(host), "%s", target);
+        snprintf(host, sizeof(host), "%.95s", target);
     }
 
     if (port_n == 0) {
@@ -879,19 +924,19 @@ static void run_portscan(const char *target)
 
     struct in_addr dst = {0};
     char ip_str[20] = "";
-    log_add(LC_MUTED, "Resolving %s...", host);
+    job_log_add(job, LC_MUTED, "Resolving %s...", host);
     if (!resolve_ipv4(host, &dst, ip_str, sizeof(ip_str))) {
-        log_add(LC_ERR, "Cannot resolve host: %s", host);
+        job_log_add(job, LC_ERR, "Cannot resolve host: %s", host);
         return;
     }
 
-    log_add(LC_TEXT, "Scanning %s (%s)  |  %d TCP port(s)", host, ip_str, port_n);
+    job_log_add(job, LC_TEXT, "Scanning %s (%s)  |  %d TCP port(s)", host, ip_str, port_n);
     int64_t t_all = esp_timer_get_time();
     int open_cnt = 0;
 
     /* Parallel non-blocking batches of 8 sockets */
     enum { BATCH = 8 };
-    for (int base = 0; base < port_n && !s_cancel; base += BATCH) {
+    for (int base = 0; base < port_n && !job->cancel; base += BATCH) {
         int bcnt = port_n - base;
         if (bcnt > BATCH) bcnt = BATCH;
 
@@ -919,8 +964,8 @@ static void run_portscan(const char *target)
                 char ban[40] = "";
                 grab_banner(socks[i], ban, sizeof(ban));
                 const char *svc = port_svc_name(ports[base + i]);
-                log_add(LC_OK, "  %-5u/tcp  OPEN   %-9s  0.1 ms%s%s",
-                        (unsigned)ports[base + i], svc, ban[0] ? "  | " : "", ban);
+                job_log_add(job, LC_OK, "  %-5u/tcp  OPEN   %-9s  0.1 ms%s%s",
+                            (unsigned)ports[base + i], svc, ban[0] ? "  | " : "", ban);
                 open_cnt++;
                 close(socks[i]);
                 socks[i] = -1;
@@ -935,7 +980,7 @@ static void run_portscan(const char *target)
         }
 
         int64_t deadline = esp_timer_get_time() + 450000LL;
-        while (!s_cancel) {
+        while (!job->cancel) {
             fd_set wfds;
             FD_ZERO(&wfds);
             int pending = 0;
@@ -966,8 +1011,8 @@ static void run_portscan(const char *target)
                         char ban[40] = "";
                         grab_banner(socks[i], ban, sizeof(ban));
                         const char *svc = port_svc_name(ports[base + i]);
-                        log_add(LC_OK, "  %-5u/tcp  OPEN   %-9s  %.1f ms%s%s",
-                                (unsigned)ports[base + i], svc, ms, ban[0] ? "  | " : "", ban);
+                        job_log_add(job, LC_OK, "  %-5u/tcp  OPEN   %-9s  %.1f ms%s%s",
+                                    (unsigned)ports[base + i], svc, ms, ban[0] ? "  | " : "", ban);
                         open_cnt++;
                     }
                     close(socks[i]);
@@ -983,9 +1028,9 @@ static void run_portscan(const char *target)
     }
 
     float dur = (float)(esp_timer_get_time() - t_all) / 1000000.0f;
-    log_add(LC_DIM, "");
-    log_add(open_cnt > 0 ? LC_TEXT : LC_WARN,
-            "Scan finished: %d open / %d tested in %.2f s", open_cnt, port_n, dur);
+    job_log_add(job, LC_DIM, "");
+    job_log_add(job, open_cnt > 0 ? LC_TEXT : LC_WARN,
+                "Scan finished: %d open / %d tested in %.2f s", open_cnt, port_n, dur);
 }
 
 /* ==================== TOOL 6: HTTP / TLS PROBE ==================== */
@@ -1013,9 +1058,10 @@ static esp_err_t http_probe_ev(esp_http_client_event_t *ev)
     return ESP_OK;
 }
 
-static void run_http_probe(const char *target)
+static void run_http_probe(const netdiag_job_t *job)
 {
-    if (!target || !target[0]) { log_add(LC_ERR, "No URL specified."); return; }
+    const char *target = job->target;
+    if (!target || !target[0]) { job_log_add(job, LC_ERR, "No URL specified."); return; }
 
     char url[160];
     if (strncasecmp(target, "http://", 7) == 0 || strncasecmp(target, "https://", 8) == 0) {
@@ -1035,18 +1081,18 @@ static void run_http_probe(const char *target)
     }
     host[hl] = '\0';
 
-    log_add(LC_TEXT, "GET %s", url);
+    job_log_add(job, LC_TEXT, "GET %s", url);
 
     int64_t t_dns0 = esp_timer_get_time();
     struct in_addr ip = {0};
     char ip_str[20] = "";
     if (!resolve_ipv4(host, &ip, ip_str, sizeof(ip_str))) {
-        log_add(LC_ERR, "DNS resolution failed for %s", host);
+        job_log_add(job, LC_ERR, "DNS resolution failed for %s", host);
         return;
     }
     float dns_ms = (float)(esp_timer_get_time() - t_dns0) / 1000.0f;
-    log_add(LC_MUTED, "Resolved   : %s  (%.1f ms)", ip_str, dns_ms);
-    if (s_cancel) return;
+    job_log_add(job, LC_MUTED, "Resolved   : %s  (%.1f ms)", ip_str, dns_ms);
+    if (job->cancel) return;
 
     http_probe_ctx_t ctx = {0};
     esp_http_client_config_t cfg = {
@@ -1063,14 +1109,14 @@ static void run_http_probe(const char *target)
 
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (!cli) {
-        log_add(LC_ERR, "HTTP client init failed");
+        job_log_add(job, LC_ERR, "HTTP client init failed");
         return;
     }
 
     int64_t t_req0 = esp_timer_get_time();
     esp_err_t err = esp_http_client_open(cli, 0);
     if (err != ESP_OK) {
-        log_add(LC_ERR, "Connect/TLS failed: %s", esp_err_to_name(err));
+        job_log_add(job, LC_ERR, "Connect/TLS failed: %s", esp_err_to_name(err));
         esp_http_client_cleanup(cli);
         return;
     }
@@ -1082,7 +1128,7 @@ static void run_http_probe(const char *target)
     /* Drain small sample (up to 4KB) */
     char tmp[512];
     int read_total = 0;
-    while (!s_cancel && read_total < 4096) {
+    while (!job->cancel && read_total < 4096) {
         int r = esp_http_client_read(cli, tmp, sizeof(tmp));
         if (r <= 0) break;
         read_total += r;
@@ -1093,21 +1139,21 @@ static void run_http_probe(const char *target)
     esp_http_client_cleanup(cli);
 
     log_col_t sc = (status >= 200 && status < 300) ? LC_OK : (status >= 300 && status < 400 ? LC_WARN : LC_ERR);
-    log_add(sc,       "HTTP Status: %d", status);
-    log_add(LC_TEXT,  "Timing     : DNS %.1f ms  |  TTFB %.1f ms  |  Total %.1f ms", dns_ms, ttfb_ms, total_ms);
-    if (ctx.server[0]) log_add(LC_MUTED, "Server     : %s", ctx.server);
-    if (ctx.ctype[0])  log_add(LC_MUTED, "Type       : %s", ctx.ctype);
-    if (clen >= 0)     log_add(LC_MUTED, "Length     : %lld bytes", (long long)clen);
-    else               log_add(LC_MUTED, "Sampled    : %d bytes (chunked)", read_total);
-    if (ctx.loc[0])    log_add(LC_WARN,  "Location   : %s", ctx.loc);
+    job_log_add(job, sc,       "HTTP Status: %d", status);
+    job_log_add(job, LC_TEXT,  "Timing     : DNS %.1f ms  |  TTFB %.1f ms  |  Total %.1f ms", dns_ms, ttfb_ms, total_ms);
+    if (ctx.server[0]) job_log_add(job, LC_MUTED, "Server     : %s", ctx.server);
+    if (ctx.ctype[0])  job_log_add(job, LC_MUTED, "Type       : %s", ctx.ctype);
+    if (clen >= 0)     job_log_add(job, LC_MUTED, "Length     : %lld bytes", (long long)clen);
+    else               job_log_add(job, LC_MUTED, "Sampled    : %d bytes (chunked)", read_total);
+    if (ctx.loc[0])    job_log_add(job, LC_WARN,  "Location   : %s", ctx.loc);
 }
 
 /* ==================== TOOL 7: LAN /24 SWEEP ==================== */
-static void run_lan_scan(void)
+static void run_lan_scan(const netdiag_job_t *job)
 {
     esp_netif_ip_info_t ip = {0};
     if (!get_wifi_net_info(&ip, NULL, NULL) || ip.ip.addr == 0) {
-        log_add(LC_ERR, "Wi-Fi not connected (no local IPv4).");
+        job_log_add(job, LC_ERR, "Wi-Fi not connected (no local IPv4).");
         return;
     }
 
@@ -1118,11 +1164,11 @@ static void run_lan_scan(void)
     struct in_addr base_a = { .s_addr = htonl(net_be) };
     char base_str[20];
     inet_ntop(AF_INET, &base_a, base_str, sizeof(base_str));
-    log_add(LC_TEXT, "LAN ICMP Sweep: %s/24 (.1 - .254)", base_str);
+    job_log_add(job, LC_TEXT, "LAN ICMP Sweep: %s/24 (.1 - .254)", base_str);
 
     int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (sock < 0) {
-        log_add(LC_ERR, "Raw ICMP socket failed (errno=%d)", errno);
+        job_log_add(job, LC_ERR, "Raw ICMP socket failed (errno=%d)", errno);
         return;
     }
 
@@ -1134,14 +1180,14 @@ static void run_lan_scan(void)
     char my_s[20];
     struct in_addr my_a = { .s_addr = ip.ip.addr };
     inet_ntop(AF_INET, &my_a, my_s, sizeof(my_s));
-    log_add(LC_MUTED, "  %-16s   0.0 ms  [SELF]", my_s);
+    job_log_add(job, LC_MUTED, "  %-16s   0.0 ms  [SELF]", my_s);
     found++;
 
     bool seen[256] = {0};
     seen[my_be & 0xFF] = true;
 
     enum { BATCH = 32 };
-    for (int start = 1; start <= 254 && !s_cancel; start += BATCH) {
+    for (int start = 1; start <= 254 && !job->cancel; start += BATCH) {
         int end = start + BATCH - 1;
         if (end > 254) end = 254;
 
@@ -1168,7 +1214,7 @@ static void run_lan_scan(void)
         /* Collect replies for 240ms per batch */
         int64_t deadline = t_batch + 240000LL;
         uint8_t rx[128];
-        while (!s_cancel) {
+        while (!job->cancel) {
             int64_t rem = deadline - esp_timer_get_time();
             if (rem <= 0) break;
             if (rem > 60000LL) rem = 60000LL;
@@ -1198,63 +1244,90 @@ static void run_lan_scan(void)
             char hip[20];
             inet_ntop(AF_INET, &src.sin_addr, hip, sizeof(hip));
             const char *tag = (s_be == gw_be) ? "  [GW]" : "";
-            log_add(LC_OK, "  %-16s  %5.1f ms  ttl=%u%s", hip, rtt, (unsigned)rx[8], tag);
+            job_log_add(job, LC_OK, "  %-16s  %5.1f ms  ttl=%u%s", hip, rtt, (unsigned)rx[8], tag);
             found++;
         }
     }
 
     close(sock);
     float dur = (float)(esp_timer_get_time() - t_all) / 1000000.0f;
-    log_add(LC_DIM, "");
-    log_add(LC_TEXT, "Found %d active host(s) in %.2f s", found, dur);
+    job_log_add(job, LC_DIM, "");
+    job_log_add(job, LC_TEXT, "Found %d active host(s) in %.2f s", found, dur);
 }
 
 /* ==================== WORKER TASK ==================== */
-typedef struct {
-    netdiag_tool_t tool;
-    char           target[128];
-    bool           used_caps;
-} netdiag_job_t;
-
 static void netdiag_worker(void *arg)
 {
     netdiag_job_t *job = (netdiag_job_t *)arg;
-    set_status("RUNNING", LC_WARN);
+    job_set_status(job, "RUNNING", LC_WARN);
 
     switch (job->tool) {
-    case TOOL_INFO:       run_net_info(); break;
-    case TOOL_PING:       run_ping(job->target); break;
-    case TOOL_NSLOOKUP:   run_nslookup(job->target); break;
-    case TOOL_TRACEROUTE: run_traceroute(job->target); break;
-    case TOOL_PORTSCAN:   run_portscan(job->target); break;
-    case TOOL_HTTP:       run_http_probe(job->target); break;
-    case TOOL_LANSCAN:    run_lan_scan(); break;
+    case TOOL_INFO:       run_net_info(job); break;
+    case TOOL_PING:       run_ping(job); break;
+    case TOOL_NSLOOKUP:   run_nslookup(job); break;
+    case TOOL_TRACEROUTE: run_traceroute(job); break;
+    case TOOL_PORTSCAN:   run_portscan(job); break;
+    case TOOL_HTTP:       run_http_probe(job); break;
+    case TOOL_LANSCAN:    run_lan_scan(job); break;
     default: break;
     }
 
-    if (s_cancel) set_status("STOPPED", LC_DIM);
-    else          set_status("DONE", LC_OK);
+    if (s_log_mtx) {
+        xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+        if (s_active_job == job && job->gen == s_active_gen) {
+            snprintf(s_status, sizeof(s_status), "%s", job->cancel ? "STOPPED" : "DONE");
+            s_status_col = job->cancel ? LC_DIM : LC_OK;
+            s_active_job = NULL;
+            s_running    = false;
+            s_log_gen++;
+        }
+        if (s_worker_cnt > 0) s_worker_cnt--;
+        if (s_worker_cnt == 0 && s_root == NULL && s_lines != NULL) {
+            free(s_lines);
+            s_lines  = NULL;
+            s_line_n = 0;
+        }
+        xSemaphoreGive(s_log_mtx);
+    }
 
     bool caps = job->used_caps;
     free(job);
-    s_running = false;
-    if (s_worker_sem) xSemaphoreGive(s_worker_sem);
     if (caps) vTaskDeleteWithCaps(NULL);
     else      vTaskDelete(NULL);
 }
 
-static void stop_worker_async(void)
+static void stop_worker_async(bool show_stopped)
 {
-    if (s_running) {
-        s_cancel = true;
-        set_status("STOPPING", LC_WARN);
+    if (!s_log_mtx) return;
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    s_active_gen++;
+    if (s_active_job) {
+        s_active_job->cancel = true;
+        s_active_job = NULL;
     }
+    bool was_running = s_running;
+    s_running = false;
+    if (was_running && show_stopped) {
+        snprintf(s_status, sizeof(s_status), "STOPPED");
+        s_status_col = LC_DIM;
+        s_log_gen++;
+    }
+    xSemaphoreGive(s_log_mtx);
 }
 
 static void start_current_tool(void)
 {
     if (s_running) {
-        stop_worker_async();
+        stop_worker_async(true);
+        return;
+    }
+    if (!s_log_mtx) return;
+
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    int cur_workers = s_worker_cnt;
+    xSemaphoreGive(s_log_mtx);
+    if (cur_workers >= 3) {
+        ui_shell_toast("Previous probe finishing...");
         return;
     }
 
@@ -1265,20 +1338,37 @@ static void start_current_tool(void)
     job->tool = s_tool;
     snprintf(job->target, sizeof(job->target), "%s", s_targets[s_tool]);
 
-    log_clear();
-    s_cancel  = false;
-    s_running = true;
-    if (s_worker_sem) xSemaphoreTake(s_worker_sem, 0);
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    s_active_gen++;
+    job->gen     = s_active_gen;
+    job->cancel  = false;
+    s_active_job = job;
+    s_running    = true;
+    s_worker_cnt++;
+    s_line_n      = 0;
+    s_scroll      = 0;
+    s_auto_follow = true;
+    snprintf(s_status, sizeof(s_status), "RUNNING");
+    s_status_col = LC_WARN;
+    s_log_gen++;
+    xSemaphoreGive(s_log_mtx);
 
     job->used_caps = true;
     if (xTaskCreatePinnedToCoreWithCaps(netdiag_worker, "g3k_netdiag", 8192, job, 3, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
         job->used_caps = false;
         if (xTaskCreate(netdiag_worker, "g3k_netdiag", 8192, job, 3, NULL) != pdTRUE) {
+            xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+            if (s_active_job == job) {
+                s_active_job = NULL;
+                s_running    = false;
+            }
+            if (s_worker_cnt > 0) s_worker_cnt--;
+            snprintf(s_status, sizeof(s_status), "ERR");
+            s_status_col = LC_ERR;
+            s_log_gen++;
+            xSemaphoreGive(s_log_mtx);
             free(job);
-            s_running = false;
-            if (s_worker_sem) xSemaphoreGive(s_worker_sem);
-            set_status("ERR", LC_ERR);
             log_add(LC_ERR, "Failed to start worker task");
         }
     }
@@ -1464,36 +1554,38 @@ static void select_tool(netdiag_tool_t t, bool auto_run_info)
 {
     if (t >= TOOL_COUNT) return;
     if (s_tool == t && !auto_run_info) return;
-    if (s_running) stop_worker_async();
+    stop_worker_async(false);
     s_editing = false;
     s_tool    = t;
     refresh_tool_sidebar();
+    if (auto_run_info && t == TOOL_INFO) {
+        start_current_tool();
+        refresh_target_bar();
+        update_hints();
+        return;
+    }
+    log_clear();
+    set_status("IDLE", LC_DIM);
+    if (t == TOOL_PORTSCAN) {
+        log_add(LC_MUTED, "Press Enter to scan 20 common TCP ports on %s", s_targets[t]);
+        log_add(LC_DIM,   "Tip: press / to enter host, host:port, or host:start-end");
+    } else if (t == TOOL_NSLOOKUP) {
+        log_add(LC_MUTED, "Press Enter to query DNS (A/AAAA/MX/NS/TXT or IP PTR) for %s", s_targets[t]);
+        log_add(LC_DIM,   "Press / to change domain or IPv4 address");
+    } else if (t == TOOL_HTTP) {
+        log_add(LC_MUTED, "Press Enter to probe %s (DNS / TTFB / Status / Headers)", s_targets[t]);
+        log_add(LC_DIM,   "Press / to change URL");
+    } else if (t == TOOL_LANSCAN) {
+        log_add(LC_MUTED, "Press Enter to run /24 ICMP host discovery on local subnet");
+    } else {
+        log_add(LC_MUTED, "Press Enter to run %s on %s", k_tools[t].name, s_targets[t]);
+        if (k_tools[t].needs_target) {
+            log_add(LC_DIM, "Press / to change target");
+        }
+    }
     refresh_target_bar();
     update_hints();
-    if (auto_run_info && t == TOOL_INFO && !s_running) {
-        start_current_tool();
-    } else if (!s_running) {
-        log_clear();
-        set_status("IDLE", LC_DIM);
-        if (t == TOOL_PORTSCAN) {
-            log_add(LC_MUTED, "Press Enter to scan 20 common TCP ports on %s", s_targets[t]);
-            log_add(LC_DIM,   "Tip: press / to enter host, host:port, or host:start-end");
-        } else if (t == TOOL_NSLOOKUP) {
-            log_add(LC_MUTED, "Press Enter to query DNS (A/AAAA/MX/NS/TXT or IP PTR) for %s", s_targets[t]);
-            log_add(LC_DIM,   "Press / to change domain or IPv4 address");
-        } else if (t == TOOL_HTTP) {
-            log_add(LC_MUTED, "Press Enter to probe %s (DNS / TTFB / Status / Headers)", s_targets[t]);
-            log_add(LC_DIM,   "Press / to change URL");
-        } else if (t == TOOL_LANSCAN) {
-            log_add(LC_MUTED, "Press Enter to run /24 ICMP host discovery on local subnet");
-        } else {
-            log_add(LC_MUTED, "Press Enter to run %s on %s", k_tools[t].name, s_targets[t]);
-            if (k_tools[t].needs_target) {
-                log_add(LC_DIM, "Press / to change target");
-            }
-        }
-        refresh_log_view();
-    }
+    refresh_log_view();
 }
 
 /* ==================== INPUT & EVENTS ==================== */
@@ -1613,7 +1705,7 @@ static bool netdiag_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
     }
     if (lv_key == 'c' || lv_key == 'C') {
         if (s_running) {
-            stop_worker_async();
+            stop_worker_async(true);
             hal_audio_play(HAL_SFX_BACK);
         } else {
             log_clear();
@@ -1646,14 +1738,14 @@ void app_netdiag_create(lv_obj_t *parent)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
 
-    if (!s_log_mtx)    s_log_mtx    = xSemaphoreCreateMutex();
-    if (!s_worker_sem) {
-        s_worker_sem = xSemaphoreCreateBinary();
-        xSemaphoreGive(s_worker_sem);
-    }
-    if (!s_lines) {
-        s_lines = heap_caps_calloc(LOG_MAX_LINES, sizeof(log_line_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_lines) s_lines = calloc(LOG_MAX_LINES, sizeof(log_line_t));
+    if (!s_log_mtx) s_log_mtx = xSemaphoreCreateMutex();
+    if (s_log_mtx) {
+        xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+        if (!s_lines) {
+            s_lines = heap_caps_calloc(LOG_MAX_LINES, sizeof(log_line_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!s_lines) s_lines = calloc(LOG_MAX_LINES, sizeof(log_line_t));
+        }
+        xSemaphoreGive(s_log_mtx);
     }
 
     init_default_targets();
@@ -1816,26 +1908,30 @@ void app_netdiag_destroy(void)
         s_poll_tmr = NULL;
     }
 
-    /* Cancel active worker and wait briefly for clean teardown */
-    if (s_running) {
-        s_cancel = true;
-        if (s_worker_sem) {
-            xSemaphoreTake(s_worker_sem, pdMS_TO_TICKS(1000));
-            if (!s_running) xSemaphoreGive(s_worker_sem);
-        }
-    }
-
     s_editing = false;
-    s_root = s_link_lbl = s_target_bar = s_target_prompt = s_target_lbl = s_status_lbl = NULL;
+    s_link_lbl = s_target_bar = s_target_prompt = s_target_lbl = s_status_lbl = NULL;
     s_log_vp = s_thumb = NULL;
     for (int i = 0; i < TOOL_COUNT; i++) s_tool_rows[i] = s_tool_nums[i] = s_tool_lbls[i] = NULL;
     for (int i = 0; i < LOG_SLOTS; i++)  s_log_lbls[i]  = NULL;
 
-    if (!s_running && s_log_mtx) {
+    /* Non-blocking cancel: invalidate generation immediately so stale workers drop output
+     * and the last exiting worker frees s_lines if still running. */
+    if (s_log_mtx) {
         xSemaphoreTake(s_log_mtx, portMAX_DELAY);
-        free(s_lines);
-        s_lines  = NULL;
-        s_line_n = 0;
+        s_active_gen++;
+        if (s_active_job) {
+            s_active_job->cancel = true;
+            s_active_job = NULL;
+        }
+        s_running = false;
+        s_root    = NULL;
+        if (s_worker_cnt == 0 && s_lines != NULL) {
+            free(s_lines);
+            s_lines  = NULL;
+            s_line_n = 0;
+        }
         xSemaphoreGive(s_log_mtx);
+    } else {
+        s_root = NULL;
     }
 }

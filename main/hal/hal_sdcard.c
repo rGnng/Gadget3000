@@ -1,6 +1,9 @@
 #include "hal/hal_sdcard.h"
 #include "core/sys_state.h"
 #include "core/ssh_key.h"
+#include "core/fonts.h"
+#include "core/theme.h"
+#include "ui/ui_shell.h"
 #include "app_config.h"
 
 #include <stdio.h>
@@ -14,6 +17,7 @@
 #include "bsp/esp-bsp.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 static const char       *TAG          = "hal_sdcard";
@@ -144,8 +148,22 @@ static esp_err_t mount_internal(bool quiet_fail)
 
 esp_err_t hal_sdcard_mount(void)
 {
+    int64_t t0 = esp_timer_get_time();
     esp_err_t err = mount_internal(false);
-    if (err == ESP_OK) s_ever_loaded = true;
+    if (err == ESP_OK) {
+        s_ever_loaded = true;
+        return ESP_OK;
+    }
+    /* Retry once on fast transient errors (<500ms); avoid blocking boot for ~10s on 3.3s ACMD41 timeouts.
+     * Background sdcard_monitor_task() continues retrying every 2.5s and hot-loads SD fonts when ready. */
+    if ((esp_timer_get_time() - t0) < 500000LL) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        err = mount_internal(false);
+        if (err == ESP_OK) {
+            s_ever_loaded = true;
+            return ESP_OK;
+        }
+    }
     return err;
 }
 
@@ -204,6 +222,18 @@ static void sdcard_monitor_task(void *arg)
                 if (!s_ever_loaded) {
                     s_ever_loaded = true;
                     g3k_state_load_sd();
+                }
+                /* If SD fonts were unavailable at boot (late mount / card inserted), load them now */
+                if (!g3k_fonts_has_sd_ttf()) {
+                    g3k_state_lock();
+                    int fd = g3k_state_get()->settings.font_delta;
+                    g3k_state_unlock();
+                    if (bsp_display_lock(1000)) {
+                        g3k_fonts_set_delta(fd);
+                        g3k_theme_set(g3k_theme_get());
+                        ui_shell_refresh_fonts();
+                        bsp_display_unlock();
+                    }
                 }
                 ESP_LOGI(TAG, "SD card auto-remounted");
             }

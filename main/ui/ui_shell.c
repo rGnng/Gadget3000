@@ -1282,6 +1282,7 @@ static void destroy_current_app(void)
     default: break;
     }
 
+    ui_shell_set_status_right("");
     lv_obj_clean(s_content);
     lv_image_cache_drop(NULL);
 }

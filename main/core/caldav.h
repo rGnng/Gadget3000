@@ -9,9 +9,10 @@
 extern "C" {
 #endif
 
-#define G3K_CALDAV_MAX_LISTS   16
-#define G3K_CALDAV_MAX_TASKS   128
-#define G3K_CALDAV_MAX_EVENTS  128
+#define G3K_CALDAV_MAX_LISTS       16
+#define G3K_CALDAV_MAX_TASKS       128   /* Initial capacity; grows dynamically up to HARD_MAX */
+#define G3K_CALDAV_HARD_MAX_TASKS  4096
+#define G3K_CALDAV_MAX_EVENTS      128
 
 typedef struct {
     char href[160];
@@ -25,11 +26,13 @@ typedef struct {
     char    href[224];
     char    uid[96];
     char    recurrence_id[96]; /* Raw RECURRENCE-ID suffix (empty = master VTODO) */
+    char    etag[96];          /* Server ETag for If-Match concurrency control */
     char    summary[128];
     char    description[256];
     char    due[20];       /* "YYYY-MM-DD" or "YYYY-MM-DD HH:MM" or "" */
     uint8_t priority;      /* 0=none, 1..4=high, 5=med, 6..9=low */
     bool    completed;
+    bool    pending;       /* Transient: true while toggle/delete is submitting to server */
 } g3k_caldav_task_t;
 
 typedef struct {
@@ -70,7 +73,9 @@ void   g3k_caldav_get_status(char *out, size_t out_sz);
 uint32_t g3k_caldav_generation(void);
 
 size_t g3k_caldav_get_vtodo_lists(g3k_caldav_list_t *out, size_t max_cnt);
+size_t g3k_caldav_get_task_count(void);
 size_t g3k_caldav_get_tasks(g3k_caldav_task_t *out, size_t max_cnt);
+bool   g3k_caldav_is_task_pending(const char *uid);
 size_t g3k_caldav_get_events(g3k_caldav_event_t *out, size_t max_cnt, int *out_year, int *out_month);
 
 #ifdef __cplusplus

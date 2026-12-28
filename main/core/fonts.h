@@ -30,6 +30,7 @@ int g3k_unicode_cell_width(uint32_t cp);
 
 esp_err_t          g3k_fonts_init(int delta_px);
 esp_err_t          g3k_fonts_set_delta(int delta_px);
+bool               g3k_fonts_has_sd_ttf(void);
 void               g3k_fonts_release_old(void);
 const g3k_fonts_t *g3k_fonts_get(void);
 int                g3k_fonts_get_delta(void);

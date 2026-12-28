@@ -46,8 +46,10 @@ static lv_obj_t   *s_modal_scrim = NULL;
 static lv_obj_t   *s_modal_ta    = NULL;
 
 static g3k_caldav_task_t *s_all_tasks = NULL;
+static size_t             s_all_cap   = 0;
 static size_t             s_all_n     = 0;
-static size_t             s_vis_idx[G3K_CALDAV_MAX_TASKS];
+static size_t            *s_vis_idx   = NULL;
+static size_t             s_vis_cap   = 0;
 static size_t             s_vis_n     = 0;
 static int                s_sel       = 0;
 static int                s_list_top  = 0;
@@ -75,14 +77,24 @@ static void update_hints(void)
 
 static void refresh_snapshot(void)
 {
-    if (!s_all_tasks) {
-        s_all_tasks = heap_caps_calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t),
-                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_all_tasks) s_all_tasks = calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t));
+    size_t need = g3k_caldav_get_task_count();
+    if (need < 16) need = 16;
+    if (need > s_all_cap) {
+        g3k_caldav_task_t *nt = heap_caps_realloc(s_all_tasks, need * sizeof(g3k_caldav_task_t),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!nt) nt = realloc(s_all_tasks, need * sizeof(g3k_caldav_task_t));
+        if (nt) { s_all_tasks = nt; s_all_cap = need; }
     }
-    if (!s_all_tasks) { s_all_n = 0; s_vis_n = 0; return; }
+    if (need > s_vis_cap) {
+        size_t *nv = heap_caps_realloc(s_vis_idx, need * sizeof(size_t),
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!nv) nv = realloc(s_vis_idx, need * sizeof(size_t));
+        if (nv) { s_vis_idx = nv; s_vis_cap = need; }
+    }
+    if (!s_all_tasks || !s_vis_idx) { s_all_n = 0; s_vis_n = 0; return; }
 
-    s_all_n = g3k_caldav_get_tasks(s_all_tasks, G3K_CALDAV_MAX_TASKS);
+    size_t cap = s_all_cap < s_vis_cap ? s_all_cap : s_vis_cap;
+    s_all_n = g3k_caldav_get_tasks(s_all_tasks, cap);
     s_vis_n = 0;
     for (size_t i = 0; i < s_all_n; i++) {
         bool keep = (s_filter == TODO_FILTER_ALL) ||
@@ -101,18 +113,16 @@ static void refresh_snapshot(void)
 
 static const g3k_caldav_task_t *selected_task(void)
 {
-    if (!s_all_tasks || s_vis_n == 0 || s_sel < 0 || (size_t)s_sel >= s_vis_n) return NULL;
+    if (!s_all_tasks || !s_vis_idx || s_vis_n == 0 || s_sel < 0 || (size_t)s_sel >= s_vis_n) return NULL;
     return &s_all_tasks[s_vis_idx[s_sel]];
 }
 
 static void do_toggle_selected(void)
 {
     const g3k_caldav_task_t *t = selected_task();
-    if (!t || !t->uid[0]) return;
+    if (!t || !t->uid[0] || t->pending) return;
     hal_audio_play(HAL_SFX_CONFIRM);
-    if (g3k_caldav_toggle_task_async(t->uid) == ESP_OK) {
-        ui_shell_toast(t->completed ? "Marked active" : "Marked done");
-    } else {
+    if (g3k_caldav_toggle_task_async(t->uid) != ESP_OK) {
         ui_shell_toast("Sync busy...");
     }
 }
@@ -149,7 +159,8 @@ static void render_detail(void)
     lv_label_set_text(s_det_title, t->summary[0] ? t->summary : "(Untitled)");
 
     char meta[160];
-    int pos = snprintf(meta, sizeof(meta), "%s", t->completed ? "DONE" : "ACTIVE");
+    int pos = snprintf(meta, sizeof(meta), "%s",
+                       t->pending ? "SAVING..." : (t->completed ? "DONE" : "ACTIVE"));
     if (t->due[0]) {
         pos += snprintf(meta + pos, sizeof(meta) - (size_t)pos, "  |  Due %s", t->due);
     }
@@ -225,21 +236,22 @@ static void render_all(void)
         lv_obj_remove_flag(s_row_box[i], LV_OBJ_FLAG_HIDDEN);
         const g3k_caldav_task_t *t = &s_all_tasks[s_vis_idx[idx]];
         bool foc = (idx == s_sel);
+        bool dim = t->pending || t->completed;
 
         lv_obj_set_style_bg_color(s_row_box[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
-        lv_obj_set_style_bg_color(s_row_bar[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_SURFACE, 0);
+        lv_obj_set_style_bg_color(s_row_bar[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) : G3K_COL_SURFACE, 0);
         lv_obj_set_style_bg_opa(s_row_bar[i], foc ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
 
-        lv_label_set_text(s_row_chk[i], t->completed ? "[x]" : "[ ]");
+        lv_label_set_text(s_row_chk[i], t->pending ? "[.]" : (t->completed ? "[x]" : "[ ]"));
         lv_obj_set_style_text_color(s_row_chk[i], foc ? G3K_COL_FOCUS_MUTED :
-            (t->completed ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
+            (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
 
         lv_label_set_text(s_row_sum[i], t->summary[0] ? t->summary : "(Untitled)");
         lv_obj_set_style_text_font(s_row_sum[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
-        lv_obj_set_style_text_color(s_row_sum[i], foc ? G3K_COL_FOCUS_FG :
-            (t->completed ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
+        lv_obj_set_style_text_color(s_row_sum[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
+            (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
 
-        lv_label_set_text(s_row_due[i], t->due);
+        lv_label_set_text(s_row_due[i], t->pending ? "..." : t->due);
         lv_obj_set_style_text_color(s_row_due[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
     }
 
@@ -668,6 +680,10 @@ void app_todo_destroy(void)
     memset(s_row_due, 0, sizeof(s_row_due));
     free(s_all_tasks);
     s_all_tasks = NULL;
+    s_all_cap = 0;
     s_all_n = 0;
+    free(s_vis_idx);
+    s_vis_idx = NULL;
+    s_vis_cap = 0;
     s_vis_n = 0;
 }

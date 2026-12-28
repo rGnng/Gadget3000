@@ -448,18 +448,22 @@ static void build_sub_items(g3k_app_id_t app_id)
             snprintf(s_todo_sec_hdr, sizeof(s_todo_sec_hdr), "TODO");
         }
 
-        g3k_caldav_task_t *tasks = heap_caps_calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t),
-                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!tasks) tasks = calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t));
+        size_t tcap = g3k_caldav_get_task_count();
+        g3k_caldav_task_t *tasks = NULL;
+        if (tcap > 0) {
+            tasks = heap_caps_calloc(tcap, sizeof(g3k_caldav_task_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!tasks) tasks = calloc(tcap, sizeof(g3k_caldav_task_t));
+        }
         size_t shown = 0;
         if (tasks) {
-            size_t tcnt = g3k_caldav_get_tasks(tasks, G3K_CALDAV_MAX_TASKS);
+            size_t tcnt = g3k_caldav_get_tasks(tasks, tcap);
             for (size_t i = 0; i < tcnt && shown < 16 && s_sub_count < MAX_SUB_ITEMS - 2; i++) {
                 if (tasks[i].completed) continue;
                 char sc = (shown < 9) ? s_hist_keys[shown] : 0;
                 add_sub(s_todo_sec_hdr, sc,
                         tasks[i].summary[0] ? tasks[i].summary : "(Untitled)",
-                        tasks[i].due, SUB_ACT_TODO_ITEM, (int)i, tasks[i].uid);
+                        tasks[i].pending ? "..." : tasks[i].due,
+                        SUB_ACT_TODO_ITEM, tasks[i].pending ? 1 : 0, tasks[i].uid);
                 shown++;
             }
             free(tasks);
@@ -2414,11 +2418,13 @@ static void render_right_pane(void)
         lv_obj_set_style_text_color(kl, foc ? G3K_COL_FOCUS_MUTED :
             (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
 
+        bool todo_pend = (it->act == SUB_ACT_TODO_ITEM && it->param != 0);
         lv_obj_t *tl = lv_label_create(rl);
         lv_label_set_text(tl, it->label);
         lv_label_set_long_mode(tl, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_font(tl, foc ? f->ui_bold_sm : f->ui_sm, 0);
-        lv_obj_set_style_text_color(tl, foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+        lv_obj_set_style_text_color(tl, foc ? (todo_pend ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
+                                    (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
         lv_obj_set_flex_grow(tl, 1);
 
         lv_obj_t *mr = NULL;
@@ -2426,7 +2432,8 @@ static void render_right_pane(void)
             mr = lv_label_create(row);
             lv_label_set_text(mr, it->right);
             lv_obj_set_style_text_font(mr, f->mono_sm, 0);
-            lv_obj_set_style_text_color(mr, foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+            lv_obj_set_style_text_color(mr, foc ? G3K_COL_FOCUS_MUTED :
+                                        (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
         }
 
         s_sub_rows[i]   = row;
@@ -2453,12 +2460,15 @@ static void update_right_selection(void)
             lv_obj_set_style_text_color(s_sub_keys[i], foc ? G3K_COL_FOCUS_MUTED :
                 (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
         }
+        bool todo_pend = (s_sub_items[i].act == SUB_ACT_TODO_ITEM && s_sub_items[i].param != 0);
         if (s_sub_lbls[i]) {
             lv_obj_set_style_text_font(s_sub_lbls[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
-            lv_obj_set_style_text_color(s_sub_lbls[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+            lv_obj_set_style_text_color(s_sub_lbls[i], foc ? (todo_pend ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
+                                        (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
         }
         if (s_sub_rights[i]) {
-            lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+            lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED :
+                                        (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
         }
     }
     if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
@@ -2716,11 +2726,10 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
                 if (lv_key == LV_KEY_DEL) { open_vid_del_modal(param); return true; }
                 if (lv_key == ' ' || lv_key == 0x05) { open_vid_stream_modal(param); return true; }
             } else if (act == SUB_ACT_TODO_ITEM) {
-                if (lv_key == ' ' && s_sub_items[s_sub_idx].path[0]) {
+                if (lv_key == ' ' && s_sub_items[s_sub_idx].path[0] &&
+                    !g3k_caldav_is_task_pending(s_sub_items[s_sub_idx].path)) {
                     hal_audio_play(HAL_SFX_CONFIRM);
-                    if (g3k_caldav_toggle_task_async(s_sub_items[s_sub_idx].path) == ESP_OK) {
-                        ui_shell_toast("Marked done");
-                    } else {
+                    if (g3k_caldav_toggle_task_async(s_sub_items[s_sub_idx].path) != ESP_OK) {
                         ui_shell_toast("Sync busy...");
                     }
                     return true;

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
@@ -210,10 +211,22 @@ static void url_encode_q(const char *src, char *dst, size_t sz)
     dst[w] = '\0';
 }
 
-static bool parse_open_meteo(const char *json, const char *city, float lat, float lon, weather_data_t *out)
+static bool parse_open_meteo(const char *json, const char *city, float lat, float lon,
+                             bool verify_coords, weather_data_t *out)
 {
     cJSON *root = cJSON_Parse(json);
     if (!cJSON_IsObject(root)) { if (root) cJSON_Delete(root); return false; }
+
+    if (verify_coords) {
+        const cJSON *jlat = cJSON_GetObjectItemCaseSensitive(root, "latitude");
+        const cJSON *jlon = cJSON_GetObjectItemCaseSensitive(root, "longitude");
+        if (!cJSON_IsNumber(jlat) || !cJSON_IsNumber(jlon) ||
+            fabsf((float)jlat->valuedouble - lat) > 0.35f ||
+            fabsf((float)jlon->valuedouble - lon) > 0.35f) {
+            cJSON_Delete(root);
+            return false;
+        }
+    }
 
     memset(out, 0, sizeof(*out));
     snprintf(out->city, sizeof(out->city), "%s", city);
@@ -236,10 +249,17 @@ static bool parse_open_meteo(const char *json, const char *city, float lat, floa
     struct tm tm_now = {0};
     localtime_r(&now, &tm_now);
     snprintf(out->updated, sizeof(out->updated), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-    char cur_hour_prefix[32];
-    snprintf(cur_hour_prefix, sizeof(cur_hour_prefix), "%04u-%02u-%02uT%02u",
-             (unsigned)((tm_now.tm_year + 1900) % 10000), (unsigned)((tm_now.tm_mon + 1) % 100),
-             (unsigned)(tm_now.tm_mday % 100), (unsigned)(tm_now.tm_hour % 100));
+
+    /* Prefer Open-Meteo's current.time (city's local time via timezone=auto) over device clock */
+    char cur_hour_prefix[32] = "";
+    const cJSON *ct = cJSON_IsObject(cur) ? cJSON_GetObjectItemCaseSensitive(cur, "time") : NULL;
+    if (cJSON_IsString(ct) && strlen(ct->valuestring) >= 13) {
+        snprintf(cur_hour_prefix, sizeof(cur_hour_prefix), "%.13s", ct->valuestring);
+    } else {
+        snprintf(cur_hour_prefix, sizeof(cur_hour_prefix), "%04u-%02u-%02uT%02u",
+                 (unsigned)((tm_now.tm_year + 1900) % 10000), (unsigned)((tm_now.tm_mon + 1) % 100),
+                 (unsigned)(tm_now.tm_mday % 100), (unsigned)(tm_now.tm_hour % 100));
+    }
 
     const cJSON *hr = cJSON_GetObjectItemCaseSensitive(root, "hourly");
     if (cJSON_IsObject(hr)) {
@@ -331,11 +351,20 @@ static void load_weather_cache(void)
             lon = g3k_state_get()->settings.weather_lon;
             g3k_state_unlock();
             weather_data_t tmp;
-            if (parse_open_meteo(buf, city, lat, lon, &tmp)) {
+            if (parse_open_meteo(buf, city, lat, lon, true, &tmp)) {
                 xSemaphoreTake(s_mtx, portMAX_DELAY);
                 s_w = tmp;
                 snprintf(s_status, sizeof(s_status), "Cached");
                 s_gen++;
+                xSemaphoreGive(s_mtx);
+            } else {
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                if (s_w.valid && strcmp(s_w.city, city) != 0) {
+                    memset(&s_w, 0, sizeof(s_w));
+                    snprintf(s_w.city, sizeof(s_w.city), "%s", city);
+                    s_w.valid = false;
+                    s_gen++;
+                }
                 xSemaphoreGive(s_mtx);
             }
             free(buf);
@@ -407,6 +436,18 @@ static void weather_worker(void *pv)
                     g3k_state_get()->settings.weather_lon = lon;
                     g3k_state_unlock();
                     g3k_state_save_settings();
+
+                    /* Invalidate previous city's forecast and disk cache before fetching the new city */
+                    if (hal_sdcard_is_mounted()) unlink(WEATHER_CACHE_PATH);
+                    xSemaphoreTake(s_mtx, portMAX_DELAY);
+                    memset(&s_w, 0, sizeof(s_w));
+                    snprintf(s_w.city, sizeof(s_w.city), "%s", city);
+                    s_w.lat = lat;
+                    s_w.lon = lon;
+                    s_w.valid = false;
+                    snprintf(s_status, sizeof(s_status), "Updating...");
+                    s_gen++;
+                    xSemaphoreGive(s_mtx);
                     geo_ok = true;
                 }
             }
@@ -422,6 +463,12 @@ static void weather_worker(void *pv)
     }
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_w.valid && (strcmp(s_w.city, city) != 0 ||
+                      fabsf(s_w.lat - lat) > 0.35f || fabsf(s_w.lon - lon) > 0.35f)) {
+        memset(&s_w, 0, sizeof(s_w));
+        snprintf(s_w.city, sizeof(s_w.city), "%s", city);
+        s_w.valid = false;
+    }
     snprintf(s_status, sizeof(s_status), "Updating...");
     s_gen++;
     xSemaphoreGive(s_mtx);
@@ -439,7 +486,7 @@ static void weather_worker(void *pv)
     char *body = http_get_json(url);
     if (body) {
         weather_data_t tmp;
-        if (parse_open_meteo(body, city, lat, lon, &tmp)) {
+        if (parse_open_meteo(body, city, lat, lon, false, &tmp)) {
             save_weather_cache(body);
             xSemaphoreTake(s_mtx, portMAX_DELAY);
             s_w = tmp;

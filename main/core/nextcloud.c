@@ -41,6 +41,7 @@ typedef struct {
     char      rel[256];
     uint32_t  size;
     int64_t   mtime;
+    bool      seen;
 } nc_cache_entry_t;
 
 typedef struct {
@@ -300,14 +301,38 @@ static bool cache_ensure_cap(nc_sync_ctx_t *ctx, size_t need)
     return true;
 }
 
-static void cache_load(nc_sync_ctx_t *ctx)
+static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
 {
     ctx->count = 0;
-    FILE *f = fopen(NC_SYNC_STATE_FILE, "rb");
-    if (!f) return;
+    if (!dest_url || !dest_url[0]) return false;
 
-    char line[320];
-    while (fgets(line, sizeof(line), f)) {
+    FILE *f = fopen(NC_SYNC_STATE_FILE, "rb");
+    if (!f) return false;
+
+    char *line = nc_alloc(NC_URL_MAX + 64);
+    if (!line) {
+        fclose(f);
+        return false;
+    }
+
+    /* Require matching destination header (#DEST\t<dav_root_url>) so switching
+     * servers, accounts, or remote folders invalidates stale cache entries. */
+    bool dest_ok = false;
+    if (fgets(line, NC_URL_MAX + 64, f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+        if (strncmp(line, "#DEST\t", 6) == 0 && strcmp(line + 6, dest_url) == 0) {
+            dest_ok = true;
+        }
+    }
+    if (!dest_ok) {
+        ESP_LOGI(TAG, "Sync cache destination changed or legacy format; rebuilding index");
+        free(line);
+        fclose(f);
+        return false;
+    }
+
+    while (fgets(line, NC_URL_MAX + 64, f)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
         char *t1 = strchr(line, '\t');
@@ -322,38 +347,78 @@ static void cache_load(nc_sync_ctx_t *ctx)
         nc_cache_entry_t *e = &ctx->items[ctx->count++];
         e->size  = (uint32_t)strtoul(line, NULL, 10);
         e->mtime = (int64_t)strtoll(t1, NULL, 10);
+        e->seen  = false;
         snprintf(e->rel, sizeof(e->rel), "%s", t2);
     }
+    free(line);
     fclose(f);
+    return true;
 }
 
-static void cache_save(const nc_sync_ctx_t *ctx)
+static void cache_save(const nc_sync_ctx_t *ctx, const char *dest_url)
 {
+    if (!dest_url || !dest_url[0]) return;
     char tmp_path[128];
+    char bak_path[128];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", NC_SYNC_STATE_FILE);
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", NC_SYNC_STATE_FILE);
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return;
-    for (size_t i = 0; i < ctx->count; i++) {
-        fprintf(f, "%lu\t%lld\t%s\n",
-                (unsigned long)ctx->items[i].size,
-                (long long)ctx->items[i].mtime,
-                ctx->items[i].rel);
+
+    bool io_err = (fprintf(f, "#DEST\t%s\n", dest_url) < 0);
+    for (size_t i = 0; i < ctx->count && !io_err; i++) {
+        if (fprintf(f, "%lu\t%lld\t%s\n",
+                    (unsigned long)ctx->items[i].size,
+                    (long long)ctx->items[i].mtime,
+                    ctx->items[i].rel) < 0) {
+            io_err = true;
+        }
     }
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
-    unlink(NC_SYNC_STATE_FILE);
-    rename(tmp_path, NC_SYNC_STATE_FILE);
+    if (!io_err && (ferror(f) != 0 || fflush(f) != 0 || fsync(fileno(f)) != 0)) {
+        io_err = true;
+    }
+    if (fclose(f) != 0) io_err = true;
+    if (io_err) {
+        unlink(tmp_path);
+        return;
+    }
+
+    struct stat st;
+    bool had_orig = (stat(NC_SYNC_STATE_FILE, &st) == 0);
+    if (had_orig) {
+        unlink(bak_path);
+        if (rename(NC_SYNC_STATE_FILE, bak_path) != 0) {
+            unlink(tmp_path);
+            return;
+        }
+    }
+    if (rename(tmp_path, NC_SYNC_STATE_FILE) != 0) {
+        if (had_orig) rename(bak_path, NC_SYNC_STATE_FILE);
+        unlink(tmp_path);
+        return;
+    }
+    if (had_orig) unlink(bak_path);
 }
 
-static bool cache_is_unchanged(const nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64_t mt)
+static bool cache_is_unchanged(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64_t mt)
 {
     for (size_t i = 0; i < ctx->count; i++) {
         if (strcmp(ctx->items[i].rel, rel) == 0) {
+            ctx->items[i].seen = true;
             return (ctx->items[i].size == sz && ctx->items[i].mtime == mt);
         }
     }
     return false;
+}
+
+static void cache_mark_seen(nc_sync_ctx_t *ctx, const char *rel)
+{
+    for (size_t i = 0; i < ctx->count; i++) {
+        if (strcmp(ctx->items[i].rel, rel) == 0) {
+            ctx->items[i].seen = true;
+            return;
+        }
+    }
 }
 
 static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64_t mt)
@@ -362,6 +427,7 @@ static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64
         if (strcmp(ctx->items[i].rel, rel) == 0) {
             ctx->items[i].size  = sz;
             ctx->items[i].mtime = mt;
+            ctx->items[i].seen  = true;
             return;
         }
     }
@@ -369,8 +435,25 @@ static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64
         nc_cache_entry_t *e = &ctx->items[ctx->count++];
         e->size  = sz;
         e->mtime = mt;
+        e->seen  = true;
         snprintf(e->rel, sizeof(e->rel), "%s", rel);
     }
+}
+
+static size_t cache_prune_unseen(nc_sync_ctx_t *ctx)
+{
+    size_t write_idx = 0;
+    size_t pruned    = 0;
+    for (size_t i = 0; i < ctx->count; i++) {
+        if (ctx->items[i].seen) {
+            if (write_idx != i) ctx->items[write_idx] = ctx->items[i];
+            write_idx++;
+        } else {
+            pruned++;
+        }
+    }
+    ctx->count = write_idx;
+    return pruned;
 }
 
 static bool ensure_remote_dir(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ctx, const char *rel_dir)
@@ -443,7 +526,7 @@ static bool should_skip_name(const char *name)
     return false;
 }
 
-static bool dir_has_local_changes(const nc_sync_ctx_t *ctx,
+static bool dir_has_local_changes(nc_sync_ctx_t *ctx,
                                   const char *local_dir, const char *rel_dir, int depth)
 {
     if (depth > NC_MAX_DEPTH) return false;
@@ -511,6 +594,7 @@ static void sync_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *c
         } else if (S_ISREG(st.st_mode)) {
             uint32_t fsz = (uint32_t)st.st_size;
             int64_t  fmt = (int64_t)st.st_mtime;
+            cache_mark_seen(ctx, rel);
             if (!force && cache_is_unchanged(ctx, rel, fsz, fmt)) {
                 (*skipped)++;
                 continue;
@@ -568,32 +652,43 @@ static void nc_worker_task(void *arg)
         goto done;
     }
 
-    /* For automatic background sync, check local changes first to avoid idle network/icon flicker */
-    bool had_cache = false;
-    if (job->mode == 3) {
-        if (!sd_ok) goto done;
-        nc_sync_ctx_t pre = {0};
-        cache_load(&pre);
-        had_cache = (pre.count > 0);
-        bool need = dir_has_local_changes(&pre, G3K_DIR_ROOT, "", 0);
-        free(pre.items);
-        if (!need) {
-            if (nc.status != G3K_NC_SYNCED) nc_set_status(G3K_NC_SYNCED, "Up to date");
-            s_err_streak = 0;
-            goto done;
-        }
-    }
-
-    s_net_syncing = true;
-    nc_set_status(G3K_NC_SYNCING, job->mode == 0 ? "Testing..." : "Syncing...");
-
     char *root_url = nc_alloc(NC_URL_MAX);
     if (!root_url) {
         nc_set_status(G3K_NC_ERROR, "Out of memory");
         goto done;
     }
-
     build_dav_url(root_url, NC_URL_MAX, &nc, NULL, true);
+
+    /* For automatic background sync, check local changes first to avoid idle network/icon flicker */
+    bool had_cache = false;
+    if (job->mode == 3) {
+        if (!sd_ok) {
+            free(root_url);
+            goto done;
+        }
+        nc_sync_ctx_t pre = {0};
+        bool dest_matched = cache_load(&pre, root_url);
+        had_cache = (dest_matched && pre.count > 0);
+        bool need = dir_has_local_changes(&pre, G3K_DIR_ROOT, "", 0);
+        if (!need) {
+            /* All existing files were visited: prune deleted files from local index without waking network */
+            size_t pruned = cache_prune_unseen(&pre);
+            if (pruned > 0 || !dest_matched) {
+                cache_save(&pre, root_url);
+                ESP_LOGI(TAG, "Pruned %u deleted entry(s) from sync cache", (unsigned)pruned);
+            }
+            free(pre.items);
+            free(root_url);
+            if (nc.status != G3K_NC_SYNCED) nc_set_status(G3K_NC_SYNCED, "Up to date");
+            s_err_streak = 0;
+            goto done;
+        }
+        free(pre.items);
+    }
+
+    s_net_syncing = true;
+    nc_set_status(G3K_NC_SYNCING, job->mode == 0 ? "Testing..." : "Syncing...");
+
     esp_http_client_handle_t session = nc_session_open(&nc, root_url);
     if (!session) {
         free(root_url);
@@ -621,7 +716,6 @@ static void nc_worker_task(void *arg)
             goto done;
         }
     }
-    free(root_url);
 
     if (job->mode == 0) {
         s_err_streak = 0;
@@ -642,7 +736,7 @@ static void nc_worker_task(void *arg)
             .dirs = nc_alloc(256 * NC_DIR_CACHE_MAX),
         };
         if (ctx.dirs) {
-            cache_load(&ctx);
+            cache_load(&ctx, root_url);
             const char *sl = strrchr(rel, '/');
             if (sl && sl > rel) {
                 char rdir[256];
@@ -657,7 +751,7 @@ static void nc_worker_task(void *arg)
                 struct stat st;
                 if (stat(job->path, &st) == 0) {
                     cache_update(&ctx, rel, (uint32_t)st.st_size, (int64_t)st.st_mtime);
-                    cache_save(&ctx);
+                    cache_save(&ctx, root_url);
                 }
                 s_err_streak = 0;
                 nc_set_status(G3K_NC_SYNCED, "Uploaded");
@@ -673,6 +767,7 @@ static void nc_worker_task(void *arg)
     } else if (job->mode == 1 || job->mode == 3) {
         if (!sd_ok) {
             if (job->mode == 1) nc_set_status(G3K_NC_ERROR, "No SD card");
+            free(root_url);
             esp_http_client_close(session);
             esp_http_client_cleanup(session);
             goto done;
@@ -684,18 +779,20 @@ static void nc_worker_task(void *arg)
         };
         if (!ctx.dirs) {
             nc_set_status(G3K_NC_ERROR, "Out of memory");
+            free(root_url);
             esp_http_client_close(session);
             esp_http_client_cleanup(session);
             goto done;
         }
-        cache_load(&ctx);
+        bool dest_matched = cache_load(&ctx, root_url);
 
         int uploaded = 0, skipped = 0, failed = 0, last_http = 0;
         sync_dir_recursive(&nc, &ctx, G3K_DIR_ROOT, "", force, 0,
                            &uploaded, &skipped, &failed, &last_http);
 
-        if (uploaded > 0 || force) {
-            cache_save(&ctx);
+        size_t pruned = cache_prune_unseen(&ctx);
+        if (uploaded > 0 || pruned > 0 || force || !dest_matched) {
+            cache_save(&ctx, root_url);
         }
         free(ctx.items);
         free(ctx.dirs);
@@ -712,10 +809,11 @@ static void nc_worker_task(void *arg)
             else               snprintf(msg, sizeof(msg), "Synced %d, %d failed", uploaded, failed);
             nc_set_status(G3K_NC_ERROR, msg);
         }
-        ESP_LOGI(TAG, "Sync complete (%s): uploaded=%d skipped=%d failed=%d",
-                 force ? "manual" : "auto", uploaded, skipped, failed);
+        ESP_LOGI(TAG, "Sync complete (%s): uploaded=%d skipped=%d pruned=%u failed=%d",
+                 force ? "manual" : "auto", uploaded, skipped, (unsigned)pruned, failed);
     }
 
+    free(root_url);
     esp_http_client_close(session);
     esp_http_client_cleanup(session);
 

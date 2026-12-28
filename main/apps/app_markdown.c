@@ -48,17 +48,26 @@ static lv_obj_t    *s_table         = NULL;
 static lv_obj_t    *s_cell_ta       = NULL;
 static lv_obj_t    *s_cell_ref      = NULL;
 
-/* Filename modal (Save / Save As / Rename) */
-static lv_obj_t    *s_fn_scrim      = NULL;
-static lv_obj_t    *s_fn_ta         = NULL;
-static bool         s_fn_sel_all    = false;
-static bool         s_fn_save_now   = true;
-static bool         s_fn_exit_after = false;
+typedef enum {
+    UNSAVED_ACT_NONE = 0,
+    UNSAVED_ACT_EXIT,
+    UNSAVED_ACT_NEW,
+    UNSAVED_ACT_OPEN,
+} unsaved_act_t;
 
-/* Unsaved changes exit prompt */
-static lv_obj_t    *s_unsaved_scrim = NULL;
-static lv_obj_t    *s_unsaved_list  = NULL;
-static int          s_unsaved_idx   = 0;
+/* Filename modal (Save / Save As / Rename) */
+static lv_obj_t     *s_fn_scrim      = NULL;
+static lv_obj_t     *s_fn_ta         = NULL;
+static bool          s_fn_sel_all    = false;
+static bool          s_fn_save_now   = true;
+static unsaved_act_t s_fn_after_act  = UNSAVED_ACT_NONE;
+
+/* Unsaved changes confirmation prompt */
+static lv_obj_t     *s_unsaved_scrim = NULL;
+static lv_obj_t     *s_unsaved_list  = NULL;
+static int           s_unsaved_idx   = 0;
+static unsaved_act_t s_unsaved_act   = UNSAVED_ACT_NONE;
+static char          s_pending_open_path[300] = "";
 
 static char  *s_doc_buf        = NULL;
 static size_t s_doc_cap        = 0;
@@ -68,7 +77,7 @@ static char   s_cur_dir[384]   = G3K_DIR_NOTES;
 static char  s_cur_fname[128] = "";
 static char  s_cur_path[520]  = "";
 static bool  s_is_new_file    = true;
-static bool  s_doc_dirty      = true;
+static bool  s_doc_dirty      = false;
 static bool  s_cursor_at_end  = false;
 static bool  s_updating_cell_bar = false;
 
@@ -123,6 +132,7 @@ static bool is_pure_markdown_table(const char *md)
     if (!md || !md[0]) return false;
     uint16_t data_rows = 0;
     bool seen_table = false;
+    bool seen_sep   = false;
     bool seen_blank_after_table = false;
 
     const char *p = md;
@@ -148,7 +158,11 @@ static bool is_pure_markdown_table(const char *md)
         memcpy(line, ls, llen);
         line[llen] = '\0';
         seen_table = true;
-        if (is_separator_row(line)) continue;
+        /* Only the single delimiter row immediately following the header row is a separator */
+        if (data_rows == 1 && !seen_sep && is_separator_row(line)) {
+            seen_sep = true;
+            continue;
+        }
 
         /* Verify cell count & cell lengths fit losslessly */
         uint16_t c = 0;
@@ -181,6 +195,7 @@ static void parse_markdown_to_table(const char *md)
     memset(s_cells, 0, sizeof(char) * MAX_TBL_ROWS * MAX_TBL_COLS * MAX_CELL_LEN);
 
     uint16_t r = 0, max_c = 0;
+    bool seen_sep = false;
     const char *p = md;
     while (*p && r < MAX_TBL_ROWS) {
         const char *nl = strchr(p, '\n');
@@ -192,7 +207,12 @@ static void parse_markdown_to_table(const char *md)
         p = nl ? (nl + 1) : (p + len);
 
         trim_inplace(line);
-        if (line[0] != '|' || is_separator_row(line)) continue;
+        if (line[0] != '|') continue;
+        /* Only skip the single header delimiter row; preserve dash-only data rows */
+        if (r == 1 && !seen_sep && is_separator_row(line)) {
+            seen_sep = true;
+            continue;
+        }
 
         uint16_t c = 0;
         char *cur = line + 1;
@@ -404,7 +424,7 @@ static void update_top_header(void)
 {
     const char *mode_str = (s_mode == MD_MODE_TABLE) ? "Sheet" : "Markdown";
     if (s_is_new_file) {
-        ui_shell_set_top_title(mode_str, "new file*");
+        ui_shell_set_top_title(mode_str, s_doc_dirty ? "new file*" : "new file");
         return;
     }
     char disp[140];
@@ -660,6 +680,19 @@ static bool load_file_path(const char *path)
             ui_shell_toast("Open failed");
             return false;
         }
+        /* Reject UTF-16 / binary files containing BOM or embedded NUL bytes so they
+         * can never be silently truncated at the first NUL byte on Open/Save. */
+        const unsigned char *pu = (const unsigned char *)probe;
+        bool is_utf16_or_nul = (rd >= 2 && ((pu[0] == 0xFF && pu[1] == 0xFE) ||
+                                            (pu[0] == 0xFE && pu[1] == 0xFF))) ||
+                               (memchr(probe, '\0', rd) != NULL);
+        if (is_utf16_or_nul) {
+            free(probe);
+            ESP_LOGW(TAG, "Refused UTF-16/binary file '%s'", path);
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("UTF-16/binary not supported");
+            return false;
+        }
         probe[rd] = '\0';
         probe_len = rd;
         looks_table = is_pure_markdown_table(probe);
@@ -704,7 +737,7 @@ static bool load_file_path(const char *path)
         return true;
     }
 
-    /* Switching from Table mode (or fresh launch): verify readability before rebuilding UI */
+    /* Switching from Table mode (or fresh launch): verify readability & encoding before rebuilding UI */
     if (!probe) {
         FILE *tf = fopen(path, "rb");
         if (!tf) {
@@ -713,7 +746,15 @@ static bool load_file_path(const char *path)
             ui_shell_toast("Open failed");
             return false;
         }
+        unsigned char bom[2] = {0};
+        size_t brd = fread(bom, 1, 2, tf);
         fclose(tf);
+        if (brd == 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF))) {
+            ESP_LOGW(TAG, "Refused UTF-16 file '%s'", path);
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("UTF-16/binary not supported");
+            return false;
+        }
     }
 
     bool had_table_view = (s_mode == MD_MODE_TABLE && s_table != NULL);
@@ -779,7 +820,7 @@ static bool write_current_file(void)
         char stem[48];
         make_default_stem(stem, sizeof(stem));
         snprintf(fname, sizeof(fname), "%s.md", stem);
-    } else {
+    } else if (s_is_new_file) {
         size_t fl = strlen(fname);
         if (fl < 3 || strcasecmp(fname + fl - 3, ".md") != 0) {
             strncat(fname, ".md", sizeof(fname) - fl - 1);
@@ -884,6 +925,25 @@ static bool write_current_file(void)
     return true;
 }
 
+static void do_new(void);
+
+static void exec_deferred_unsaved_act(unsaved_act_t act)
+{
+    if (act == UNSAVED_ACT_EXIT) {
+        ui_shell_set_exit_guard(NULL, NULL);
+        ui_shell_open_app(G3K_APP_LAUNCHER);
+    } else if (act == UNSAVED_ACT_NEW) {
+        do_new();
+    } else if (act == UNSAVED_ACT_OPEN) {
+        char path_copy[300];
+        snprintf(path_copy, sizeof(path_copy), "%s", s_pending_open_path);
+        s_pending_open_path[0] = '\0';
+        if (path_copy[0]) load_file_path(path_copy);
+    } else {
+        restore_editor_focus();
+    }
+}
+
 /* ---------- Filename Modal (Pre-selected YYYYMMDD_NNN + fixed .md) ---------- */
 static void close_fn_dialog(bool restore_focus)
 {
@@ -893,8 +953,8 @@ static void close_fn_dialog(bool restore_focus)
         s_fn_scrim = NULL;
         s_fn_ta    = NULL;
     }
-    s_fn_sel_all    = false;
-    s_fn_exit_after = false;
+    s_fn_sel_all   = false;
+    s_fn_after_act = UNSAVED_ACT_NONE;
     if (restore_focus) {
         restore_editor_focus();
     }
@@ -941,17 +1001,16 @@ static void confirm_fn_dialog(void)
         make_default_stem(stem, sizeof(stem));
     }
 
-    bool save_now   = s_fn_save_now;
-    bool exit_after = s_fn_exit_after;
+    bool          save_now  = s_fn_save_now;
+    unsaved_act_t after_act = s_fn_after_act;
     close_fn_dialog(false);
 
     snprintf(s_cur_fname, sizeof(s_cur_fname), "%s.md", stem);
     snprintf(s_cur_path, sizeof(s_cur_path), "%s/%s", s_cur_dir, s_cur_fname);
 
     if (save_now) {
-        if (write_current_file() && exit_after) {
-            ui_shell_set_exit_guard(NULL, NULL);
-            ui_shell_open_app(G3K_APP_LAUNCHER);
+        if (write_current_file() && after_act != UNSAVED_ACT_NONE) {
+            exec_deferred_unsaved_act(after_act);
             return;
         }
     } else {
@@ -1076,14 +1135,14 @@ static void on_fn_ok_btn(lv_event_t *e)
     confirm_fn_dialog();
 }
 
-static void open_fn_dialog(bool save_now, bool exit_after)
+static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
 {
     close_fn_dialog(false);
     ui_shell_blur_input();
     hal_audio_play(HAL_SFX_MENU);
 
-    s_fn_save_now   = save_now;
-    s_fn_exit_after = exit_after;
+    s_fn_save_now  = save_now;
+    s_fn_after_act = after_act;
 
     char init_stem[128] = {0};
     if (s_is_new_file || !s_cur_fname[0]) {
@@ -1193,14 +1252,29 @@ static void open_fn_dialog(bool save_now, bool exit_after)
 static void do_save(void)
 {
     if (s_is_new_file || !s_cur_fname[0]) {
-        open_fn_dialog(true, false);
+        open_fn_dialog(true, UNSAVED_ACT_NONE);
         return;
     }
     write_current_file();
     restore_editor_focus();
 }
 
-/* ---------- Unsaved Changes Exit Modal ---------- */
+static bool has_unsaved_edits(void)
+{
+    if (s_mode == MD_MODE_TABLE && s_cells && s_cell_ta && s_sel_r < s_rows && s_sel_c < s_cols) {
+        if (strcmp(lv_textarea_get_text(s_cell_ta), s_cells[s_sel_r][s_sel_c]) != 0) {
+            s_doc_dirty = true;
+            update_top_header();
+        }
+    }
+    if (s_mode == MD_MODE_TEXT && s_editor && ui_editor_is_dirty(s_editor)) {
+        s_doc_dirty = true;
+        update_top_header();
+    }
+    return s_doc_dirty;
+}
+
+/* ---------- Unsaved Changes Confirmation Modal ---------- */
 static void close_unsaved_dialog(void)
 {
     if (s_unsaved_scrim) {
@@ -1212,26 +1286,29 @@ static void close_unsaved_dialog(void)
 
 static void run_unsaved_choice(int idx)
 {
+    unsaved_act_t act = s_unsaved_act;
+    s_unsaved_act = UNSAVED_ACT_NONE;
     close_unsaved_dialog();
     if (idx == 0) {
         /* Save */
         if (s_is_new_file || !s_cur_fname[0]) {
-            open_fn_dialog(true, true);
+            open_fn_dialog(true, act);
         } else if (write_current_file()) {
-            ui_shell_set_exit_guard(NULL, NULL);
-            ui_shell_open_app(G3K_APP_LAUNCHER);
+            exec_deferred_unsaved_act(act);
         } else {
+            s_pending_open_path[0] = '\0';
             restore_editor_focus();
         }
     } else if (idx == 1) {
         /* Don't Save */
         s_is_new_file = false;
         s_doc_dirty   = false;
-        ui_shell_set_exit_guard(NULL, NULL);
+        if (s_editor) ui_editor_clear_dirty(s_editor);
         hal_audio_play(HAL_SFX_BACK);
-        ui_shell_open_app(G3K_APP_LAUNCHER);
+        exec_deferred_unsaved_act(act);
     } else {
         /* Cancel */
+        s_pending_open_path[0] = '\0';
         hal_audio_play(HAL_SFX_BACK);
         restore_editor_focus();
     }
@@ -1263,12 +1340,13 @@ static void render_unsaved_rows(void)
     }
 }
 
-static void open_unsaved_dialog(void)
+static void open_unsaved_dialog(unsaved_act_t act)
 {
     close_unsaved_dialog();
     ui_shell_blur_input();
     hal_audio_play(HAL_SFX_MENU);
     s_unsaved_idx = 0;
+    s_unsaved_act = act;
 
     s_unsaved_scrim = lv_obj_create(lv_layer_top());
     lv_obj_set_size(s_unsaved_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
@@ -1317,14 +1395,8 @@ static bool md_exit_guard_cb(void *ctx)
     if (s_fn_scrim || s_unsaved_scrim) {
         return true;
     }
-    if (s_mode == MD_MODE_TABLE && s_cells && s_cell_ta && s_sel_r < s_rows && s_sel_c < s_cols) {
-        if (strcmp(lv_textarea_get_text(s_cell_ta), s_cells[s_sel_r][s_sel_c]) != 0) {
-            s_doc_dirty = true;
-            update_top_header();
-        }
-    }
-    if (s_is_new_file || s_doc_dirty) {
-        open_unsaved_dialog();
+    if (has_unsaved_edits()) {
+        open_unsaved_dialog(UNSAVED_ACT_EXIT);
         return true;
     }
     return false;
@@ -1339,7 +1411,7 @@ static void do_new(void)
     s_cur_fname[0] = '\0';
     s_cur_path[0]  = '\0';
     s_is_new_file  = true;
-    s_doc_dirty    = true;
+    s_doc_dirty    = false;
     if (s_mode == MD_MODE_TABLE) parse_markdown_to_table("");
     render_workspace();
 }
@@ -1351,6 +1423,11 @@ static void ctx_pick_file(void *ud)
     if (!name) return;
     char full[300];
     snprintf(full, sizeof(full), "%s/%s", G3K_DIR_NOTES, name);
+    if (has_unsaved_edits()) {
+        snprintf(s_pending_open_path, sizeof(s_pending_open_path), "%s", full);
+        open_unsaved_dialog(UNSAVED_ACT_OPEN);
+        return;
+    }
     load_file_path(full);
 }
 
@@ -1358,7 +1435,7 @@ static void open_file_picker_ctx(void *ud)
 {
     (void)ud;
     if (!hal_sdcard_is_mounted()) { ui_shell_toast("No SD card"); return; }
-    g3k_ctx_item_t items[12];
+    g3k_ctx_item_t items[12] = {0};
     size_t n = 0;
     DIR *d = opendir(G3K_DIR_NOTES);
     if (d) {
@@ -1370,6 +1447,7 @@ static void open_file_picker_ctx(void *ud)
             items[n].right = "";
             items[n].cb    = ctx_pick_file;
             items[n].user_data = s_open_names[n];
+            items[n].adj_cb = NULL;
             n++;
         }
         closedir(d);
@@ -1394,9 +1472,17 @@ static void ctx_toggle_render(void *ud)
 }
 
 static void ctx_save(void *ud)    { (void)ud; do_save(); }
-static void ctx_save_as(void *ud) { (void)ud; open_fn_dialog(true, false); }
-static void ctx_rename(void *ud)  { (void)ud; open_fn_dialog(false, false); }
-static void ctx_new(void *ud)     { (void)ud; do_new(); }
+static void ctx_save_as(void *ud) { (void)ud; open_fn_dialog(true, UNSAVED_ACT_NONE); }
+static void ctx_rename(void *ud)  { (void)ud; open_fn_dialog(false, UNSAVED_ACT_NONE); }
+static void ctx_new(void *ud)
+{
+    (void)ud;
+    if (has_unsaved_edits()) {
+        open_unsaved_dialog(UNSAVED_ACT_NEW);
+        return;
+    }
+    do_new();
+}
 static void ctx_add_row(void *ud) { (void)ud; if (s_rows < MAX_TBL_ROWS) { s_rows++; mark_dirty(); refresh_table_widget(); } }
 static void ctx_del_row(void *ud) { (void)ud; if (s_rows > 1) { s_rows--; if (s_sel_r >= s_rows) s_sel_r = s_rows - 1; mark_dirty(); refresh_table_widget(); } }
 static void ctx_add_col(void *ud) { (void)ud; if (s_cols < MAX_TBL_COLS) { s_cols++; mark_dirty(); refresh_table_widget(); } }
@@ -1513,7 +1599,7 @@ void app_markdown_create(lv_obj_t *parent, const char *open_path)
         s_cur_fname[0] = '\0';
         s_cur_path[0]  = '\0';
         s_is_new_file  = true;
-        s_doc_dirty    = true;
+        s_doc_dirty    = false;
         if (s_mode == MD_MODE_TABLE) parse_markdown_to_table("");
         render_workspace();
     }
@@ -1525,6 +1611,8 @@ void app_markdown_destroy(void)
 {
     close_fn_dialog(false);
     close_unsaved_dialog();
+    s_unsaved_act = UNSAVED_ACT_NONE;
+    s_pending_open_path[0] = '\0';
     if (s_editor) {
         ui_editor_destroy(s_editor);
         s_editor = NULL;
@@ -1541,7 +1629,7 @@ void app_markdown_destroy(void)
     s_sel_r = 0;
     s_sel_c = 0;
     s_is_new_file   = true;
-    s_doc_dirty     = true;
+    s_doc_dirty     = false;
     s_cursor_at_end = false;
     s_updating_cell_bar = false;
     strcpy(s_cur_dir, G3K_DIR_NOTES);

@@ -135,9 +135,14 @@ static esp_err_t wifi_connect_internal(const char *ssid, const char *password, b
     }
 
     wifi_config_t wcfg = {0};
-    strncpy((char *)wcfg.sta.ssid, ssid, sizeof(wcfg.sta.ssid) - 1);
+    /* IEEE 802.11 SSIDs may be up to 32 raw bytes without NUL terminator in wcfg.sta.ssid[32] */
+    size_t slen = strlen(ssid);
+    if (slen > sizeof(wcfg.sta.ssid)) slen = sizeof(wcfg.sta.ssid);
+    memcpy(wcfg.sta.ssid, ssid, slen);
     if (password) {
-        strncpy((char *)wcfg.sta.password, password, sizeof(wcfg.sta.password) - 1);
+        size_t plen = strlen(password);
+        if (plen > sizeof(wcfg.sta.password)) plen = sizeof(wcfg.sta.password);
+        memcpy(wcfg.sta.password, password, plen);
     }
     wcfg.sta.threshold.authmode = (password && password[0]) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
 

@@ -160,31 +160,42 @@ static bool line_append(ed_line_t *ln, const char *s, size_t len)
     return true;
 }
 
-static bool lines_ensure_cap(ui_editor_t *ed, size_t need)
+static bool lines_vec_ensure_cap(ed_line_t **vec, size_t *cap, size_t need)
 {
-    if (need <= ed->line_cap) return true;
-    size_t ncap = ed->line_cap ? ed->line_cap * 2 : 64;
+    if (need <= *cap) return true;
+    size_t ncap = *cap ? *cap * 2 : 64;
     while (ncap < need) {
         if (ncap > ((size_t)-1) / 2) { ncap = need; break; }
         ncap *= 2;
     }
-    ed_line_t *nl = heap_caps_realloc(ed->lines, ncap * sizeof(ed_line_t),
+    ed_line_t *nl = heap_caps_realloc(*vec, ncap * sizeof(ed_line_t),
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!nl) nl = realloc(ed->lines, ncap * sizeof(ed_line_t));
+    if (!nl) nl = realloc(*vec, ncap * sizeof(ed_line_t));
     if (!nl) return false;
-    memset(nl + ed->line_cap, 0, (ncap - ed->line_cap) * sizeof(ed_line_t));
-    ed->lines = nl;
-    ed->line_cap = ncap;
+    memset(nl + *cap, 0, (ncap - *cap) * sizeof(ed_line_t));
+    *vec = nl;
+    *cap = ncap;
     return true;
+}
+
+static bool lines_ensure_cap(ui_editor_t *ed, size_t need)
+{
+    return lines_vec_ensure_cap(&ed->lines, &ed->line_cap, need);
+}
+
+static void free_line_vec(ed_line_t *vec, size_t cnt)
+{
+    if (!vec) return;
+    for (size_t i = 0; i < cnt; i++) {
+        free(vec[i].buf);
+    }
+    free(vec);
 }
 
 static void free_all_lines(ui_editor_t *ed)
 {
     if (!ed->lines) return;
-    for (size_t i = 0; i < ed->line_cnt; i++) {
-        free(ed->lines[i].buf);
-    }
-    free(ed->lines);
+    free_line_vec(ed->lines, ed->line_cnt);
     ed->lines = NULL;
     ed->line_cnt = 0;
     ed->line_cap = 0;
@@ -653,32 +664,47 @@ static void refresh_from_slot(ui_editor_t *ed, int32_t start_slot)
 }
 
 /* ---------- Editing Operations ---------- */
-static void insert_single_line_bytes(ui_editor_t *ed, const char *s, size_t n)
+static bool insert_single_line_bytes(ui_editor_t *ed, const char *s, size_t n)
 {
-    if (n == 0 || ed->cur_line >= ed->line_cnt) return;
+    if (n == 0) return true;
+    if (ed->cur_line >= ed->line_cnt) return false;
     ed_line_t *ln = &ed->lines[ed->cur_line];
-    if (!line_reserve(ln, ln->len + n)) return;
+    if (!line_reserve(ln, ln->len + n)) {
+        ui_shell_toast("Out of memory");
+        return false;
+    }
     memmove(ln->buf + ed->cur_byte + n, ln->buf + ed->cur_byte, ln->len - ed->cur_byte + 1);
     memcpy(ln->buf + ed->cur_byte, s, n);
     ln->len += n;
     ed->cur_byte += n;
     ed->dirty = true;
+    return true;
 }
 
-static void insert_newline(ui_editor_t *ed)
+static bool insert_newline(ui_editor_t *ed)
 {
-    if (!lines_ensure_cap(ed, ed->line_cnt + 1)) return;
+    if (!ed->lines || ed->cur_line >= ed->line_cnt) return false;
     ed_line_t *cur = &ed->lines[ed->cur_line];
     size_t tail_len = cur->len - ed->cur_byte;
 
-    /* Shift line descriptors down */
+    /* Allocate new line buffer & grow line table BEFORE mutating current line */
+    ed_line_t tmp_nxt = {0};
+    if (!line_set(&tmp_nxt, cur->buf + ed->cur_byte, tail_len)) {
+        free(tmp_nxt.buf);
+        ui_shell_toast("Out of memory");
+        return false;
+    }
+    if (!lines_ensure_cap(ed, ed->line_cnt + 1)) {
+        free(tmp_nxt.buf);
+        ui_shell_toast("Out of memory");
+        return false;
+    }
+
+    cur = &ed->lines[ed->cur_line];
     memmove(&ed->lines[ed->cur_line + 2], &ed->lines[ed->cur_line + 1],
             (ed->line_cnt - ed->cur_line - 1) * sizeof(ed_line_t));
     ed->line_cnt++;
-
-    ed_line_t *nxt = &ed->lines[ed->cur_line + 1];
-    memset(nxt, 0, sizeof(*nxt));
-    line_set(nxt, cur->buf + ed->cur_byte, tail_len);
+    ed->lines[ed->cur_line + 1] = tmp_nxt;
 
     cur->buf[ed->cur_byte] = '\0';
     cur->len = ed->cur_byte;
@@ -688,14 +714,21 @@ static void insert_newline(ui_editor_t *ed)
     ed->scroll_x = 0;
     ed->want_x = 0;
     ed->dirty = true;
+    return true;
 }
 
-static bool delete_selection(ui_editor_t *ed)
+typedef enum {
+    SEL_DEL_NONE = 0,
+    SEL_DEL_DONE = 1,
+    SEL_DEL_OOM  = 2,
+} sel_del_res_t;
+
+static sel_del_res_t delete_selection(ui_editor_t *ed)
 {
     size_t sl, sb, el, eb;
     if (!get_sel_range(ed, &sl, &sb, &el, &eb)) {
         ed->sel_active = false;
-        return false;
+        return SEL_DEL_NONE;
     }
 
     ed_line_t *first = &ed->lines[sl];
@@ -705,11 +738,13 @@ static bool delete_selection(ui_editor_t *ed)
         first->len -= (eb - sb);
     } else {
         size_t tail_len = last->len - eb;
-        if (line_reserve(first, sb + tail_len)) {
-            if (tail_len > 0) memcpy(first->buf + sb, last->buf + eb, tail_len);
-            first->buf[sb + tail_len] = '\0';
-            first->len = sb + tail_len;
+        if (!line_reserve(first, sb + tail_len)) {
+            ui_shell_toast("Out of memory");
+            return SEL_DEL_OOM;
         }
+        if (tail_len > 0) memcpy(first->buf + sb, last->buf + eb, tail_len);
+        first->buf[sb + tail_len] = '\0';
+        first->len = sb + tail_len;
         for (size_t i = sl + 1; i <= el; i++) {
             free(ed->lines[i].buf);
         }
@@ -727,7 +762,7 @@ static bool delete_selection(ui_editor_t *ed)
     ed->last_ime_bytes = 0;
     ed->want_x = measure_prefix_px(ed, &ed->lines[ed->cur_line], ed->cur_byte);
     ensure_cursor_visible(ed);
-    return true;
+    return SEL_DEL_DONE;
 }
 
 static void clipboard_set(const char *txt, size_t len)
@@ -757,7 +792,10 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
                 ed->line_cnt--;
                 if (ed->cur_line >= ed->line_cnt) ed->cur_line = ed->line_cnt - 1;
             } else {
-                line_set(&ed->lines[0], "", 0);
+                if (!line_set(&ed->lines[0], "", 0)) {
+                    ui_shell_toast("Out of memory");
+                    return;
+                }
             }
             ed->cur_byte = 0;
             ed->scroll_x = 0;
@@ -813,7 +851,7 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
     free(buf);
 
     if (cut) {
-        delete_selection(ed);
+        if (delete_selection(ed) == SEL_DEL_OOM) return;
         ui_editor_refresh_all(ed);
         ui_shell_toast("Cut");
     } else {
@@ -823,8 +861,10 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
 
 void ui_editor_insert_utf8(ui_editor_t *ed, const char *utf8)
 {
-    if (!ed || !utf8 || !utf8[0]) return;
-    bool had_sel = delete_selection(ed);
+    if (!ed || !ed->lines || !utf8 || !utf8[0]) return;
+    sel_del_res_t sr = delete_selection(ed);
+    if (sr == SEL_DEL_OOM) return;
+    bool had_sel = (sr == SEL_DEL_DONE);
     bool multi = had_sel || (strchr(utf8, '\n') != NULL);
     const char *p = utf8;
     while (*p) {
@@ -836,9 +876,9 @@ void ui_editor_insert_utf8(ui_editor_t *ed, const char *utf8)
         if (nl > p) {
             size_t seg = (size_t)(nl - p);
             if (seg > 0 && p[seg - 1] == '\r') seg--;
-            insert_single_line_bytes(ed, p, seg);
+            if (!insert_single_line_bytes(ed, p, seg)) break;
         }
-        insert_newline(ed);
+        if (!insert_newline(ed)) break;
         p = nl + 1;
     }
     ed->last_ime_bytes = 0;
@@ -876,7 +916,9 @@ static void do_backspace(ui_editor_t *ed);
 
 static void do_delete_prev_word(ui_editor_t *ed)
 {
-    if (delete_selection(ed)) {
+    sel_del_res_t sr = delete_selection(ed);
+    if (sr == SEL_DEL_OOM) return;
+    if (sr == SEL_DEL_DONE) {
         ui_editor_refresh_all(ed);
         return;
     }
@@ -947,7 +989,9 @@ static void do_delete_prev_word(ui_editor_t *ed)
 
 static void do_backspace(ui_editor_t *ed)
 {
-    if (delete_selection(ed)) {
+    sel_del_res_t sr = delete_selection(ed);
+    if (sr == SEL_DEL_OOM) return;
+    if (sr == SEL_DEL_DONE) {
         ui_editor_refresh_all(ed);
         return;
     }
@@ -973,7 +1017,11 @@ static void do_backspace(ui_editor_t *ed)
     /* Join current line onto end of previous line */
     ed_line_t *prev_ln = &ed->lines[ed->cur_line - 1];
     size_t join_byte = prev_ln->len;
-    if (cur->len > 0 && line_reserve(prev_ln, prev_ln->len + cur->len)) {
+    if (cur->len > 0) {
+        if (!line_reserve(prev_ln, prev_ln->len + cur->len)) {
+            ui_shell_toast("Out of memory");
+            return;
+        }
         memcpy(prev_ln->buf + prev_ln->len, cur->buf, cur->len + 1);
         prev_ln->len += cur->len;
     }
@@ -995,7 +1043,9 @@ static void do_backspace(ui_editor_t *ed)
 
 static void do_delete(ui_editor_t *ed)
 {
-    if (delete_selection(ed)) {
+    sel_del_res_t sr = delete_selection(ed);
+    if (sr == SEL_DEL_OOM) return;
+    if (sr == SEL_DEL_DONE) {
         ui_editor_refresh_all(ed);
         return;
     }
@@ -1013,7 +1063,11 @@ static void do_delete(ui_editor_t *ed)
     if (ed->cur_line + 1 >= ed->line_cnt) return;
 
     ed_line_t *nxt_ln = &ed->lines[ed->cur_line + 1];
-    if (nxt_ln->len > 0 && line_reserve(cur, cur->len + nxt_ln->len)) {
+    if (nxt_ln->len > 0) {
+        if (!line_reserve(cur, cur->len + nxt_ln->len)) {
+            ui_shell_toast("Out of memory");
+            return;
+        }
         memcpy(cur->buf + cur->len, nxt_ln->buf, nxt_ln->len + 1);
         cur->len += nxt_ln->len;
     }
@@ -1255,8 +1309,13 @@ bool ui_editor_handle_key(ui_editor_t *ed, uint32_t lv_key, uint8_t mod, uint8_t
         return true;
     }
     case LV_KEY_ENTER: {
-        bool had_sel = delete_selection(ed);
-        insert_newline(ed);
+        sel_del_res_t sr = delete_selection(ed);
+        if (sr == SEL_DEL_OOM) return true;
+        bool had_sel = (sr == SEL_DEL_DONE);
+        if (!insert_newline(ed)) {
+            if (had_sel) ui_editor_refresh_all(ed);
+            return true;
+        }
         if (ensure_cursor_visible(ed) || had_sel) {
             ui_editor_refresh_all(ed);
         } else {
@@ -1641,7 +1700,10 @@ ui_editor_t *ui_editor_create(lv_obj_t *parent, ui_editor_status_cb_t status_cb,
     lv_obj_add_event_cb(ed->root, on_touch_event, LV_EVENT_PRESSING, ed);
     lv_obj_add_event_cb(ed->root, on_touch_event, LV_EVENT_RELEASED, ed);
 
-    ui_editor_set_text(ed, "");
+    if (!ui_editor_set_text(ed, "")) {
+        ui_editor_destroy(ed);
+        return NULL;
+    }
     return ed;
 }
 
@@ -1665,20 +1727,24 @@ void ui_editor_destroy(ui_editor_t *ed)
 bool ui_editor_set_text(ui_editor_t *ed, const char *utf8)
 {
     if (!ed) return false;
-    free_all_lines(ed);
     if (!utf8) utf8 = "";
 
+    /* Build into temporary line table so OOM leaves existing document untouched */
+    ed_line_t *new_lines = NULL;
+    size_t new_cnt = 0;
+    size_t new_cap = 0;
     bool complete = true;
+
     const char *p = utf8;
     while (1) {
-        if (!lines_ensure_cap(ed, ed->line_cnt + 1)) {
+        if (!lines_vec_ensure_cap(&new_lines, &new_cap, new_cnt + 1)) {
             complete = false;
             break;
         }
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
         if (len > 0 && p[len - 1] == '\r') len--;
-        ed_line_t *ln = &ed->lines[ed->line_cnt++];
+        ed_line_t *ln = &new_lines[new_cnt++];
         memset(ln, 0, sizeof(*ln));
         if (!line_set(ln, p, len)) {
             complete = false;
@@ -1687,12 +1753,15 @@ bool ui_editor_set_text(ui_editor_t *ed, const char *utf8)
         if (!nl) break;
         p = nl + 1;
     }
-    if (ed->line_cnt == 0 && lines_ensure_cap(ed, 1)) {
-        ed_line_t *ln = &ed->lines[ed->line_cnt++];
-        memset(ln, 0, sizeof(*ln));
-        line_set(ln, "", 0);
+    if (!complete || new_cnt == 0) {
+        free_line_vec(new_lines, new_cnt);
+        return false;
     }
 
+    free_all_lines(ed);
+    ed->lines          = new_lines;
+    ed->line_cnt       = new_cnt;
+    ed->line_cap       = new_cap;
     ed->top_line       = 0;
     ed->cur_line       = 0;
     ed->cur_byte       = 0;
@@ -1702,7 +1771,7 @@ bool ui_editor_set_text(ui_editor_t *ed, const char *utf8)
     ed->sel_active     = false;
     ed->last_ime_bytes = 0;
     ui_editor_refresh_all(ed);
-    return complete;
+    return true;
 }
 
 bool ui_editor_load_file(ui_editor_t *ed, const char *path)
@@ -1718,10 +1787,13 @@ bool ui_editor_load_file(ui_editor_t *ed, const char *path)
         return false;
     }
 
-    free_all_lines(ed);
-    bool complete = lines_ensure_cap(ed, 1);
+    /* Stream into temporary line table so OOM or I/O error never corrupts current document */
+    ed_line_t *new_lines = NULL;
+    size_t new_cnt = 0;
+    size_t new_cap = 0;
+    bool complete = lines_vec_ensure_cap(&new_lines, &new_cap, 1);
     if (complete) {
-        ed_line_t *first = &ed->lines[ed->line_cnt++];
+        ed_line_t *first = &new_lines[new_cnt++];
         memset(first, 0, sizeof(*first));
         if (!line_set(first, "", 0)) complete = false;
     }
@@ -1733,7 +1805,7 @@ bool ui_editor_load_file(ui_editor_t *ed, const char *path)
             const char *nl = memchr(chunk + pos, '\n', rd - pos);
             size_t seg = nl ? (size_t)(nl - (chunk + pos)) : (rd - pos);
 
-            ed_line_t *cur = &ed->lines[ed->line_cnt - 1];
+            ed_line_t *cur = &new_lines[new_cnt - 1];
             if (!line_append(cur, chunk + pos, seg)) {
                 complete = false;
                 break;
@@ -1743,11 +1815,11 @@ bool ui_editor_load_file(ui_editor_t *ed, const char *path)
                 if (cur->len > 0 && cur->buf[cur->len - 1] == '\r') {
                     cur->buf[--cur->len] = '\0';
                 }
-                if (!lines_ensure_cap(ed, ed->line_cnt + 1)) {
+                if (!lines_vec_ensure_cap(&new_lines, &new_cap, new_cnt + 1)) {
                     complete = false;
                     break;
                 }
-                ed_line_t *nxt = &ed->lines[ed->line_cnt++];
+                ed_line_t *nxt = &new_lines[new_cnt++];
                 memset(nxt, 0, sizeof(*nxt));
                 if (!line_set(nxt, "", 0)) {
                     complete = false;
@@ -1764,12 +1836,15 @@ bool ui_editor_load_file(ui_editor_t *ed, const char *path)
     free(chunk);
     fclose(fp);
 
-    if (ed->line_cnt == 0 && lines_ensure_cap(ed, 1)) {
-        ed_line_t *ln = &ed->lines[ed->line_cnt++];
-        memset(ln, 0, sizeof(*ln));
-        line_set(ln, "", 0);
+    if (!complete || new_cnt == 0) {
+        free_line_vec(new_lines, new_cnt);
+        return false;
     }
 
+    free_all_lines(ed);
+    ed->lines          = new_lines;
+    ed->line_cnt       = new_cnt;
+    ed->line_cap       = new_cap;
     ed->top_line       = 0;
     ed->cur_line       = 0;
     ed->cur_byte       = 0;
@@ -1779,7 +1854,7 @@ bool ui_editor_load_file(ui_editor_t *ed, const char *path)
     ed->sel_active     = false;
     ed->last_ime_bytes = 0;
     ui_editor_refresh_all(ed);
-    return complete;
+    return true;
 }
 
 static bool write_buf_flush(FILE *fp, const char *buf, size_t len, size_t *total)
@@ -1793,8 +1868,7 @@ static bool write_buf_flush(FILE *fp, const char *buf, size_t len, size_t *total
 bool ui_editor_write_file(const ui_editor_t *ed, FILE *fp, size_t *out_bytes)
 {
     if (out_bytes) *out_bytes = 0;
-    if (!ed || !fp) return false;
-    if (!ed->lines || ed->line_cnt == 0) return true;
+    if (!ed || !fp || !ed->lines || ed->line_cnt == 0) return false;
 
     char *wbuf = heap_caps_malloc(IO_CHUNK_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!wbuf) wbuf = malloc(IO_CHUNK_SZ);
@@ -1805,6 +1879,10 @@ bool ui_editor_write_file(const ui_editor_t *ed, FILE *fp, size_t *out_bytes)
     bool ok = true;
 
     for (size_t i = 0; i < ed->line_cnt && ok; i++) {
+        if (ed->lines[i].len > 0 && !ed->lines[i].buf) {
+            ok = false;
+            break;
+        }
         const char *s = ed->lines[i].buf ? ed->lines[i].buf : "";
         size_t rem = ed->lines[i].len;
         while (rem > 0 && ok) {

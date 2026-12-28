@@ -191,6 +191,19 @@ static void sd_fetch_task(void *pv)
         return;
     }
 
+    /* Ensure parent directories exist on SD card */
+    {
+        char dir[256];
+        snprintf(dir, sizeof(dir), "%s", j->dst);
+        for (char *p = dir + 1; *p; p++) {
+            if (*p == '/') {
+                *p = '\0';
+                mkdir(dir, 0775);
+                *p = '/';
+            }
+        }
+    }
+
     char tmp[280];
     snprintf(tmp, sizeof(tmp), "%.250s.part", j->dst);
     FILE *fp = fopen(tmp, "wb");

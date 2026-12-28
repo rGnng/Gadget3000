@@ -17,8 +17,17 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
   - **Weather**: Open-Meteo current + 24h hourly + 7-day forecast with city search & local cache.
   - **Calendar**: Gregorian month grid with Nextcloud CalDAV (`VEVENT`) agenda.
   - **NetDiag**: Interface/link telemetry, ICMP Ping, RFC 1035 DNS NSLookup (`A`/`AAAA`/`CNAME`/`MX`/`NS`/`TXT`/`PTR`), ICMP Traceroute, parallel TCP Port Scan with banner grab, HTTP/TLS Probe, and `/24` LAN ICMP sweep.
-- **Nextcloud Sync**: Power-aware automatic WebDAV sync for `/sdcard/Gadget3000` (TLS keep-alive session reuse, sleep-paused, exponential backoff, skips `/dict`).
+- **Nextcloud Sync**: Power-aware automatic WebDAV sync for `/sdcard/Gadget3000` (TLS keep-alive session reuse, sleep-paused, exponential backoff, skips `/dict` and `/fonts`).
 - **Peripherals & Power**: USB HID keyboard/mouse, Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding + Air Mouse), auto-dim (monochrome darkened), auto-sleep, and auto turn-off.
+
+## SD Card Fonts
+
+TrueType fonts are loaded once from `/sdcard/fonts/` into PSRAM at boot (with automatic fallback to built-in LVGL Montserrat if missing). Copy the 4 files from `assets/fonts/` to `/sdcard/fonts/`:
+
+- `Inter-Regular.ttf`
+- `Inter-SemiBold.ttf`
+- `JetBrainsMono-Regular.ttf`
+- `NotoSansSC-Subset.ttf`
 
 ## Converting macOS Apple Dictionaries
 

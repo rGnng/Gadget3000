@@ -424,10 +424,12 @@ static bool ensure_remote_dir(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ct
 static bool should_skip_name(const char *name)
 {
     if (!name || !name[0] || name[0] == '.') return true;
-    /* Never upload offline dictionaries, SSH private keys, or atomic temp files to cloud */
-    if (strcasecmp(name, "dict") == 0) return true;
+    /* Never upload offline dictionaries, static fonts, SSH private keys, or atomic temp files */
+    if (strcasecmp(name, "dict") == 0 || strcasecmp(name, "fonts") == 0) return true;
     size_t nlen = strlen(name);
-    if (nlen > 4 && strcasecmp(name + nlen - 4, ".tmp") == 0) {
+    if (nlen > 4 && (strcasecmp(name + nlen - 4, ".tmp") == 0 ||
+                     strcasecmp(name + nlen - 4, ".bak") == 0 ||
+                     strcasecmp(name + nlen - 4, ".ttf") == 0)) {
         return true;
     }
     if (nlen > 8 && strcasecmp(name + nlen - 8, ".g3kdict") == 0) {

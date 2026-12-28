@@ -26,6 +26,7 @@
 #define G3K_DIR_DCIM          "/sdcard/Gadget3000/dcim"
 #define G3K_DIR_LOGS          "/sdcard/Gadget3000/logs"
 #define G3K_DIR_DICT          "/sdcard/Gadget3000/dict"
+#define G3K_DIR_FONTS         "/sdcard/fonts"
 
 #define G3K_MAX_SSH_HOSTS     12
 #define G3K_MAX_STREAMS       12

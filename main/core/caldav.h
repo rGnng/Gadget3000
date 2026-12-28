@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     char    href[224];
     char    uid[96];
+    char    recurrence_id[96]; /* Raw RECURRENCE-ID suffix (empty = master VTODO) */
     char    summary[128];
     char    description[256];
     char    due[20];       /* "YYYY-MM-DD" or "YYYY-MM-DD HH:MM" or "" */

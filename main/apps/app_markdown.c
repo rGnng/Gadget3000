@@ -469,12 +469,9 @@ static void render_workspace(void)
             g3k_state_unlock();
             ui_editor_set_md_render(s_editor, ren);
             if (ezoom != 0) ui_editor_set_zoom(s_editor, ezoom);
-            if (s_stream_open_pending && s_cur_path[0]) {
+            if (s_stream_open_pending) {
+                /* Caller (load_file_path) will populate s_editor atomically */
                 s_stream_open_pending = false;
-                if (!ui_editor_load_file(s_editor, s_cur_path)) {
-                    s_doc_truncated = true;
-                    ui_shell_toast("File truncated (read-only)");
-                }
             } else if (!ui_editor_set_text(s_editor, s_doc_buf ? s_doc_buf : "")) {
                 s_doc_truncated = true;
                 ui_shell_toast("File truncated (read-only)");
@@ -602,19 +599,8 @@ static void make_default_stem(char *out, size_t sz)
     snprintf(out, sz, "%s_999", date_prefix);
 }
 
-static void load_file_path(const char *path)
+static void commit_opened_path(const char *path)
 {
-    if (!path) return;
-    struct stat fst;
-    if (stat(path, &fst) != 0) {
-        ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
-        hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Open failed");
-        return;
-    }
-
-    s_doc_truncated = false;
-    s_stream_open_pending = false;
     snprintf(s_cur_path, sizeof(s_cur_path), "%s", path);
     const char *base = strrchr(path, '/');
     if (base && base > path) {
@@ -626,49 +612,144 @@ static void load_file_path(const char *path)
         strcpy(s_cur_dir, G3K_DIR_NOTES);
     }
     snprintf(s_cur_fname, sizeof(s_cur_fname), "%s", base ? base + 1 : path);
-    s_is_new_file = false;
-    s_doc_dirty   = false;
+    s_is_new_file   = false;
+    s_doc_dirty     = false;
+    s_doc_truncated = false;
+}
 
-    /* Only small files (<= 32 KB) can be a lossless 32x10x63 Sheet table.
-     * Larger Markdown files stream directly in 16 KB chunks without a full-file copy! */
+static bool load_file_path(const char *path)
+{
+    if (!path || !path[0]) return false;
+    struct stat fst;
+    if (stat(path, &fst) != 0 || S_ISDIR(fst.st_mode)) {
+        ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Open failed");
+        return false;
+    }
+
+    /* Probe small files into a temporary buffer BEFORE touching s_cur_path,
+     * s_doc_buf, s_mode, or s_editor so a failed open can NEVER cause Save to
+     * overwrite the wrong file. */
     bool looks_table = false;
+    char *probe = NULL;
+    size_t probe_len = 0;
     if (fst.st_size > 0 && (size_t)fst.st_size <= MAX_TBL_PROBE_SZ) {
         FILE *f = fopen(path, "rb");
         if (!f) {
+            ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
             hal_audio_play(HAL_SFX_ERROR);
             ui_shell_toast("Open failed");
-            return;
+            return false;
         }
         size_t to_read = (size_t)fst.st_size;
-        if (doc_ensure_cap(to_read)) {
-            size_t rd = fread(s_doc_buf, 1, to_read, f);
-            s_doc_buf[rd] = '\0';
-            if (rd < to_read || ferror(f)) {
-                s_doc_truncated = true;
-            } else {
-                looks_table = is_pure_markdown_table(s_doc_buf);
-            }
+        probe = heap_caps_malloc(to_read + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!probe) probe = malloc(to_read + 1);
+        if (!probe) {
+            fclose(f);
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Out of memory");
+            return false;
         }
+        size_t rd = fread(probe, 1, to_read, f);
+        bool rerr = (rd < to_read) || (ferror(f) != 0);
         fclose(f);
+        if (rerr) {
+            free(probe);
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Open failed");
+            return false;
+        }
+        probe[rd] = '\0';
+        probe_len = rd;
+        looks_table = is_pure_markdown_table(probe);
     }
 
     if (looks_table) {
+        if (!doc_ensure_cap(probe_len)) {
+            free(probe);
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Out of memory");
+            return false;
+        }
+        memcpy(s_doc_buf, probe, probe_len + 1);
+        free(probe);
+        commit_opened_path(path);
+        s_stream_open_pending = false;
         s_mode = MD_MODE_TABLE;
         s_cursor_at_end = false;
         parse_markdown_to_table(s_doc_buf);
-    } else {
-        s_mode = MD_MODE_TEXT;
-        s_cursor_at_end = true;
-        /* Stream directly from SD in 16 KB chunks into ui_editor (no hard size/line cap) */
+        render_workspace();
+        return true;
+    }
+
+    /* Text mode: if an editor already exists, load atomically into it first.
+     * On failure, ui_editor preserves the old buffer and s_cur_path stays unchanged. */
+    if (s_mode == MD_MODE_TEXT && s_editor) {
+        bool ok = probe ? ui_editor_set_text(s_editor, probe)
+                        : ui_editor_load_file(s_editor, path);
+        free(probe);
+        if (!ok) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Open failed");
+            return false;
+        }
         free(s_doc_buf);
         s_doc_buf = NULL;
         s_doc_cap = 0;
-        s_stream_open_pending = true;
+        commit_opened_path(path);
+        ui_editor_move_to_end(s_editor);
+        ui_editor_set_focused(s_editor, true);
+        update_top_header();
+        return true;
     }
+
+    /* Switching from Table mode (or fresh launch): verify readability before rebuilding UI */
+    if (!probe) {
+        FILE *tf = fopen(path, "rb");
+        if (!tf) {
+            ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Open failed");
+            return false;
+        }
+        fclose(tf);
+    }
+
+    bool had_table_view = (s_mode == MD_MODE_TABLE && s_table != NULL);
+    md_mode_t prev_mode = s_mode;
+
+    s_mode = MD_MODE_TEXT;
+    s_stream_open_pending = true;
+    s_cursor_at_end = false;
     render_workspace();
-    if (s_doc_truncated) {
-        ui_shell_toast("File truncated (read-only)");
+
+    bool ok = false;
+    if (s_editor) {
+        ok = probe ? ui_editor_set_text(s_editor, probe)
+                   : ui_editor_load_file(s_editor, path);
     }
+    free(probe);
+
+    if (!ok) {
+        if (had_table_view) {
+            /* Restore previous table view & metadata completely untouched */
+            s_mode = prev_mode;
+            render_workspace();
+        }
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Open failed");
+        return false;
+    }
+
+    free(s_doc_buf);
+    s_doc_buf = NULL;
+    s_doc_cap = 0;
+    commit_opened_path(path);
+    ui_editor_move_to_end(s_editor);
+    ui_editor_set_focused(s_editor, true);
+    update_top_header();
+    return true;
 }
 
 static bool write_current_file(void)
@@ -733,15 +814,19 @@ static bool write_current_file(void)
 
     size_t len = 0;
     bool io_err = false;
-    if (s_mode == MD_MODE_TEXT && s_editor) {
-        io_err = !ui_editor_write_file(s_editor, f, &len);
+    if (s_mode == MD_MODE_TEXT) {
+        io_err = !s_editor || !ui_editor_write_file(s_editor, f, &len);
     } else {
-        len = strlen(s_doc_buf ? s_doc_buf : "");
-        size_t wr = (len > 0) ? fwrite(s_doc_buf, 1, len, f) : 0;
-        io_err = (wr != len) || (ferror(f) != 0);
+        if (!s_doc_buf) {
+            io_err = true;
+        } else {
+            len = strlen(s_doc_buf);
+            size_t wr = (len > 0) ? fwrite(s_doc_buf, 1, len, f) : 0;
+            io_err = (wr != len) || (ferror(f) != 0);
+        }
     }
     if (!io_err && fflush(f) != 0) io_err = true;
-    if (!io_err) fsync(fileno(f));
+    if (!io_err && fsync(fileno(f)) != 0) io_err = true;
     if (fclose(f) != 0) io_err = true;
 
     if (io_err) {
@@ -1416,10 +1501,12 @@ void app_markdown_create(lv_obj_t *parent, const char *open_path)
     lv_obj_set_flex_flow(s_workspace, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_workspace, 0, 0);
 
+    bool opened = false;
     if (open_path && open_path[0]) {
         s_next_mode = -1;
-        load_file_path(open_path);
-    } else {
+        opened = load_file_path(open_path);
+    }
+    if (!opened) {
         md_mode_t init_m = (s_next_mode >= 0) ? (md_mode_t)s_next_mode : MD_MODE_TABLE;
         s_next_mode = -1;
         s_mode = init_m;

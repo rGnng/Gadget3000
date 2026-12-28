@@ -423,22 +423,60 @@ static void ics_unfold(char *s)
     *w = '\0';
 }
 
-/* Parse a VTODO ICS string into g3k_caldav_task_t */
+/* Parse a VTODO ICS string into g3k_caldav_task_t.
+ * Scans all VTODO blocks (ignoring nested VALARM) and prefers the master VTODO
+ * (no RECURRENCE-ID), falling back to the first exception VTODO with its exact
+ * RECURRENCE-ID recorded so toggling always patches the exact same component. */
 static bool parse_vtodo_ics(char *ics, const char *href, g3k_caldav_task_t *out)
 {
     memset(out, 0, sizeof(*out));
-    snprintf(out->href, sizeof(out->href), "%s", href ? href : "");
     ics_unfold(ics);
 
+    g3k_caldav_task_t cur = {0};
+    g3k_caldav_task_t first_exc = {0};
+    bool have_exc = false;
     bool in_vtodo = false;
-    bool found    = false;
+    int  alarm_depth = 0;
+
     char *save = NULL;
     for (char *line = strtok_r(ics, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         size_t l = strlen(line);
         while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = '\0';
-        if (strcasecmp(line, "BEGIN:VTODO") == 0) { in_vtodo = true; found = true; continue; }
-        if (strcasecmp(line, "END:VTODO") == 0)   { in_vtodo = false; break; }
-        if (!in_vtodo) continue;
+
+        if (!in_vtodo) {
+            if (strcasecmp(line, "BEGIN:VTODO") == 0) {
+                in_vtodo = true;
+                alarm_depth = 0;
+                memset(&cur, 0, sizeof(cur));
+                snprintf(cur.href, sizeof(cur.href), "%s", href ? href : "");
+            }
+            continue;
+        }
+
+        if (strcasecmp(line, "BEGIN:VALARM") == 0) { alarm_depth++; continue; }
+        if (strcasecmp(line, "END:VALARM") == 0)   { if (alarm_depth > 0) alarm_depth--; continue; }
+        if (alarm_depth > 0) continue;
+
+        if (strcasecmp(line, "END:VTODO") == 0) {
+            in_vtodo = false;
+            if (cur.summary[0] != '\0' || cur.uid[0] != '\0') {
+                if (cur.recurrence_id[0] == '\0') {
+                    *out = cur;
+                    return true;
+                }
+                if (!have_exc) {
+                    first_exc = cur;
+                    have_exc = true;
+                }
+            }
+            continue;
+        }
+
+        if (strncasecmp(line, "RECURRENCE-ID", 13) == 0 &&
+            (line[13] == ':' || line[13] == ';')) {
+            snprintf(cur.recurrence_id, sizeof(cur.recurrence_id), "%s", line + 13);
+            continue;
+        }
 
         char *colon = strchr(line, ':');
         if (!colon) continue;
@@ -449,29 +487,34 @@ static bool parse_vtodo_ics(char *ics, const char *href, g3k_caldav_task_t *out)
         if (semi) *semi = '\0';
 
         if (strcasecmp(line, "UID") == 0) {
-            snprintf(out->uid, sizeof(out->uid), "%s", val);
+            snprintf(cur.uid, sizeof(cur.uid), "%s", val);
         } else if (strcasecmp(line, "SUMMARY") == 0) {
-            ics_unescape(val, out->summary, sizeof(out->summary));
+            ics_unescape(val, cur.summary, sizeof(cur.summary));
         } else if (strcasecmp(line, "DESCRIPTION") == 0) {
-            ics_unescape(val, out->description, sizeof(out->description));
+            ics_unescape(val, cur.description, sizeof(cur.description));
         } else if (strcasecmp(line, "STATUS") == 0) {
-            if (strcasecmp(val, "COMPLETED") == 0) out->completed = true;
+            if (strcasecmp(val, "COMPLETED") == 0) cur.completed = true;
         } else if (strcasecmp(line, "PERCENT-COMPLETE") == 0) {
-            if (atoi(val) >= 100) out->completed = true;
+            if (atoi(val) >= 100) cur.completed = true;
         } else if (strcasecmp(line, "PRIORITY") == 0) {
-            out->priority = (uint8_t)atoi(val);
+            cur.priority = (uint8_t)atoi(val);
         } else if (strcasecmp(line, "DUE") == 0) {
             uint16_t y = 0; uint8_t m = 0, d = 0, hr = 0, mn = 0; bool ad = true;
             if (parse_ics_datetime(val, &y, &m, &d, &hr, &mn, &ad)) {
-                if (ad) snprintf(out->due, sizeof(out->due), "%04u-%02u-%02u",
+                if (ad) snprintf(cur.due, sizeof(cur.due), "%04u-%02u-%02u",
                                  (unsigned)(y % 10000), (unsigned)(m % 100), (unsigned)(d % 100));
-                else    snprintf(out->due, sizeof(out->due), "%04u-%02u-%02u %02u:%02u",
+                else    snprintf(cur.due, sizeof(cur.due), "%04u-%02u-%02u %02u:%02u",
                                  (unsigned)(y % 10000), (unsigned)(m % 100), (unsigned)(d % 100),
                                  (unsigned)(hr % 100), (unsigned)(mn % 100));
             }
         }
     }
-    return found && (out->summary[0] != '\0' || out->uid[0] != '\0');
+
+    if (have_exc) {
+        *out = first_exc;
+        return true;
+    }
+    return false;
 }
 
 /* Parse VEVENT ICS string into g3k_caldav_event_t */
@@ -482,13 +525,19 @@ static bool parse_vevent_ics(char *ics, const char *cal_name, g3k_caldav_event_t
     ics_unfold(ics);
 
     bool in_ev = false, found = false, has_start = false;
+    int alarm_depth = 0;
     char *save = NULL;
     for (char *line = strtok_r(ics, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         size_t l = strlen(line);
         while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = '\0';
-        if (strcasecmp(line, "BEGIN:VEVENT") == 0) { in_ev = true; found = true; continue; }
+        if (!in_ev) {
+            if (strcasecmp(line, "BEGIN:VEVENT") == 0) { in_ev = true; found = true; alarm_depth = 0; }
+            continue;
+        }
+        if (strcasecmp(line, "BEGIN:VALARM") == 0) { alarm_depth++; continue; }
+        if (strcasecmp(line, "END:VALARM") == 0)   { if (alarm_depth > 0) alarm_depth--; continue; }
+        if (alarm_depth > 0) continue;
         if (strcasecmp(line, "END:VEVENT") == 0)   { in_ev = false; break; }
-        if (!in_ev) continue;
 
         char *colon = strchr(line, ':');
         if (!colon) continue;
@@ -569,6 +618,9 @@ static void save_todo_cache(void)
         cJSON *it = cJSON_CreateObject();
         cJSON_AddStringToObject(it, "href", s_tasks[i].href);
         cJSON_AddStringToObject(it, "uid",  s_tasks[i].uid);
+        if (s_tasks[i].recurrence_id[0]) {
+            cJSON_AddStringToObject(it, "rid", s_tasks[i].recurrence_id);
+        }
         cJSON_AddStringToObject(it, "summary", s_tasks[i].summary);
         cJSON_AddStringToObject(it, "desc", s_tasks[i].description);
         cJSON_AddStringToObject(it, "due",  s_tasks[i].due);
@@ -681,12 +733,14 @@ void g3k_caldav_load_cache(void)
                             memset(t, 0, sizeof(*t));
                             const cJSON *jh = cJSON_GetObjectItemCaseSensitive(it, "href");
                             const cJSON *ju = cJSON_GetObjectItemCaseSensitive(it, "uid");
+                            const cJSON *jr = cJSON_GetObjectItemCaseSensitive(it, "rid");
                             const cJSON *js = cJSON_GetObjectItemCaseSensitive(it, "summary");
                             const cJSON *jd = cJSON_GetObjectItemCaseSensitive(it, "desc");
                             const cJSON *jdu = cJSON_GetObjectItemCaseSensitive(it, "due");
                             const cJSON *jp = cJSON_GetObjectItemCaseSensitive(it, "prio");
                             if (cJSON_IsString(jh))  snprintf(t->href, sizeof(t->href), "%s", jh->valuestring);
                             if (cJSON_IsString(ju))  snprintf(t->uid, sizeof(t->uid), "%s", ju->valuestring);
+                            if (cJSON_IsString(jr))  snprintf(t->recurrence_id, sizeof(t->recurrence_id), "%s", jr->valuestring);
                             if (cJSON_IsString(js))  snprintf(t->summary, sizeof(t->summary), "%s", js->valuestring);
                             if (cJSON_IsString(jd))  snprintf(t->description, sizeof(t->description), "%s", jd->valuestring);
                             if (cJSON_IsString(jdu)) snprintf(t->due, sizeof(t->due), "%s", jdu->valuestring);
@@ -945,7 +999,8 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
     }
 
     g3k_caldav_task_t *tmp = ps_calloc(G3K_CALDAV_MAX_TASKS, sizeof(g3k_caldav_task_t));
-    char *ics_buf = ps_calloc(1, 8192);
+    size_t ics_cap = 32768;
+    char *ics_buf = ps_calloc(1, ics_cap);
     if (!tmp || !ics_buf) { free(tmp); free(ics_buf); free(body); return false; }
 
     size_t cnt = 0;
@@ -960,7 +1015,13 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
         if (find_xml_tag_content(rs, re, "href", &hs, &he) && he > hs) {
             xml_unescape(hs, (size_t)(he - hs), thref, sizeof(thref));
         }
-        xml_unescape(ds, (size_t)(de - ds), ics_buf, 8192);
+        size_t need = (size_t)(de - ds) + 1;
+        if (need > ics_cap && need <= CALDAV_HTTP_MAX_RESP) {
+            char *nb = heap_caps_realloc(ics_buf, need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!nb) nb = realloc(ics_buf, need);
+            if (nb) { ics_buf = nb; ics_cap = need; }
+        }
+        xml_unescape(ds, (size_t)(de - ds), ics_buf, ics_cap);
         if (parse_vtodo_ics(ics_buf, thref, &tmp[cnt])) {
             cnt++;
         }
@@ -1084,10 +1145,15 @@ static bool ics_prop_matches(const char *line, size_t len, const char *prop)
     return (line[plen] == ':' || line[plen] == ';');
 }
 
-/* Check whether the VTODO block starting at `block_start` (after BEGIN:VTODO line)
- * carries a top-level RECURRENCE-ID (indicating an override/exception instance). */
-static bool ics_vtodo_has_recurrence_id(const char *block_start)
+/* Extract unfolded top-level UID and RECURRENCE-ID suffix from the VTODO block
+ * starting at `block_start` (immediately after BEGIN:VTODO), ignoring nested VALARM. */
+static void ics_vtodo_extract_ids(const char *block_start,
+                                  char *uid_out, size_t uid_sz,
+                                  char *rid_out, size_t rid_sz)
 {
+    if (uid_out && uid_sz) uid_out[0] = '\0';
+    if (rid_out && rid_sz) rid_out[0] = '\0';
+
     int alarm_depth = 0;
     const char *p = block_start;
     while (*p) {
@@ -1095,50 +1161,77 @@ static bool ics_vtodo_has_recurrence_id(const char *block_start)
         size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
         size_t len = raw_len;
         if (len > 0 && p[len - 1] == '\r') len--;
+        const char *next = nl ? (nl + 1) : (p + raw_len);
 
         if (len == 12 && strncasecmp(p, "BEGIN:VALARM", 12) == 0) {
             alarm_depth++;
-        } else if (len == 10 && strncasecmp(p, "END:VALARM", 10) == 0) {
-            if (alarm_depth > 0) alarm_depth--;
-        } else if (alarm_depth == 0) {
-            if (len == 9 && strncasecmp(p, "END:VTODO", 9) == 0) return false;
-            if (ics_prop_matches(p, len, "RECURRENCE-ID")) return true;
+            p = next;
+            continue;
         }
-        p = nl ? (nl + 1) : (p + raw_len);
-    }
-    return false;
-}
+        if (len == 10 && strncasecmp(p, "END:VALARM", 10) == 0) {
+            if (alarm_depth > 0) alarm_depth--;
+            p = next;
+            continue;
+        }
+        if (alarm_depth > 0) {
+            p = next;
+            continue;
+        }
+        if (len == 9 && strncasecmp(p, "END:VTODO", 9) == 0) {
+            return;
+        }
 
-/* Check whether an iCalendar payload contains a master VTODO (without RECURRENCE-ID). */
-static bool ics_has_master_vtodo(const char *ics)
-{
-    const char *p = ics;
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
-        size_t len = raw_len;
-        if (len > 0 && p[len - 1] == '\r') len--;
+        bool is_uid = ics_prop_matches(p, len, "UID");
+        bool is_rid = !is_uid && ics_prop_matches(p, len, "RECURRENCE-ID");
+        if (is_uid || is_rid) {
+            char unfolded[192];
+            size_t ulen = 0;
+            size_t cp = len < sizeof(unfolded) - 1 ? len : sizeof(unfolded) - 1;
+            memcpy(unfolded, p, cp);
+            ulen = cp;
+            /* Collect any RFC 5545 folded continuation lines */
+            while (*next == ' ' || *next == '\t') {
+                const char *fnl = strchr(next, '\n');
+                size_t fraw = fnl ? (size_t)(fnl - next) : strlen(next);
+                size_t flen = fraw;
+                if (flen > 0 && next[flen - 1] == '\r') flen--;
+                if (flen > 1 && ulen < sizeof(unfolded) - 1) {
+                    size_t take = (flen - 1 < sizeof(unfolded) - 1 - ulen)
+                                  ? (flen - 1) : (sizeof(unfolded) - 1 - ulen);
+                    memcpy(unfolded + ulen, next + 1, take);
+                    ulen += take;
+                }
+                next = fnl ? (fnl + 1) : (next + fraw);
+            }
+            while (ulen > 0 && unfolded[ulen - 1] == ' ') ulen--;
+            unfolded[ulen] = '\0';
 
-        const char *next = nl ? (nl + 1) : (p + raw_len);
-        if (len == 11 && strncasecmp(p, "BEGIN:VTODO", 11) == 0) {
-            if (!ics_vtodo_has_recurrence_id(next)) return true;
+            if (is_uid && uid_out && uid_sz) {
+                const char *colon = strchr(unfolded, ':');
+                if (colon) snprintf(uid_out, uid_sz, "%.*s", (int)(uid_sz - 1), colon + 1);
+            } else if (is_rid && rid_out && rid_sz) {
+                snprintf(rid_out, rid_sz, "%.*s", (int)(rid_sz - 1), unfolded + 13);
+            }
         }
         p = next;
     }
-    return false;
 }
 
 /* Surgically patch STATUS / PERCENT-COMPLETE / COMPLETED / DTSTAMP / LAST-MODIFIED
- * inside the target VTODO (outside VALARM), preserving DUE (with time/TZID), PRIORITY,
- * CATEGORIES, RRULE, VALARM, and leaving RECURRENCE-ID exception VTODOs untouched. */
-static bool patch_vtodo_ics(const char *orig, bool completed, const char *stamp,
+ * inside ONLY the VTODO matching exact (target_uid, target_rec_id) outside VALARM,
+ * preserving DUE (with time/TZID), PRIORITY, CATEGORIES, RRULE, VALARM, and all
+ * other VTODO components (master or exceptions) untouched. */
+static bool patch_vtodo_ics(const char *orig,
+                            const char *target_uid,
+                            const char *target_rec_id,
+                            bool completed, const char *stamp,
                             char *out, size_t out_sz)
 {
+    const char *want_rid = target_rec_id ? target_rec_id : "";
     size_t opos = 0;
     bool in_vtodo   = false;
     bool patch_this = false;
     bool patched    = false;
-    bool prefer_master = ics_has_master_vtodo(orig);
     int  alarm_depth = 0;
     bool skip_folded = false;
 
@@ -1158,9 +1251,17 @@ static bool patch_vtodo_ics(const char *orig, bool completed, const char *stamp,
         skip_folded = false;
 
         if (!in_vtodo && len == 11 && strncasecmp(p, "BEGIN:VTODO", 11) == 0) {
-            in_vtodo   = true;
+            in_vtodo    = true;
             alarm_depth = 0;
-            patch_this = !patched && (!prefer_master || !ics_vtodo_has_recurrence_id(next));
+            if (!patched) {
+                char blk_uid[96], blk_rid[96];
+                ics_vtodo_extract_ids(next, blk_uid, sizeof(blk_uid), blk_rid, sizeof(blk_rid));
+                bool uid_ok = (!target_uid || !target_uid[0] || strcmp(blk_uid, target_uid) == 0);
+                bool rid_ok = (strcmp(blk_rid, want_rid) == 0);
+                patch_this = uid_ok && rid_ok;
+            } else {
+                patch_this = false;
+            }
         } else if (in_vtodo) {
             if (len == 12 && strncasecmp(p, "BEGIN:VALARM", 12) == 0) {
                 alarm_depth++;
@@ -1236,7 +1337,7 @@ static bool toggle_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
 
     char stamp[64];
     format_utc_stamp(stamp, sizeof(stamp));
-    bool ok = patch_vtodo_ics(orig, t->completed, stamp, patched, out_sz);
+    bool ok = patch_vtodo_ics(orig, t->uid, t->recurrence_id, t->completed, stamp, patched, out_sz);
     free(orig);
     if (!ok) {
         ESP_LOGW(TAG, "Failed to patch VTODO %s", t->uid);

@@ -41,6 +41,22 @@ size_t    hal_usb_uvc_get_modes(hal_usb_uvc_mode_t *out, size_t max_count);
 esp_err_t hal_usb_uvc_start(uint16_t width, uint16_t height, uint8_t fps, hal_usb_uvc_frame_cb_t cb, void *ctx);
 void      hal_usb_uvc_stop(void);
 
+/* USB Gamepad snapshot (XInput + Switch Pro + Generic HID, for ELF apps/games) */
+typedef struct {
+    bool     connected;
+    uint16_t vid;
+    uint16_t pid;
+    uint32_t buttons;        /* G3K_PAD_* bitmask */
+    int8_t   lx;             /* -128..127 */
+    int8_t   ly;             /* -128..127 */
+    int      report_rate_hz; /* Measured report rate, or -1 */
+    int      battery_pct;    /* 0..100, or -1 if unknown */
+} hal_usb_gamepad_t;
+
+void      hal_usb_get_gamepad(hal_usb_gamepad_t *out);
+uint32_t  hal_usb_peek_gamepad_buttons(void);
+void      hal_usb_gamepad_set_rumble(uint8_t strength_0_to_8);
+
 #ifdef __cplusplus
 }
 #endif

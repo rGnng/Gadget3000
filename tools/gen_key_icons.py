@@ -28,6 +28,38 @@ def keycap_frame(x: int, w: int, h: int = 22) -> str:
     )
 
 
+def pad_circle_frame(cx: float, cy: float = 11.0, r: float = 9.5) -> str:
+    """Circular console gamepad face button outline."""
+    return (
+        f'  <circle cx="{cx:.2f}" cy="{cy:.2f}" r="{r:.2f}" '
+        f'fill="none" stroke="currentColor" stroke-width="1.45"/>\n'
+    )
+
+
+def pad_bumper_frame(x: int, w: int, h: int = 22) -> str:
+    """Shoulder bumper rounded-top badge outline (L / R / L2 / R2)."""
+    return (
+        f'  <rect x="{x + 0.8:.2f}" y="2.2" width="{w - 1.6:.2f}" height="{h - 4.4:.2f}" '
+        f'rx="5.5" ry="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/>\n'
+    )
+
+
+def pad_pill_frame(x: int, w: int, h: int = 22) -> str:
+    """Capsule pill outline for START / SELECT."""
+    return (
+        f'  <rect x="{x + 0.8:.2f}" y="2.6" width="{w - 1.6:.2f}" height="{h - 5.2:.2f}" '
+        f'rx="8.4" ry="8.4" fill="none" stroke="currentColor" stroke-width="1.35"/>\n'
+    )
+
+
+def dpad_base() -> str:
+    """Crisp 22x22 D-pad cross outline."""
+    return (
+        '  <path d="M8 2 H14 V8 H20 V14 H14 V20 H8 V14 H2 V8 H8 Z" '
+        'fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="miter"/>\n'
+    )
+
+
 def wrap_svg(w: int, h: int, body: str) -> str:
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
@@ -259,6 +291,117 @@ ICONS = [
         '  <path d="M13.5 5.5 L8.5 14.5" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
     ),
+    # ==================== GAMEPAD BUTTON SVG ICONS ====================
+    (
+        "gp_up_down", 22, 22,
+        dpad_base() +
+        # Highlighted Up & Down arms
+        '  <rect x="9.3" y="3.3" width="3.4" height="4.8" fill="currentColor"/>\n'
+        '  <rect x="9.3" y="13.9" width="3.4" height="4.8" fill="currentColor"/>\n'
+        '  <circle cx="11" cy="11" r="1.2" fill="currentColor" opacity="0.45"/>\n'
+    ),
+    (
+        "gp_left_right", 22, 22,
+        dpad_base() +
+        # Highlighted Left & Right arms
+        '  <rect x="3.3" y="9.3" width="4.8" height="3.4" fill="currentColor"/>\n'
+        '  <rect x="13.9" y="9.3" width="4.8" height="3.4" fill="currentColor"/>\n'
+        '  <circle cx="11" cy="11" r="1.2" fill="currentColor" opacity="0.45"/>\n'
+    ),
+    (
+        "gp_dpad", 22, 22,
+        dpad_base() +
+        # All 4 directional arms filled subtly
+        '  <rect x="9.4" y="3.5" width="3.2" height="4.5" fill="currentColor"/>\n'
+        '  <rect x="9.4" y="14.0" width="3.2" height="4.5" fill="currentColor"/>\n'
+        '  <rect x="3.5" y="9.4" width="4.5" height="3.2" fill="currentColor"/>\n'
+        '  <rect x="14.0" y="9.4" width="4.5" height="3.2" fill="currentColor"/>\n'
+        '  <circle cx="11" cy="11" r="1.3" fill="currentColor" opacity="0.45"/>\n'
+    ),
+    (
+        "gp_left", 22, 22,
+        dpad_base() +
+        # Highlighted Left arm only
+        '  <rect x="3.3" y="9.2" width="5.0" height="3.6" fill="currentColor"/>\n'
+        '  <circle cx="11" cy="11" r="1.2" fill="currentColor" opacity="0.45"/>\n'
+    ),
+    (
+        "gp_a", 22, 22,
+        pad_circle_frame(11.0) +
+        # Crisp geometric A inside 22x22 circle
+        '  <path d="M7.6 15.2 L11 6.8 L14.4 15.2 M8.8 12.6 H13.2" '
+        'stroke="currentColor" stroke-width="1.65" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "gp_b", 22, 22,
+        pad_circle_frame(11.0) +
+        # Crisp geometric B inside 22x22 circle
+        '  <path d="M8.3 15 V7 H12.4 C13.7 7 14.3 7.7 14.3 8.9 C14.3 10.1 13.6 10.8 12.2 10.9 H8.3 '
+        'M12.5 10.9 C13.9 11 14.6 11.7 14.6 13 C14.6 14.3 13.8 15 12.4 15 H8.3" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "gp_x", 22, 22,
+        pad_circle_frame(11.0) +
+        # Crisp geometric X inside 22x22 circle
+        '  <path d="M7.8 7.2 L14.2 14.8 M14.2 7.2 L7.8 14.8" '
+        'stroke="currentColor" stroke-width="1.7" stroke-linecap="square"/>\n'
+    ),
+    (
+        "gp_y", 22, 22,
+        pad_circle_frame(11.0) +
+        # Crisp geometric Y inside 22x22 circle
+        '  <path d="M7.6 7 L11 11.4 L14.4 7 M11 11.4 V15.2" '
+        'stroke="currentColor" stroke-width="1.65" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "gp_lr", 46, 22,
+        pad_bumper_frame(0, 22) + pad_bumper_frame(24, 22) +
+        # L inside left bumper (center x=11)
+        '  <path d="M8.5 7 V15 H14" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
+        # R inside right bumper (center x=35)
+        '  <path d="M32.2 15 V7 H36.8 V11 H32.2 M35.2 11 L37.8 15" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "gp_l2r2", 54, 22,
+        pad_bumper_frame(0, 26) + pad_bumper_frame(28, 26) +
+        # L 2 inside left bumper
+        '  <path d="M5.5 7.2 V14.8 H9.5" '
+        'stroke="currentColor" stroke-width="1.45" stroke-linecap="square"/>\n'
+        '  <path d="M13 8.2 C13 7.2 14.2 7.2 16 7.2 C17.5 7.2 18.2 7.9 18.2 9.1 C18.2 10.6 13 13 13 14.8 H18.5" '
+        'stroke="currentColor" stroke-width="1.45" stroke-linecap="square"/>\n'
+        # R 2 inside right bumper
+        '  <path d="M33 14.8 V7.2 H36.8 V10.8 H33 M35.5 10.8 L37.5 14.8" '
+        'stroke="currentColor" stroke-width="1.45" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+        '  <path d="M41.2 8.2 C41.2 7.2 42.4 7.2 44.2 7.2 C45.7 7.2 46.4 7.9 46.4 9.1 C46.4 10.6 41.2 13 41.2 14.8 H46.7" '
+        'stroke="currentColor" stroke-width="1.45" stroke-linecap="square"/>\n'
+    ),
+    (
+        "gp_start", 22, 22,
+        pad_circle_frame(11.0) +
+        # Crisp Heart inside 22x22 circle (8BitDo right Heart / Home / Menu button)
+        '  <path d="M11 16.0 L6.3 11.4 C5.2 10.3 5.2 8.4 6.4 7.3 C7.5 6.3 9.2 6.5 10.3 7.6 L11 8.3 L11.7 7.6 C12.8 6.5 14.5 6.3 15.6 7.3 C16.8 8.4 16.8 10.3 15.7 11.4 Z" '
+        'fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>\n'
+    ),
+    (
+        "gp_select", 52, 22,
+        pad_pill_frame(0, 52) +
+        # Crisp geometric S E L E C T (y=7.5..14.5)
+        '  <path d="M10.8 7.5 H7.2 V11 H10.8 V14.5 H7.2" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <path d="M17.2 7.5 H13.8 V14.5 H17.2 M13.8 11 H16.5" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <path d="M20.2 7.5 V14.5 H23.6" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <path d="M29.8 7.5 H26.4 V14.5 H29.8 M26.4 11 H29.1" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <path d="M36.4 7.5 H32.8 V14.5 H36.4" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <path d="M39.4 7.5 H44.2 M41.8 7.5 V14.5" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+    ),
 ]
 
 
@@ -379,7 +522,9 @@ def main():
         + "\n".join(h_decls)
         + "\n\n"
         "/* Lookup keycap SVG bitmap by canonical hint key string (e.g. \"Up/Down\", \"Enter\", \"C\") */\n"
-        "const lv_image_dsc_t *ui_key_icon_for(const char *key);\n\n"
+        "const lv_image_dsc_t *ui_key_icon_for(const char *key);\n"
+        "/* Mode-aware lookup: returns gamepad button SVG when gamepad_mode=true, else keyboard keycap */\n"
+        "const lv_image_dsc_t *ui_key_icon_for_mode(const char *key, bool gamepad_mode);\n\n"
         "#ifdef __cplusplus\n"
         "}\n"
         "#endif\n",
@@ -420,6 +565,25 @@ def main():
         "    if (strcasecmp(key, \"T\") == 0)             return &g3k_key_icon_t;\n"
         "    if (strcasecmp(key, \"/\") == 0)             return &g3k_key_icon_slash;\n"
         "    return NULL;\n"
+        "}\n\n"
+        "const lv_image_dsc_t *ui_key_icon_for_mode(const char *key, bool gamepad_mode)\n"
+        "{\n"
+        "    if (!key) return NULL;\n"
+        "    if (gamepad_mode) {\n"
+        "        if (strcasecmp(key, \"Up/Down\") == 0)       return &g3k_key_icon_gp_up_down;\n"
+        "        if (strcasecmp(key, \"Left/Right\") == 0)    return &g3k_key_icon_gp_left_right;\n"
+        "        if (strcasecmp(key, \"Arrows\") == 0)        return &g3k_key_icon_gp_dpad;\n"
+        "        if (strcasecmp(key, \"Left\") == 0)          return &g3k_key_icon_gp_left;\n"
+        "        if (strcasecmp(key, \"Enter\") == 0)         return &g3k_key_icon_gp_a;\n"
+        "        if (strcasecmp(key, \"Esc\") == 0)           return &g3k_key_icon_gp_b;\n"
+        "        if (strcasecmp(key, \"Space\") == 0 || strcasecmp(key, \"Space / Enter\") == 0) return &g3k_key_icon_gp_x;\n"
+        "        if (strcasecmp(key, \"Tab\") == 0)           return &g3k_key_icon_gp_y;\n"
+        "        if (strcasecmp(key, \"[/]\") == 0 || strcasecmp(key, \"[ ]\") == 0) return &g3k_key_icon_gp_lr;\n"
+        "        if (strcasecmp(key, \"Ctrl+[/]\") == 0 || strcasecmp(key, \"Ctrl+[]\") == 0) return &g3k_key_icon_gp_l2r2;\n"
+        "        if (strcasecmp(key, \"Alt+Z\") == 0)         return &g3k_key_icon_gp_start;\n"
+        "        if (strcasecmp(key, \"Alt+Q\") == 0)         return &g3k_key_icon_gp_select;\n"
+        "    }\n"
+        "    return ui_key_icon_for(key);\n"
         "}\n",
         encoding="utf-8",
     )

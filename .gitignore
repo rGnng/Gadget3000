@@ -7,3 +7,5 @@ sdkconfig.old
 *.swp
 __pycache__/
 *.pyc
+elf_apps/*/third_party/
+elf_apps/*/build/

@@ -16,6 +16,7 @@
 #include "apps/app_weather.h"
 #include "apps/app_calendar.h"
 #include "apps/app_netdiag.h"
+#include "apps/app_elf.h"
 #include "core/sys_state.h"
 #include "core/fonts.h"
 #include "core/ime.h"
@@ -120,6 +121,9 @@ static g3k_ctx_adj_cb_t s_ctx_adjs[MAX_CTX_ITEMS];
 static void            *s_ctx_uds[MAX_CTX_ITEMS];
 static size_t     s_ctx_count       = 0;
 static int        s_ctx_idx         = 0;
+static void     (*s_ctx_close_cb)(void *) = NULL;
+static void      *s_ctx_close_ctx         = NULL;
+static bool       s_ctx_suppress_close_cb = false;
 
 /* Saved bottom keybar hints while Alt+Z panel is open */
 #define MAX_SAVED_HINTS 8
@@ -128,6 +132,12 @@ static char   s_saved_hint_lbls[MAX_SAVED_HINTS][32];
 static size_t s_saved_hint_cnt = 0;
 static bool   s_has_saved_hints = false;
 static bool   s_in_ctx_hints    = false;
+
+/* Currently rendered bottom keybar hints (for instant keyboard <-> gamepad tooltip switching) */
+static char             s_cur_hint_keys[MAX_SAVED_HINTS][24];
+static char             s_cur_hint_lbls[MAX_SAVED_HINTS][32];
+static size_t           s_cur_hint_cnt        = 0;
+static hal_input_mode_t s_rendered_input_mode = HAL_INPUT_MODE_KEYBOARD;
 
 /* Active app state & keyboard hook */
 static g3k_app_id_t s_cur_app = G3K_APP_LAUNCHER;
@@ -146,6 +156,7 @@ static char s_pending_md_path[256];
 static bool s_pending_has_md = false;
 static bool s_pending_refresh_fonts = false;
 static bool s_pending_refresh_theme = false;
+static volatile bool s_elf_exclusive = false;
 
 static const char *app_title(g3k_app_id_t id)
 {
@@ -163,6 +174,7 @@ static const char *app_title(g3k_app_id_t id)
     case G3K_APP_WEATHER:  return "Weather";
     case G3K_APP_CALENDAR: return "Calendar";
     case G3K_APP_NETDIAG:  return "NetDiag";
+    case G3K_APP_ELF_APPS: return "ELF App";
     case G3K_APP_SETTINGS: return "Settings";
     default:               return "";
     }
@@ -455,7 +467,9 @@ static void run_ctx_item(int idx)
     hal_audio_play(HAL_SFX_CONFIRM);
     g3k_ctx_cb_t cb = s_ctx_cbs[idx];
     void        *ud = s_ctx_uds[idx];
+    if (cb) s_ctx_suppress_close_cb = true;
     ui_shell_close_ctx();
+    s_ctx_suppress_close_cb = false;
     if (cb) cb(ud);
 }
 
@@ -771,13 +785,14 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
         s_ctx_idx   = 0;
     }
 
-    bool is_fs = (s_keybar && lv_obj_has_flag(s_keybar, LV_OBJ_FLAG_HIDDEN));
+    bool is_elf = (s_cur_app == G3K_APP_ELF_APPS);
+    bool is_fs  = is_elf || (s_keybar && lv_obj_has_flag(s_keybar, LV_OBJ_FLAG_HIDDEN));
     s_ctx_scrim = lv_obj_create(lv_layer_top());
     lv_obj_set_size(s_ctx_scrim, G3K_SCREEN_W, is_fs ? G3K_SCREEN_H : G3K_CONTENT_H);
     lv_obj_align(s_ctx_scrim, LV_ALIGN_TOP_LEFT, 0, is_fs ? 0 : G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_ctx_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_ctx_scrim, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_ctx_scrim, LV_OPA_70, 0);
+    lv_obj_set_style_bg_opa(s_ctx_scrim, is_elf ? LV_OPA_TRANSP : LV_OPA_70, 0);
     lv_obj_set_style_border_width(s_ctx_scrim, 0, 0);
     lv_obj_set_style_radius(s_ctx_scrim, 0, 0);
     lv_obj_set_style_pad_all(s_ctx_scrim, 0, 0);
@@ -939,7 +954,18 @@ void ui_shell_close_ctx(void)
             ui_shell_set_hints(rh, s_saved_hint_cnt);
             s_in_ctx_hints = false;
         }
+        if (!s_is_refreshing && !s_ctx_suppress_close_cb && s_ctx_close_cb) {
+            void (*cb)(void *) = s_ctx_close_cb;
+            void *ctx = s_ctx_close_ctx;
+            cb(ctx);
+        }
     }
+}
+
+void ui_shell_set_ctx_close_cb(void (*cb)(void *), void *ctx)
+{
+    s_ctx_close_cb  = cb;
+    s_ctx_close_ctx = ctx;
 }
 
 bool ui_shell_is_ctx_open(void)
@@ -948,18 +974,11 @@ bool ui_shell_is_ctx_open(void)
 }
 
 /* ==================== BOTTOM KEYBAR HINTS ==================== */
-void ui_shell_set_hints(const g3k_hint_t *hints, size_t count)
+static void render_key_hints(const g3k_hint_t *hints, size_t count, hal_input_mode_t mode)
 {
     if (!s_key_hints) return;
-    if (!s_in_ctx_hints && !s_ctx_scrim) {
-        size_t n = count < MAX_SAVED_HINTS ? count : MAX_SAVED_HINTS;
-        for (size_t i = 0; i < n; i++) {
-            snprintf(s_saved_hint_keys[i], sizeof(s_saved_hint_keys[i]), "%s", hints[i].key ? hints[i].key : "");
-            snprintf(s_saved_hint_lbls[i], sizeof(s_saved_hint_lbls[i]), "%s", hints[i].label ? hints[i].label : "");
-        }
-        s_saved_hint_cnt  = n;
-        s_has_saved_hints = true;
-    }
+    s_rendered_input_mode = mode;
+    const bool gp_mode = (mode == HAL_INPUT_MODE_GAMEPAD);
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_clean(s_key_hints);
 
@@ -974,7 +993,7 @@ void ui_shell_set_hints(const g3k_hint_t *hints, size_t count)
         lv_obj_set_flex_align(item, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(item, 7, 0);
 
-        const lv_image_dsc_t *ico = ui_key_icon_for(hints[i].key);
+        const lv_image_dsc_t *ico = ui_key_icon_for_mode(hints[i].key, gp_mode);
         if (ico) {
             lv_obj_t *img = lv_image_create(item);
             lv_image_set_src(img, ico);
@@ -1004,6 +1023,37 @@ void ui_shell_set_hints(const g3k_hint_t *hints, size_t count)
         lv_obj_set_style_text_font(ll, f->ui_xs, 0);
         lv_obj_set_style_text_color(ll, G3K_COL_TEXT_MUTED, 0);
     }
+}
+
+static void sync_hint_input_mode(void)
+{
+    if (!s_key_hints || s_cur_hint_cnt == 0) return;
+    hal_input_mode_t cur = hal_input_get_mode();
+    if (cur == s_rendered_input_mode) return;
+    g3k_hint_t rh[MAX_SAVED_HINTS];
+    for (size_t i = 0; i < s_cur_hint_cnt; i++) {
+        rh[i].key   = s_cur_hint_keys[i];
+        rh[i].label = s_cur_hint_lbls[i];
+    }
+    render_key_hints(rh, s_cur_hint_cnt, cur);
+}
+
+void ui_shell_set_hints(const g3k_hint_t *hints, size_t count)
+{
+    if (!s_key_hints) return;
+    size_t n = count < MAX_SAVED_HINTS ? count : MAX_SAVED_HINTS;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(s_cur_hint_keys[i], sizeof(s_cur_hint_keys[i]), "%s", hints[i].key ? hints[i].key : "");
+        snprintf(s_cur_hint_lbls[i], sizeof(s_cur_hint_lbls[i]), "%s", hints[i].label ? hints[i].label : "");
+    }
+    s_cur_hint_cnt = n;
+    if (!s_in_ctx_hints && !s_ctx_scrim) {
+        memcpy(s_saved_hint_keys, s_cur_hint_keys, sizeof(s_saved_hint_keys));
+        memcpy(s_saved_hint_lbls, s_cur_hint_lbls, sizeof(s_saved_hint_lbls));
+        s_saved_hint_cnt  = n;
+        s_has_saved_hints = true;
+    }
+    render_key_hints(hints, count, hal_input_get_mode());
 }
 
 void ui_shell_set_status_right(const char *text)
@@ -1066,6 +1116,7 @@ void ui_shell_set_fullscreen(bool fullscreen)
 static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
     (void)ctx;
+    sync_hint_input_mode();
     bool ctrl  = (mod & (HAL_MOD_LCTRL  | HAL_MOD_RCTRL))  != 0;
     bool shift = (mod & (HAL_MOD_LSHIFT | HAL_MOD_RSHIFT)) != 0;
     bool alt   = (mod & (HAL_MOD_LALT   | HAL_MOD_RALT))   != 0;
@@ -1253,7 +1304,8 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         s_cur_app != G3K_APP_SSH &&
         s_cur_app != G3K_APP_KVM &&
         s_cur_app != G3K_APP_DICT &&
-        s_cur_app != G3K_APP_CALC) {
+        s_cur_app != G3K_APP_CALC &&
+        s_cur_app != G3K_APP_ELF_APPS) {
         if (s_exit_guard_cb && s_exit_guard_cb(s_exit_guard_ctx)) {
             return true;
         }
@@ -1305,6 +1357,7 @@ static void destroy_current_app(void)
     case G3K_APP_WEATHER:  app_weather_destroy(); break;
     case G3K_APP_CALENDAR: app_calendar_destroy(); break;
     case G3K_APP_NETDIAG:  app_netdiag_destroy(); break;
+    case G3K_APP_ELF_APPS: app_elf_destroy(); break;
     default: break;
     }
 
@@ -1369,6 +1422,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     case G3K_APP_WEATHER:  app_weather_create(s_content); break;
     case G3K_APP_CALENDAR: app_calendar_create(s_content); break;
     case G3K_APP_NETDIAG:  app_netdiag_create(s_content); break;
+    case G3K_APP_ELF_APPS: app_elf_create(s_content, md_path); break;
     default:
         ui_launcher_create(s_content);
         s_cur_app = G3K_APP_LAUNCHER;
@@ -1443,6 +1497,21 @@ void ui_shell_open_markdown_file(const char *filepath)
     s_pending_has_md = (filepath && filepath[0]);
     if (s_pending_has_md) {
         snprintf(s_pending_md_path, sizeof(s_pending_md_path), "%s", filepath);
+    }
+    s_pending_refresh_fonts = false;
+    s_pending_refresh_theme = false;
+    if (!s_nav_pending) {
+        s_nav_pending = true;
+        lv_async_call(nav_async_cb, NULL);
+    }
+}
+
+void ui_shell_open_elf_app(const char *elf_path)
+{
+    s_pending_app = G3K_APP_ELF_APPS;
+    s_pending_has_md = (elf_path && elf_path[0]);
+    if (s_pending_has_md) {
+        snprintf(s_pending_md_path, sizeof(s_pending_md_path), "%s", elf_path);
     }
     s_pending_refresh_fonts = false;
     s_pending_refresh_theme = false;
@@ -1536,6 +1605,7 @@ void ui_shell_invalidate_display(void)
 static void nc_spin_timer_cb(lv_timer_t *t)
 {
     (void)t;
+    if (s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) return;
     if (!s_img_nc) return;
     s_nc_spin_frame = (uint8_t)((s_nc_spin_frame + 1) % G3K_IOS_SPIN_FRAMES);
     lv_image_set_src(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame]);
@@ -1649,6 +1719,13 @@ static void dim_mono_span(uint16_t *px, size_t n, uint32_t dim_mul5)
 
 static void dim_mono_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
+    /* Hard gate: while an ELF app owns the DPI framebuffer, LVGL must NEVER flush
+     * status bar, toasts, overlays, or any other pixels into the DPI buffer. */
+    if (s_elf_exclusive) {
+        lv_display_flush_ready(disp);
+        return;
+    }
+
     bool     is_dim = (hal_power_get_state() == HAL_PWR_DIMMED);
     uint32_t scale5 = hal_power_get_contrast_scale5();
 
@@ -1705,7 +1782,7 @@ static void sync_sleep_overlay(hal_pwr_state_t st)
 
 static void on_pwr_state_changed(hal_pwr_state_t st)
 {
-    if (!s_sleep_overlay) return;
+    if (!s_sleep_overlay || s_elf_exclusive) return;
     if (bsp_display_lock(80)) {
         sync_sleep_overlay(st);
         bsp_display_unlock();
@@ -1759,6 +1836,12 @@ static void sync_sd_missing_state(bool sd_ok, bool force)
 static void status_timer_cb(lv_timer_t *t)
 {
     (void)t;
+
+    /* Never refresh status bar or touch LVGL while an ELF app owns the display */
+    if (s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) {
+        nc_spin_set_active(false);
+        return;
+    }
 
     /* Status bar live update */
     sync_sleep_overlay(hal_power_get_state());
@@ -1888,6 +1971,29 @@ static void status_timer_cb(lv_timer_t *t)
     lv_obj_set_style_text_color(s_lbl_bat, bcol, 0);
 }
 
+void ui_shell_apply_touch_enabled(bool enabled)
+{
+    lv_indev_t *tp = bsp_display_get_input_dev();
+    if (tp) {
+        lv_indev_enable(tp, enabled);
+    }
+}
+
+void ui_shell_set_elf_exclusive(bool active)
+{
+    s_elf_exclusive = active;
+    lv_display_t *disp = lv_display_get_default();
+    lv_timer_t *rt = disp ? lv_display_get_refr_timer(disp) : NULL;
+    if (active) {
+        nc_spin_set_active(false);
+        if (rt) lv_timer_pause(rt);
+    } else {
+        if (rt) lv_timer_resume(rt);
+        status_timer_cb(NULL);
+        ui_shell_invalidate_display();
+    }
+}
+
 /* ==================== TOAST ==================== */
 static void toast_delete_cb(lv_timer_t *t)
 {
@@ -1900,7 +2006,7 @@ static void toast_delete_cb(lv_timer_t *t)
 
 void ui_shell_toast(const char *text)
 {
-    if (!s_root || !text) return;
+    if (!s_root || !text || s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) return;
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_t *t = lv_obj_create(lv_layer_top());
     lv_obj_remove_flag(t, LV_OBJ_FLAG_SCROLLABLE);
@@ -2176,6 +2282,12 @@ void ui_shell_init(void)
     lv_obj_add_event_cb(s_sleep_overlay, on_sleep_overlay_press, LV_EVENT_PRESSED, NULL);
     lv_obj_add_flag(s_sleep_overlay, LV_OBJ_FLAG_HIDDEN);
     if (grp) lv_group_remove_obj(s_sleep_overlay);
+
+    /* Apply persisted touchscreen enable/disable setting */
+    g3k_state_lock();
+    bool touch_en = g3k_state_get()->settings.touch_enabled;
+    g3k_state_unlock();
+    ui_shell_apply_touch_enabled(touch_en);
 
     /* Reset idle timer & wake from DIMMED on any touch/pointer tap */
     lv_indev_t *ind = lv_indev_get_next(NULL);

@@ -1,6 +1,9 @@
 #include "hal/hal_usb.h"
 #include "hal/tusb_uvc_host.h"
+#include "hal/tusb_gamepad_host.h"
 #include "hal/hal_input.h"
+#include "hal/hal_power.h"
+#include "core/g3k_elf_sdk.h"
 #include "core/sys_state.h"
 #include "app_config.h"
 
@@ -24,11 +27,15 @@ static const char *TAG = "hal_usb";
 
 static usb_phy_handle_t s_phy_hdl = NULL;
 
-/* ---------- Register Custom TinyUSB Host Class Drivers (UVC) ---------- */
+/* ---------- Register Custom TinyUSB Host Class Drivers (UVC + Gamepad) ---------- */
+static usbh_class_driver_t s_app_drivers[2];
+
 const usbh_class_driver_t *usbh_app_driver_get_cb(uint8_t *driver_count)
 {
-    *driver_count = 1;
-    return tusb_uvc_host_get_driver();
+    memcpy(&s_app_drivers[0], tusb_uvc_host_get_driver(), sizeof(usbh_class_driver_t));
+    memcpy(&s_app_drivers[1], tusb_gamepad_host_get_driver(), sizeof(usbh_class_driver_t));
+    *driver_count = 2;
+    return s_app_drivers;
 }
 
 /* ---------- HID Tracking (Keyboard, Scanner, Mouse, Gamepad) ---------- */
@@ -56,6 +63,108 @@ typedef struct {
 } hid_slot_t;
 
 static hid_slot_t s_hid_slots[MAX_HID_SLOTS];
+
+/* Live USB HID gamepad snapshot + descriptor layout */
+static portMUX_TYPE         s_pad_mux = portMUX_INITIALIZER_UNLOCKED;
+static hal_usb_gamepad_t    s_pad_state;
+static uint32_t             s_pad_pressed_latch = 0;
+static tusb_hid_gp_layout_t s_hid_gp_layout;
+static bool                 s_hid_gp_has_layout = false;
+static int64_t              s_pad_rate_win_us   = 0;
+static uint32_t             s_pad_rate_cnt      = 0;
+
+void hal_usb_get_gamepad(hal_usb_gamepad_t *out)
+{
+    if (!out) return;
+    if (tusb_gamepad_get_state(out)) {
+        return;
+    }
+    portENTER_CRITICAL(&s_pad_mux);
+    *out = s_pad_state;
+    out->buttons |= s_pad_pressed_latch;
+    s_pad_pressed_latch = 0;
+    portEXIT_CRITICAL(&s_pad_mux);
+}
+
+uint32_t hal_usb_peek_gamepad_buttons(void)
+{
+    uint32_t b = tusb_gamepad_peek_buttons();
+    if (b != 0 || tusb_gamepad_is_connected()) return b;
+    portENTER_CRITICAL(&s_pad_mux);
+    b = s_pad_state.connected ? (s_pad_state.buttons | s_pad_pressed_latch) : 0;
+    portEXIT_CRITICAL(&s_pad_mux);
+    return b;
+}
+
+void hal_usb_gamepad_set_rumble(uint8_t strength_0_to_8)
+{
+    tusb_gamepad_set_rumble(strength_0_to_8);
+}
+
+static void parse_hid_gamepad_report(uint16_t vid, uint16_t pid, const uint8_t *r, uint16_t len)
+{
+    if (!r || len == 0) return;
+    uint32_t btns = 0;
+    int8_t lx = 0, ly = 0;
+    int bat = -1;
+
+    if (s_hid_gp_has_layout) {
+        if (!tusb_gamepad_hid_decode(&s_hid_gp_layout, r, len, &btns, &lx, &ly, &bat)) {
+            return;
+        }
+    } else if (len >= 8) {
+        lx = (int8_t)((int)r[0] - 128);
+        ly = (int8_t)((int)r[1] - 128);
+        uint8_t hat = r[5] & 0x0F;
+        if (hat <= 7) {
+            if (hat == 0 || hat == 1 || hat == 7) btns |= G3K_PAD_UP;
+            if (hat == 1 || hat == 2 || hat == 3) btns |= G3K_PAD_RIGHT;
+            if (hat == 3 || hat == 4 || hat == 5) btns |= G3K_PAD_DOWN;
+            if (hat == 5 || hat == 6 || hat == 7) btns |= G3K_PAD_LEFT;
+        }
+        if (r[5] & 0x10) btns |= G3K_PAD_Y;
+        if (r[5] & 0x20) btns |= G3K_PAD_B;
+        if (r[5] & 0x40) btns |= G3K_PAD_A;
+        if (r[5] & 0x80) btns |= G3K_PAD_X;
+        if (r[6] & 0x01) btns |= G3K_PAD_L;
+        if (r[6] & 0x02) btns |= G3K_PAD_R;
+        if (r[6] & 0x04) btns |= G3K_PAD_L2;
+        if (r[6] & 0x08) btns |= G3K_PAD_R2;
+        if (r[6] & 0x10) btns |= G3K_PAD_SELECT;
+        if (r[6] & 0x20) btns |= G3K_PAD_START;
+        if (lx < -64) btns |= G3K_PAD_LEFT;
+        if (lx >  64) btns |= G3K_PAD_RIGHT;
+        if (ly < -64) btns |= G3K_PAD_UP;
+        if (ly >  64) btns |= G3K_PAD_DOWN;
+    } else {
+        return;
+    }
+
+    int64_t now = esp_timer_get_time();
+    bool changed = false;
+    portENTER_CRITICAL(&s_pad_mux);
+    changed = (btns != s_pad_state.buttons);
+    s_pad_pressed_latch  |= btns & ~s_pad_state.buttons;
+    s_pad_state.connected = true;
+    s_pad_state.vid       = vid;
+    s_pad_state.pid       = pid;
+    s_pad_state.buttons   = btns;
+    s_pad_state.lx        = lx;
+    s_pad_state.ly        = ly;
+    if (bat >= 0) s_pad_state.battery_pct = bat;
+    s_pad_rate_cnt++;
+    if (s_pad_rate_win_us == 0) {
+        s_pad_rate_win_us = now;
+    } else if (now - s_pad_rate_win_us >= 1000000LL) {
+        s_pad_state.report_rate_hz = (int)((s_pad_rate_cnt * 1000000LL) / (now - s_pad_rate_win_us));
+        s_pad_rate_cnt    = 0;
+        s_pad_rate_win_us = now;
+    }
+    portEXIT_CRITICAL(&s_pad_mux);
+    if (changed && btns != 0) {
+        hal_power_note_activity();
+    }
+}
 
 static const char *speed_str(tusb_speed_t sp)
 {
@@ -116,6 +225,7 @@ static void update_hid_counts(void)
         default: break;
         }
     }
+    if (tusb_gamepad_is_connected()) pad++;
     g3k_state_lock();
     g3k_peripherals_t *p = &g3k_state_get()->periph;
     p->keyboard_count = kbd;
@@ -124,6 +234,11 @@ static void update_hid_counts(void)
     p->gamepad_count  = pad;
     g3k_state_update_periph_mask(p);
     g3k_state_unlock();
+}
+
+void hal_usb_on_gamepad_state_changed(void)
+{
+    update_hid_counts();
 }
 
 static hid_slot_t *find_hid_slot(uint8_t daddr, uint8_t idx)
@@ -138,12 +253,51 @@ static hid_slot_t *find_hid_slot(uint8_t daddr, uint8_t idx)
     return NULL;
 }
 
+typedef struct {
+    uint32_t pad_mask;
+    uint32_t lv_key;
+    uint8_t  mod;
+    uint8_t  hid;
+    bool     repeatable;
+} pad_ui_map_t;
+
+static const pad_ui_map_t s_pad_ui_map[] = {
+    { G3K_PAD_UP,     LV_KEY_UP,    0,             0x52, true  },
+    { G3K_PAD_DOWN,   LV_KEY_DOWN,  0,             0x51, true  },
+    { G3K_PAD_LEFT,   LV_KEY_LEFT,  0,             0x50, true  },
+    { G3K_PAD_RIGHT,  LV_KEY_RIGHT, 0,             0x4F, true  },
+    { G3K_PAD_A,      LV_KEY_ENTER, 0,             0x28, false },
+    { G3K_PAD_B,      LV_KEY_ESC,   0,             0x29, false },
+    { G3K_PAD_X,      ' ',          0,             0x2C, false },
+    { G3K_PAD_Y,      LV_KEY_NEXT,  0,             0x2B, false },
+    { G3K_PAD_L,      '[',          0,             0x2F, true  },
+    { G3K_PAD_R,      ']',          0,             0x30, true  },
+    { G3K_PAD_L2,     '[',          HAL_MOD_LCTRL, 0x2F, false },
+    { G3K_PAD_R2,     ']',          HAL_MOD_LCTRL, 0x30, false },
+    { G3K_PAD_MENU,   'z',          HAL_MOD_LALT,  0x1D, false },
+    { G3K_PAD_START,  'z',          HAL_MOD_LALT,  0x1D, false },
+    { G3K_PAD_SELECT, 'q',          HAL_MOD_LALT,  0x14, false },
+};
+
+#define PAD_REPEAT_DELAY_US   360000LL
+#define PAD_REPEAT_PERIOD_US   70000LL
+#define PAD_POST_RAW_GUARD_US 300000LL
+
 static void hid_repeat_task(void *arg)
 {
     (void)arg;
+    uint32_t pad_prev        = 0;
+    int      pad_rep_idx     = -1;
+    int64_t  pad_rep_next    = 0;
+    bool     was_raw_hid     = false;
+    bool     raw_star_prev   = false;
+    int64_t  pad_guard_until = 0;
+
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(15));
         int64_t now = esp_timer_get_time();
+
+        /* 1. Keyboard auto-repeat */
         for (int i = 0; i < MAX_HID_SLOTS; i++) {
             hid_slot_t *slot = &s_hid_slots[i];
             if (!slot->in_use || slot->kind != HID_KIND_KEYBOARD) continue;
@@ -162,6 +316,75 @@ static void hid_repeat_task(void *arg)
                     slot->rep_code    = 0;
                     slot->rep_next_us = 0;
                 }
+            }
+        }
+
+        /* 2. Gamepad UI navigation (disabled while ELF apps / KVM own raw HID/gamepad,
+         *    except non-destructive Circle-Star menu trigger so user can open System Menu) */
+        if (hal_input_is_raw_kbd_active()) {
+            uint32_t peek = hal_usb_peek_gamepad_buttons();
+            bool star_down = (peek & G3K_PAD_MENU) != 0;
+            if (star_down && !raw_star_prev) {
+                hal_input_push_gamepad_key('z', HAL_MOD_LALT, 0x1D);
+            }
+            raw_star_prev = star_down;
+            was_raw_hid   = true;
+            pad_prev      = 0;
+            pad_rep_idx   = -1;
+            pad_rep_next  = 0;
+            continue;
+        }
+        raw_star_prev = false;
+
+        hal_usb_gamepad_t gp;
+        hal_usb_get_gamepad(&gp);
+        if (!gp.connected) {
+            was_raw_hid  = false;
+            pad_prev     = 0;
+            pad_rep_idx  = -1;
+            pad_rep_next = 0;
+            continue;
+        }
+
+        /* After exiting an ELF app, latch any still-held buttons (e.g. A held when clicking
+         * Quit) and suppress new presses for 300ms so Launcher never re-launches the app. */
+        if (was_raw_hid) {
+            was_raw_hid     = false;
+            pad_prev        = gp.buttons;
+            pad_rep_idx     = -1;
+            pad_rep_next    = 0;
+            pad_guard_until = now + PAD_POST_RAW_GUARD_US;
+            continue;
+        }
+        if (now < pad_guard_until) {
+            pad_prev = gp.buttons;
+            continue;
+        }
+
+        uint32_t btns  = gp.buttons;
+        uint32_t newly = btns & ~pad_prev;
+        pad_prev = btns;
+
+        if (newly != 0) {
+            for (size_t i = 0; i < sizeof(s_pad_ui_map) / sizeof(s_pad_ui_map[0]); i++) {
+                if (newly & s_pad_ui_map[i].pad_mask) {
+                    hal_input_push_gamepad_key(s_pad_ui_map[i].lv_key,
+                                               s_pad_ui_map[i].mod,
+                                               s_pad_ui_map[i].hid);
+                    if (s_pad_ui_map[i].repeatable) {
+                        pad_rep_idx  = (int)i;
+                        pad_rep_next = now + PAD_REPEAT_DELAY_US;
+                    }
+                }
+            }
+        } else if (pad_rep_idx >= 0) {
+            const pad_ui_map_t *rm = &s_pad_ui_map[pad_rep_idx];
+            if ((btns & rm->pad_mask) == 0) {
+                pad_rep_idx  = -1;
+                pad_rep_next = 0;
+            } else if (pad_rep_next > 0 && now >= pad_rep_next) {
+                pad_rep_next = now + PAD_REPEAT_PERIOD_US;
+                hal_input_push_gamepad_repeat(rm->lv_key, rm->mod, rm->hid);
             }
         }
     }
@@ -191,6 +414,17 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *desc_report,
     tuh_vid_pid_get(dev_addr, &vid, &pid);
     uint8_t proto = tuh_hid_interface_protocol(dev_addr, idx);
 
+    /* Leave auxiliary HID interfaces on protocol controllers (e.g. 8BitDo XInput
+     * receiver) alone while tusb_gamepad_host owns the controller interface. */
+    if (tusb_gamepad_is_protocol_device(vid, pid)) {
+        ESP_LOGD(TAG, "Skipping aux HID on protocol gamepad %04X:%04X (idx=%u)",
+                 (unsigned)vid, (unsigned)pid, (unsigned)idx);
+        return;
+    }
+
+    tusb_hid_gp_layout_t parsed_gp;
+    bool parsed_gp_ok = false;
+
     hid_kind_t kind = HID_KIND_NONE;
     if (proto == HID_ITF_PROTOCOL_KEYBOARD) {
         if (vid == 0x0C2E || vid == 0x05E0 || vid == 0x05F9) {
@@ -201,7 +435,10 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *desc_report,
     } else if (proto == HID_ITF_PROTOCOL_MOUSE) {
         kind = HID_KIND_MOUSE;
     } else if (desc_report && desc_len > 0) {
-        if (report_desc_is_gamepad(desc_report, desc_len)) {
+        if (tusb_gamepad_hid_parse(desc_report, desc_len, &parsed_gp)) {
+            kind         = HID_KIND_GAMEPAD;
+            parsed_gp_ok = true;
+        } else if (report_desc_is_gamepad(desc_report, desc_len)) {
             kind = HID_KIND_GAMEPAD;
         } else if (report_desc_has_keyboard(desc_report, desc_len)) {
             kind = HID_KIND_KEYBOARD;
@@ -238,11 +475,34 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *desc_report,
              (unsigned)proto, (int)kind);
     update_hid_counts();
 
-    if (kind != HID_KIND_GAMEPAD) {
-        if (!tuh_hid_receive_report(dev_addr, idx)) {
-            ESP_LOGW(TAG, "tuh_hid_receive_report failed (daddr=%u idx=%u)",
-                     (unsigned)dev_addr, (unsigned)idx);
+    if (kind == HID_KIND_GAMEPAD) {
+        portENTER_CRITICAL(&s_pad_mux);
+        memset(&s_pad_state, 0, sizeof(s_pad_state));
+        s_pad_state.connected      = true;
+        s_pad_state.vid            = vid;
+        s_pad_state.pid            = pid;
+        s_pad_state.report_rate_hz = -1;
+        s_pad_state.battery_pct    = -1;
+        s_pad_pressed_latch        = 0;
+        s_pad_rate_cnt             = 0;
+        s_pad_rate_win_us          = 0;
+        if (parsed_gp_ok) {
+            s_hid_gp_layout     = parsed_gp;
+            s_hid_gp_has_layout = true;
+        } else {
+            s_hid_gp_has_layout = false;
         }
+        portEXIT_CRITICAL(&s_pad_mux);
+        ESP_LOGI(TAG, "USB HID gamepad ready: %04X:%04X (parsed_fields=%u report_ids=%d ext_btns=%d)",
+                 (unsigned)vid, (unsigned)pid,
+                 (unsigned)(parsed_gp_ok ? parsed_gp.size : 0),
+                 (int)(parsed_gp_ok && parsed_gp.report_ids),
+                 (int)(parsed_gp_ok && parsed_gp.extended_buttons));
+    }
+
+    if (!tuh_hid_receive_report(dev_addr, idx)) {
+        ESP_LOGW(TAG, "tuh_hid_receive_report failed (daddr=%u idx=%u)",
+                 (unsigned)dev_addr, (unsigned)idx);
     }
 }
 
@@ -252,6 +512,15 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t idx)
     if (slot) {
         ESP_LOGI(TAG, "HID unmounted: daddr=%u idx=%u kind=%d",
                  (unsigned)dev_addr, (unsigned)idx, (int)slot->kind);
+        if (slot->kind == HID_KIND_GAMEPAD) {
+            portENTER_CRITICAL(&s_pad_mux);
+            memset(&s_pad_state, 0, sizeof(s_pad_state));
+            s_pad_state.report_rate_hz = -1;
+            s_pad_state.battery_pct    = -1;
+            s_pad_pressed_latch        = 0;
+            s_hid_gp_has_layout        = false;
+            portEXIT_CRITICAL(&s_pad_mux);
+        }
         memset(slot, 0, sizeof(*slot));
         update_hid_counts();
     }
@@ -328,6 +597,10 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
         if (!hal_input_dispatch_raw_mouse(btns, dx, dy, wh)) {
             hal_input_push_mouse(dx, dy, (btns & 0x01) != 0, wh);
         }
+    } else if (slot->kind == HID_KIND_GAMEPAD && len > 0) {
+        uint16_t vid = 0, pid = 0;
+        tuh_vid_pid_get(dev_addr, &vid, &pid);
+        parse_hid_gamepad_report(vid, pid, report, len);
     }
 
     tuh_hid_receive_report(dev_addr, idx);
@@ -558,7 +831,7 @@ static void tusb_host_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    ESP_LOGI(TAG, "TinyUSB Host running on RHPort %d (OTG_HS + DMA + Hub TT + HID + Serial + UVC)",
+    ESP_LOGI(TAG, "TinyUSB Host running on RHPort %d (OTG_HS + DMA + Hub TT + HID + Gamepad + Serial + UVC)",
              G3K_TUH_RHPORT);
 
     while (1) {
@@ -594,6 +867,6 @@ esp_err_t hal_usb_init(void)
     xTaskCreate(tusb_host_task, "tusb_host", 6144, NULL, 10, NULL);
     xTaskCreate(hid_repeat_task, "hid_rep", 2560, NULL, 5, NULL);
 
-    ESP_LOGI(TAG, "TinyUSB Host initialized (USB-A HS + Hub TT + HID + Serial + UVC)");
+    ESP_LOGI(TAG, "TinyUSB Host initialized (USB-A HS + Hub TT + HID + Gamepad[XInput/Switch/HID] + Serial + UVC)");
     return ESP_OK;
 }

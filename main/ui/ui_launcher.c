@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "cJSON.h"
 
 typedef struct {
     g3k_app_id_t id;
@@ -48,6 +49,7 @@ static const launcher_item_t s_items[] = {
     { G3K_APP_KVM,      "6", "KVM",               "KVM" },
     { G3K_APP_TODO,     "7", "ToDo",              "TODO" },
     { G3K_APP_UTILITY,  "8", "Utility",           "UTILITY" },
+    { G3K_APP_ELF_APPS, "9", "ELF Apps",          "ELF APPS" },
 };
 
 #define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
@@ -102,6 +104,8 @@ typedef enum {
     SUB_ACT_UTIL_WEATHER,
     SUB_ACT_UTIL_CALENDAR,
     SUB_ACT_UTIL_NETDIAG,
+    SUB_ACT_ELF_LAUNCH,
+    SUB_ACT_ELF_REFRESH,
 } sub_act_t;
 
 typedef enum {
@@ -484,6 +488,62 @@ static void build_sub_items(g3k_app_id_t app_id)
         add_sub(NULL, '4', "Calendar",     "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
         add_sub(NULL, '5', "NetDiag",      "", SUB_ACT_UTIL_NETDIAG,  0, NULL);
         break;
+
+    case G3K_APP_ELF_APPS: {
+        int found = 0;
+        if (hal_sdcard_is_mounted()) {
+            DIR *d = opendir(G3K_DIR_APPS);
+            if (d) {
+                struct dirent *ent;
+                while ((ent = readdir(d)) != NULL && found < 16 && s_sub_count < MAX_SUB_ITEMS - 2) {
+                    const char *nm = ent->d_name;
+                    size_t nlen = strlen(nm);
+                    if (nlen < 5 || strcasecmp(nm + nlen - 4, ".elf") != 0) continue;
+                    char fpath[320];
+                    snprintf(fpath, sizeof(fpath), "%s/%.120s", G3K_DIR_APPS, nm);
+                    struct stat st = {0};
+                    if (stat(fpath, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+
+                    char disp[64];
+                    size_t stem = nlen - 4;
+                    if (stem >= sizeof(disp)) stem = sizeof(disp) - 1;
+                    memcpy(disp, nm, stem);
+                    disp[stem] = '\0';
+
+                    /* Optional friendly display name from <apps>/<stem>/app.json */
+                    char meta_path[320];
+                    snprintf(meta_path, sizeof(meta_path), "%s/%s/app.json", G3K_DIR_APPS, disp);
+                    FILE *mf = fopen(meta_path, "rb");
+                    if (mf) {
+                        char mbuf[512];
+                        size_t mn = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                        fclose(mf);
+                        mbuf[mn] = '\0';
+                        cJSON *mj = cJSON_Parse(mbuf);
+                        if (mj) {
+                            const cJSON *jname = cJSON_GetObjectItemCaseSensitive(mj, "name");
+                            if (cJSON_IsString(jname) && jname->valuestring && jname->valuestring[0]) {
+                                snprintf(disp, sizeof(disp), "%.63s", jname->valuestring);
+                            }
+                            cJSON_Delete(mj);
+                        }
+                    }
+
+                    char sz_str[24];
+                    snprintf(sz_str, sizeof(sz_str), "%lu KB", (unsigned long)((st.st_size + 1023) / 1024));
+                    char sc = (found < 9) ? s_hist_keys[found] : 0;
+                    add_sub("INSTALLED", sc, disp, sz_str, SUB_ACT_ELF_LAUNCH, 0, fpath);
+                    found++;
+                }
+                closedir(d);
+            }
+        }
+        if (found == 0) {
+            add_sub("INSTALLED", 0, "No .elf apps in /Gadget3000/apps", "", SUB_ACT_ELF_REFRESH, 0, NULL);
+        }
+        add_sub("ACTIONS", 'R', "Refresh", "", SUB_ACT_ELF_REFRESH, 0, NULL);
+        break;
+    }
 
     default:
         break;
@@ -2178,6 +2238,15 @@ static void execute_sub_item(int idx)
         break;
     case SUB_ACT_UTIL_NETDIAG:
         ui_shell_open_app(G3K_APP_NETDIAG);
+        break;
+    case SUB_ACT_ELF_LAUNCH:
+        if (it->path[0]) {
+            ui_shell_open_elf_app(it->path);
+        }
+        break;
+    case SUB_ACT_ELF_REFRESH:
+        build_sub_items(G3K_APP_ELF_APPS);
+        render_right_pane();
         break;
     default:
         break;

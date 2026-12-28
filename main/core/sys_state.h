@@ -89,6 +89,7 @@ typedef struct {
     bool ntp_enabled;
     bool use_24h;
     int  brightness;     /* 10..100 */
+    bool touch_enabled;  /* Touchscreen input on/off (default true) */
     uint16_t dim_after_min;      /* Auto-dim display minutes (0=Off, default 5) */
     uint16_t sleep_after_min;    /* Auto-sleep (screen off) minutes (0=Off, default 10) */
     uint16_t poweroff_after_min; /* Auto turn-off minutes (0=Disabled, default 0) */

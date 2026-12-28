@@ -88,6 +88,7 @@ esp_err_t g3k_state_init(void)
     s_state.battery.percent = 100;
     s_state.battery.voltage_v = 7.80f;
     s_state.settings.brightness = 85;
+    s_state.settings.touch_enabled = true;
     s_state.settings.dim_after_min      = 5;
     s_state.settings.sleep_after_min    = 10;
     s_state.settings.poweroff_after_min = 0;

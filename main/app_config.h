@@ -26,6 +26,7 @@
 #define G3K_DIR_DCIM          "/sdcard/Gadget3000/dcim"
 #define G3K_DIR_LOGS          "/sdcard/Gadget3000/logs"
 #define G3K_DIR_DICT          "/sdcard/Gadget3000/dict"
+#define G3K_DIR_APPS          "/sdcard/Gadget3000/apps"
 #define G3K_DIR_FONTS         "/sdcard/fonts"
 
 #define G3K_MAX_SSH_HOSTS     12
@@ -73,4 +74,5 @@ typedef enum {
     G3K_APP_CALENDAR = 13,
     G3K_APP_UTILITY  = 14,
     G3K_APP_NETDIAG  = 15,
+    G3K_APP_ELF_APPS = 16,
 } g3k_app_id_t;

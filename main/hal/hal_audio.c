@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "bsp/esp-bsp.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
@@ -42,6 +43,9 @@ static QueueHandle_t s_sfx_q = NULL;
 static volatile bool s_enabled = true;
 static volatile int  s_volume  = 40;
 static volatile bool s_hp_plugged = false;
+static SemaphoreHandle_t  s_pcm_mtx = NULL;
+static hal_audio_pcm_cb_t s_pcm_cb  = NULL;
+static void              *s_pcm_ctx = NULL;
 
 /* Map 0..100 UI volume cleanly to ES8388 hardware volume (low noise floor at modest levels) */
 static int map_es8388_vol(int pct)
@@ -315,10 +319,11 @@ static void audio_task(void *arg)
         for (int v = 0; v < MAX_VOICES; v++) {
             if (voices[v].pos < voices[v].count) { any_active = true; break; }
         }
-        if (any_active) last_active_us = now;
+        bool has_pcm = (s_pcm_cb != NULL);
+        if (any_active || has_pcm) last_active_us = now;
 
-        bool audio_allowed = s_enabled && (s_volume > 0);
-        bool keep_awake = audio_allowed && (any_active || (last_active_us > 0 && (now - last_active_us) < SPEAKER_IDLE_SLEEP_US));
+        bool audio_allowed = (has_pcm || s_enabled) && (s_volume > 0);
+        bool keep_awake = audio_allowed && (any_active || has_pcm || (last_active_us > 0 && (now - last_active_us) < SPEAKER_IDLE_SLEEP_US));
 
         /* Update ES8388 hardware volume when changed */
         int target_vol = audio_allowed ? map_es8388_vol(s_volume) : 0;
@@ -370,7 +375,7 @@ static void audio_task(void *arg)
         /* 4. Hold clip playback until amp/DAC hardware wake-up completes (I2S auto_clear
          * continuously clocks pure digital 0x0000 zeros during this wait -> zero pop). */
         now = esp_timer_get_time();
-        if (any_active && !want_mute && amp_ready_us > now) {
+        if ((any_active || has_pcm) && !want_mute && amp_ready_us > now) {
             int64_t rem_us = amp_ready_us - now;
             TickType_t wait_ticks = pdMS_TO_TICKS((rem_us + 999) / 1000);
             if (wait_ticks < 1) wait_ticks = 1;
@@ -382,9 +387,18 @@ static void audio_task(void *arg)
             continue;
         }
 
-        /* 5. Mix active voices; when idle, let I2S auto_clear output pure silence so the
-         * DMA ring stays empty and the next click starts with <5 ms latency! */
-        if (any_active && !want_mute) {
+        /* 5. Mix active PCM stream or UI voices; when idle, let I2S auto_clear output pure silence */
+        if (has_pcm && !want_mute) {
+            memset(out, 0, sizeof(out));
+            if (s_pcm_mtx && xSemaphoreTake(s_pcm_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+                if (s_pcm_cb) {
+                    s_pcm_cb(out, AUDIO_BLOCK_FRAMES, AUDIO_SR, s_pcm_ctx);
+                }
+                xSemaphoreGive(s_pcm_mtx);
+            }
+            esp_codec_dev_write(codec, out, sizeof(out));
+            need_tail_zero = true;
+        } else if (any_active && !want_mute) {
             int scale = map_pcm_scale(s_volume);
             for (int i = 0; i < AUDIO_BLOCK_FRAMES; i++) {
                 int32_t acc = 0;
@@ -424,6 +438,7 @@ esp_err_t hal_audio_init(void)
     g3k_state_unlock();
 
     synth_all_clips();
+    s_pcm_mtx = xSemaphoreCreateMutex();
     s_sfx_q = xQueueCreate(16, sizeof(hal_sfx_t));
     if (!s_sfx_q) return ESP_ERR_NO_MEM;
 
@@ -448,7 +463,26 @@ void hal_audio_apply_settings(bool enabled, int volume_pct)
     s_volume  = volume_pct;
 }
 
+int hal_audio_get_volume(void)
+{
+    return s_volume;
+}
+
 bool hal_audio_headphones_connected(void)
 {
     return s_hp_plugged;
+}
+
+void hal_audio_set_pcm_cb(hal_audio_pcm_cb_t cb, void *ctx)
+{
+    if (!s_pcm_mtx) s_pcm_mtx = xSemaphoreCreateMutex();
+    if (s_pcm_mtx) xSemaphoreTake(s_pcm_mtx, portMAX_DELAY);
+    s_pcm_cb  = cb;
+    s_pcm_ctx = ctx;
+    if (s_pcm_mtx) xSemaphoreGive(s_pcm_mtx);
+    /* Wake audio_task immediately if sleeping on s_sfx_q */
+    if (cb && s_sfx_q) {
+        hal_sfx_t dummy = HAL_SFX_COUNT;
+        xQueueSend(s_sfx_q, &dummy, 0);
+    }
 }

@@ -73,6 +73,7 @@ void hal_sdcard_ensure_default_dirs(void)
     mkdir(G3K_DIR_DCIM, 0775);
     mkdir(G3K_DIR_LOGS, 0775);
     mkdir(G3K_DIR_DICT, 0775);
+    mkdir(G3K_DIR_APPS, 0775);
     mkdir(G3K_DIR_FONTS, 0775);
     migrate_legacy_dir("/sdcard/Notes", G3K_DIR_NOTES);
     migrate_legacy_dir("/sdcard/DCIM",  G3K_DIR_DCIM);

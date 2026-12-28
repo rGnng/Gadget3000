@@ -39,7 +39,7 @@ extern "C" {
 
 /* ==================== Class Drivers ==================== */
 #define CFG_TUH_HID                   8
-#define CFG_TUH_HID_EPIN_BUFSIZE      64
+#define CFG_TUH_HID_EPIN_BUFSIZE      128
 #define CFG_TUH_HID_EPOUT_BUFSIZE     64
 
 /* USB-Serial: CDC-ACM + CH340/CH341 + CP210x + FTDI + PL2303 */

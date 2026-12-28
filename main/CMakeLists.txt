@@ -11,6 +11,7 @@ idf_component_register(
         "core/theme.c"
         "core/nextcloud.c"
         "core/caldav.c"
+        "core/httpd_cfg.c"
         "hal/hal_power.c"
         "hal/hal_audio.c"
         "hal/hal_sdcard.c"
@@ -20,6 +21,7 @@ idf_component_register(
         "hal/hal_input.c"
         "hal/hal_tab5_kbd.c"
         "hal/tusb_uvc_host.c"
+        "hal/tusb_gamepad_host.c"
         "hal/hal_usb.c"
         "hal/hal_launcher.c"
         "ui/ui_shell.c"
@@ -42,6 +44,9 @@ idf_component_register(
         "apps/app_weather.c"
         "apps/app_calendar.c"
         "apps/app_netdiag.c"
+        "apps/app_elf.c"
+        "apps/app_elf_cxx.cpp"
+        "apps/app_elf_lvgl.c"
     INCLUDE_DIRS
         "."
     EMBED_FILES

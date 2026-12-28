@@ -29,6 +29,7 @@ typedef struct {
 void         ui_shell_init(void);
 void         ui_shell_open_app(g3k_app_id_t app_id);
 void         ui_shell_open_markdown_file(const char *filepath);
+void         ui_shell_open_elf_app(const char *elf_path);
 void         ui_shell_refresh_fonts(void);
 void         ui_shell_refresh_theme(void);
 void         ui_shell_invalidate_display(void);
@@ -67,12 +68,19 @@ void         ui_shell_set_top_title(const char *primary, const char *secondary);
 /* Hide/show top status bar & bottom keybar for true 1280x720 fullscreen (auto-reset on app exit) */
 void         ui_shell_set_fullscreen(bool fullscreen);
 
+/* Exclusive DPI framebuffer ownership for ELF apps: hard-blocks LVGL flushes and pauses status bar updates */
+void         ui_shell_set_elf_exclusive(bool active);
+
+/* Enable or disable the onboard capacitive touchscreen without affecting USB/BLE mouse pointer */
+void         ui_shell_apply_touch_enabled(bool enabled);
+
 /* Centered square Alt+Z modal (Dual-Tab App/Settings, Settings-only, or Picker) */
 void         ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t count);
 void         ui_shell_open_settings(void);
 void         ui_shell_open_picker(const char *title, const g3k_ctx_item_t *items, size_t count);
 void         ui_shell_close_ctx(void);
 bool         ui_shell_is_ctx_open(void);
+void         ui_shell_set_ctx_close_cb(void (*cb)(void *), void *ctx);
 
 /* Direct MIPI-DSI DPI framebuffer access for zero-copy hardware PPA video playback */
 void        *g3k_display_get_dpi_fb(size_t *out_sz);

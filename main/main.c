@@ -4,6 +4,7 @@
 #include "core/ime.h"
 #include "core/theme.h"
 #include "core/nextcloud.h"
+#include "core/httpd_cfg.h"
 #include "hal/hal_power.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_sdcard.h"
@@ -40,6 +41,7 @@ static void wireless_init_task(void *arg)
     hal_wifi_init();
     hal_bt_init();
     g3k_nextcloud_init();
+    g3k_httpd_start();
     vTaskDelete(NULL);
 }
 

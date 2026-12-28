@@ -117,6 +117,7 @@ esp_err_t g3k_sd_config_load(void)
         s->settings.ntp_enabled   = get_json_bool(set, "ntp_enabled", s->settings.ntp_enabled);
         s->settings.use_24h       = get_json_bool(set, "use_24h", s->settings.use_24h);
         s->settings.sound_enabled = get_json_bool(set, "sound_enabled", s->settings.sound_enabled);
+        s->settings.touch_enabled = get_json_bool(set, "touch_enabled", s->settings.touch_enabled);
         s->settings.md_render     = get_json_bool(set, "md_render", s->settings.md_render);
 
         int br = get_json_int(set, "brightness", s->settings.brightness);
@@ -344,6 +345,7 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddBoolToObject(set,   "ntp_enabled", snap->settings.ntp_enabled);
     cJSON_AddBoolToObject(set,   "use_24h", snap->settings.use_24h);
     cJSON_AddNumberToObject(set, "brightness", snap->settings.brightness);
+    cJSON_AddBoolToObject(set,   "touch_enabled", snap->settings.touch_enabled);
     cJSON_AddNumberToObject(set, "dim_after_min", snap->settings.dim_after_min);
     cJSON_AddNumberToObject(set, "sleep_after_min", snap->settings.sleep_after_min);
     cJSON_AddNumberToObject(set, "poweroff_after_min", snap->settings.poweroff_after_min);

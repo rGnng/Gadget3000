@@ -12,10 +12,13 @@
 static const char *TAG = "hal_input";
 
 typedef struct {
-    uint32_t lv_key;
-    uint8_t  mod;
-    uint8_t  hid;
+    uint32_t         lv_key;
+    uint8_t          mod;
+    uint8_t          hid;
+    hal_input_mode_t mode;
 } key_ev_t;
+
+static volatile hal_input_mode_t s_input_mode = HAL_INPUT_MODE_KEYBOARD;
 
 static QueueHandle_t s_key_q = NULL;
 static lv_indev_t *s_kbd_indev = NULL;
@@ -107,15 +110,21 @@ uint32_t hal_input_hid_to_lvkey(uint8_t mod, uint8_t code)
     return 0;
 }
 
+hal_input_mode_t hal_input_get_mode(void)
+{
+    return s_input_mode;
+}
+
 void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode)
 {
     if (hid_keycode == 0) return;
     if (hal_power_wake_if_asleep()) return;
     s_mouse_active_until_us = 0;
+    s_input_mode = HAL_INPUT_MODE_KEYBOARD;
     if (!s_key_q) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
     if (lv_key == 0) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode };
+    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode, .mode = HAL_INPUT_MODE_KEYBOARD };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -123,12 +132,35 @@ void hal_input_push_hid_repeat(uint8_t modifier, uint8_t hid_keycode)
 {
     if (hid_keycode == 0) return;
     if (hal_power_wake_if_asleep()) return;
+    s_input_mode = HAL_INPUT_MODE_KEYBOARD;
     if (!s_key_q) return;
     /* Never pile up auto-repeat events while LVGL hasn't drained the previous step */
     if (uxQueueMessagesWaiting(s_key_q) > 0) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
     if (lv_key == 0) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode };
+    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode, .mode = HAL_INPUT_MODE_KEYBOARD };
+    xQueueSend(s_key_q, &ev, 0);
+}
+
+void hal_input_push_gamepad_key(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode)
+{
+    if (lv_key == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    s_mouse_active_until_us = 0;
+    s_input_mode = HAL_INPUT_MODE_GAMEPAD;
+    if (!s_key_q) return;
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD };
+    xQueueSend(s_key_q, &ev, 0);
+}
+
+void hal_input_push_gamepad_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode)
+{
+    if (lv_key == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    s_input_mode = HAL_INPUT_MODE_GAMEPAD;
+    if (!s_key_q) return;
+    if (uxQueueMessagesWaiting(s_key_q) > 0) return;
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -137,9 +169,18 @@ void hal_input_push_key(uint32_t lv_key)
     if (lv_key == 0) return;
     if (hal_power_wake_if_asleep()) return;
     s_mouse_active_until_us = 0;
+    s_input_mode = HAL_INPUT_MODE_KEYBOARD;
     if (!s_key_q) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = 0, .hid = 0 };
+    key_ev_t ev = { .lv_key = lv_key, .mod = 0, .hid = 0, .mode = HAL_INPUT_MODE_KEYBOARD };
     xQueueSend(s_key_q, &ev, 0);
+}
+
+void hal_input_flush(void)
+{
+    if (s_key_q) {
+        xQueueReset(s_key_q);
+    }
+    s_pending_release = false;
 }
 
 void hal_input_push_mouse(int dx, int dy, bool left_btn, int8_t wheel)
@@ -180,6 +221,11 @@ void hal_input_set_raw_hid(hal_raw_kbd_cb_t kbd_cb, hal_raw_mouse_cb_t mouse_cb,
     s_raw_hid_ctx  = ctx;
 }
 
+bool hal_input_is_raw_kbd_active(void)
+{
+    return s_raw_kbd_cb != NULL;
+}
+
 bool hal_input_dispatch_raw_kbd(uint8_t mod, const uint8_t keys[6], bool is_tap)
 {
     hal_raw_kbd_cb_t cb = s_raw_kbd_cb;
@@ -215,6 +261,7 @@ static void kbd_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     int64_t t0 = esp_timer_get_time();
     int handled = 0;
     while (xQueueReceive(s_key_q, &ev, 0) == pdTRUE) {
+        s_input_mode = ev.mode;
         if (s_intercept_cb && s_intercept_cb(ev.lv_key, ev.mod, ev.hid, s_intercept_ctx)) {
             handled++;
             /* Yield back to LVGL display refresh after navigation keys or 6ms budget

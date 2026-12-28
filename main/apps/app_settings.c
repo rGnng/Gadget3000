@@ -121,7 +121,7 @@ static int item_count(settings_tab_t tab)
     switch (tab) {
     case SET_TAB_NETWORK:   return 3 + (int)s_wifi_saved_n + (int)s_wifi_ap_n;
     case SET_TAB_DATETIME:  return 6;
-    case SET_TAB_DISPLAY:   return 6;
+    case SET_TAB_DISPLAY:   return 7;
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
@@ -137,7 +137,7 @@ static bool item_is_adjustable(settings_tab_t tab, int idx)
     switch (tab) {
     case SET_TAB_NETWORK:   return idx == 0;
     case SET_TAB_DATETIME:  return idx <= 2;
-    case SET_TAB_DISPLAY:   return idx <= 5;
+    case SET_TAB_DISPLAY:   return idx <= 6;
     case SET_TAB_SOUND:     return idx <= 1;
     case SET_TAB_USBC:      return idx == 0;
     case SET_TAB_LANGUAGE:  return idx == 1;
@@ -417,6 +417,17 @@ static void adjust_sound_volume(int delta)
     int vol = g3k_state_get()->settings.sound_volume;
     g3k_state_unlock();
     set_sound_volume(vol + delta);
+}
+
+static void toggle_touch_enabled(void)
+{
+    g3k_state_lock();
+    bool en = !g3k_state_get()->settings.touch_enabled;
+    g3k_state_get()->settings.touch_enabled = en;
+    g3k_state_unlock();
+    g3k_state_save_settings();
+    ui_shell_apply_touch_enabled(en);
+    render_panel();
 }
 
 static void toggle_usbc_mode(void)
@@ -815,6 +826,7 @@ static void activate_item(int idx)
         else if (idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, 1, true); }
         else if (idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, 1, true); }
         else if (idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, 1, true); }
+        else if (idx == 6) { hal_audio_play(HAL_SFX_NAV); toggle_touch_enabled(); }
         break;
     case SET_TAB_SOUND:
         if (idx == 0)      { toggle_sound_enabled(); }
@@ -915,6 +927,7 @@ static bool adjust_item(int delta)
         if (s_idx == 3) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(0, delta, false); return true; }
         if (s_idx == 4) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(1, delta, false); return true; }
         if (s_idx == 5) { hal_audio_play(HAL_SFX_NAV); adjust_power_timer(2, delta, false); return true; }
+        if (s_idx == 6) { hal_audio_play(HAL_SFX_NAV); toggle_touch_enabled(); return true; }
         break;
     case SET_TAB_SOUND:
         if (s_idx == 0) { toggle_sound_enabled(); return true; }
@@ -1185,6 +1198,7 @@ static void render_panel(void)
         g3k_state_lock();
         int      fdelta = g3k_state_get()->settings.font_delta;
         int      bright = g3k_state_get()->settings.brightness;
+        bool     touch_en = g3k_state_get()->settings.touch_enabled;
         uint16_t dim_m  = g3k_state_get()->settings.dim_after_min;
         uint16_t slp_m  = g3k_state_get()->settings.sleep_after_min;
         uint16_t off_m  = g3k_state_get()->settings.poweroff_after_min;
@@ -1202,6 +1216,7 @@ static void render_panel(void)
         make_opt_row(s_body, "Dim After",      dim_s,                                               foc && s_idx == 3, on_row_click, (void *)3, NULL);
         make_opt_row(s_body, "Sleep After",    slp_s,                                               foc && s_idx == 4, on_row_click, (void *)4, NULL);
         make_opt_row(s_body, "Turn Off After", off_s,                                               foc && s_idx == 5, on_row_click, (void *)5, NULL);
+        make_opt_row(s_body, "Touchscreen",    touch_en ? "On" : "Off",                             foc && s_idx == 6, on_row_click, (void *)6, NULL);
         break;
     }
 

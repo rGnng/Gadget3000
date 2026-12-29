@@ -17,6 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "bsp/esp-bsp.h"
+#include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -418,7 +419,7 @@ static esp_err_t handle_status(httpd_req_t *req)
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "device", G3K_APP_NAME);
-    cJSON_AddStringToObject(root, "version", G3K_APP_VERSION);
+    cJSON_AddStringToObject(root, "version", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "active_app", app_id_label(ui_shell_current_app()));
     cJSON_AddBoolToObject(root, "battery_present", bat.present);
     cJSON_AddNumberToObject(root, "battery_pct", bat.percent);

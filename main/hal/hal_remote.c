@@ -1,116 +1,102 @@
 #include "hal/hal_remote.h"
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
-#include "hal/hal_audio.h"
-#include "core/sys_state.h"
-#include "ui/ui_shell.h"
 
-#include <stdio.h>
 #include <string.h>
-#include "bsp/esp-bsp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 
 static const char *TAG = "hal_remote";
 
-#define REPEAT_DELAY_US   380000LL
-#define REPEAT_PERIOD_US  110000LL
+#define REPEAT_DELAY_US    380000LL
+#define REPEAT_PERIOD_US   110000LL
+#define BACK_LONG_HOLD_US  650000LL
 
 /* Previous report state for edge detection */
-static uint8_t  s_prev_kbd[6]      = {0};
-static uint16_t s_prev_cons[2]     = {0};
-static uint8_t  s_prev_mouse_btn   = 0;
+static uint8_t  s_prev_kbd[6]    = {0};
+static uint16_t s_prev_cons[2]   = {0};
+static uint8_t  s_prev_mouse_btn = 0;
 
 /* Software key-repeat state */
 static esp_timer_handle_t s_rep_timer = NULL;
-static uint8_t  s_rep_kind   = 0; /* 0=none, 1=kbd, 2=consumer */
-static uint8_t  s_rep_mod    = 0;
-static uint16_t s_rep_code   = 0;
+static uint8_t  s_rep_kind = 0; /* 0=none, 1=kbd, 2=consumer */
+static uint16_t s_rep_code = 0;
 
-/* Async UI action payload (dispatched safely on LVGL thread) */
-typedef enum {
-    REM_UI_NONE = 0,
-    REM_UI_VOL_DELTA,
-    REM_UI_MUTE_TOGGLE,
-    REM_UI_OPEN_APP,
-    REM_UI_SEARCH_KEY,
-} rem_ui_act_t;
+/* Back button short-press (Esc) vs long-press (Alt+Q) state */
+static portMUX_TYPE       s_back_mux        = portMUX_INITIALIZER_UNLOCKED;
+static esp_timer_handle_t s_back_timer      = NULL;
+static uint8_t            s_back_kind       = 0; /* 0=none, 1=kbd(0x29), 2=consumer(0x0224) */
+static bool               s_back_long_fired = false;
 
-typedef struct {
-    rem_ui_act_t act;
-    int          param;
-} rem_ui_msg_t;
-
-static void rem_ui_async_cb(void *arg)
+static void back_press_begin(uint8_t kind)
 {
-    rem_ui_msg_t *m = (rem_ui_msg_t *)arg;
-    if (!m) return;
-    rem_ui_act_t act = m->act;
-    int param = m->param;
-    free(m);
-
-    if (act == REM_UI_VOL_DELTA) {
-        g3k_state_lock();
-        int v = g3k_state_get()->settings.sound_volume + param;
-        if (v < 0) v = 0;
-        if (v > 100) v = 100;
-        g3k_state_get()->settings.sound_volume = v;
-        if (v > 0) g3k_state_get()->settings.sound_enabled = true;
-        bool en = g3k_state_get()->settings.sound_enabled;
-        g3k_state_unlock();
-        hal_audio_apply_settings(en, v);
-        hal_audio_play(HAL_SFX_NAV);
-        g3k_state_save_settings();
-        char msg[24];
-        snprintf(msg, sizeof(msg), "Volume %d%%", v);
-        ui_shell_toast(msg);
-    } else if (act == REM_UI_MUTE_TOGGLE) {
-        g3k_state_lock();
-        bool en = !g3k_state_get()->settings.sound_enabled;
-        g3k_state_get()->settings.sound_enabled = en;
-        int v = g3k_state_get()->settings.sound_volume;
-        g3k_state_unlock();
-        hal_audio_apply_settings(en, v);
-        if (en) hal_audio_play(HAL_SFX_NAV);
-        g3k_state_save_settings();
-        ui_shell_toast(en ? "Sound On" : "Muted");
-    } else if (act == REM_UI_OPEN_APP) {
-        g3k_app_id_t target = (g3k_app_id_t)param;
-        if (ui_shell_current_app() == target) {
-            if (target == G3K_APP_VIDEO) {
-                hal_input_push_hid_key(0, 0x09); /* 'f' toggle fullscreen */
-            }
-        } else {
-            hal_audio_play(HAL_SFX_CONFIRM);
-            ui_shell_open_app(target);
-        }
-    } else if (act == REM_UI_SEARCH_KEY) {
-        if (ui_shell_current_app() == G3K_APP_FILES) {
-            hal_input_push_hid_key(0, 0x38); /* '/' toggle /Gadget3000 <-> / */
-        } else {
-            hal_input_push_hid_key(HAL_MOD_LALT, 0x1D); /* Alt+Z menu/settings */
-        }
+    if (hal_power_wake_if_asleep()) return;
+    portENTER_CRITICAL(&s_back_mux);
+    s_back_kind       = kind;
+    s_back_long_fired = false;
+    portEXIT_CRITICAL(&s_back_mux);
+    if (s_back_timer) {
+        esp_timer_stop(s_back_timer);
+        esp_timer_start_once(s_back_timer, BACK_LONG_HOLD_US);
     }
 }
 
-static void post_ui_action(rem_ui_act_t act, int param)
+static void back_press_end(uint8_t kind)
 {
-    rem_ui_msg_t *m = (rem_ui_msg_t *)malloc(sizeof(rem_ui_msg_t));
-    if (!m) return;
-    m->act   = act;
-    m->param = param;
-    if (bsp_display_lock(50)) {
-        lv_async_call(rem_ui_async_cb, m);
-        bsp_display_unlock();
-    } else {
-        free(m);
+    bool send_short_esc = false;
+    portENTER_CRITICAL(&s_back_mux);
+    if (s_back_kind == kind) {
+        send_short_esc    = !s_back_long_fired;
+        s_back_kind       = 0;
+        s_back_long_fired = false;
+    }
+    portEXIT_CRITICAL(&s_back_mux);
+    if (s_back_timer) {
+        esp_timer_stop(s_back_timer);
+    }
+    if (send_short_esc) {
+        hal_input_push_remote_key(LV_KEY_ESC, 0, 0x29);
     }
 }
 
-static void push_hid(uint8_t mod, uint8_t hid, bool is_repeat)
+static void back_timer_cb(void *arg)
 {
-    if (is_repeat) hal_input_push_hid_repeat(mod, hid);
-    else           hal_input_push_hid_key(mod, hid);
+    (void)arg;
+    bool fire = false;
+    portENTER_CRITICAL(&s_back_mux);
+    if (s_back_kind != 0 && !s_back_long_fired) {
+        s_back_long_fired = true;
+        fire = true;
+    }
+    portEXIT_CRITICAL(&s_back_mux);
+    if (fire) {
+        hal_input_push_remote_key('q', HAL_MOD_LALT, 0x14); /* Long-press Back -> Alt+Q */
+    }
+}
+
+static void push_rem(uint32_t lv_key, uint8_t mod, uint8_t hid, bool is_repeat)
+{
+    if (is_repeat) hal_input_push_remote_repeat(lv_key, mod, hid);
+    else           hal_input_push_remote_key(lv_key, mod, hid);
+}
+
+static bool is_kbd_repeatable(uint8_t kc)
+{
+    switch (kc) {
+    case 0x4F: /* Right */
+    case 0x50: /* Left */
+    case 0x51: /* Down */
+    case 0x52: /* Up */
+    case 0x4B: /* PgUp / Ch+ */
+    case 0x4E: /* PgDn / Ch- */
+    case 0x80: /* Vol+ */
+    case 0x81: /* Vol- */
+        return true;
+    default:
+        return false;
+    }
 }
 
 static bool is_consumer_repeatable(uint16_t usage)
@@ -120,36 +106,43 @@ static bool is_consumer_repeatable(uint16_t usage)
     case 0x0043: /* Down */
     case 0x0044: /* Left */
     case 0x0045: /* Right */
-    case 0x00E9: /* Vol+ */
-    case 0x00EA: /* Vol- */
     case 0x009C: /* Ch+ (PgUp) */
     case 0x009D: /* Ch- (PgDn) */
+    case 0x00E9: /* Vol+ (passthrough to ELF) */
+    case 0x00EA: /* Vol- (passthrough to ELF) */
         return true;
     default:
         return false;
     }
 }
 
-static bool is_kbd_repeatable(uint8_t kc)
+static void dispatch_kbd_code(uint8_t kc, bool is_repeat)
 {
+    if (hal_power_wake_if_asleep()) return;
+
     switch (kc) {
-    case 0x2A: /* Backspace / Del */
-    case 0x4C: /* Forward Delete */
-    case 0x4F: /* Right */
-    case 0x50: /* Left */
-    case 0x51: /* Down */
-    case 0x52: /* Up */
-    case 0x4B: /* PgUp */
-    case 0x4E: /* PgDn */
-        return true;
+    case 0x52: push_rem(LV_KEY_UP,        0,            0x52, is_repeat); break; /* Up */
+    case 0x51: push_rem(LV_KEY_DOWN,      0,            0x51, is_repeat); break; /* Down */
+    case 0x50: push_rem(LV_KEY_LEFT,      0,            0x50, is_repeat); break; /* Left */
+    case 0x4F: push_rem(LV_KEY_RIGHT,     0,            0x4F, is_repeat); break; /* Right */
+    case 0x28:
+    case 0x58: if (!is_repeat) push_rem(LV_KEY_ENTER, 0,            0x28, false); break; /* OK -> Enter */
+    case 0x29: if (!is_repeat) back_press_begin(1); break; /* Back -> short Esc / long Alt+Q */
+    case 0x65: if (!is_repeat) push_rem('z',          HAL_MOD_LALT, 0x1D, false); break; /* Menu -> Alt+Z */
+    case 0x4B: push_rem(HAL_KEY_PGUP,     0,            0x4B, is_repeat); break; /* Ch+ -> PgUp */
+    case 0x4E: push_rem(HAL_KEY_PGDN,     0,            0x4E, is_repeat); break; /* Ch- -> PgDn */
+    case 0x80: push_rem(HAL_KEY_VOL_UP,   0,            0x80, is_repeat); break; /* Vol+ -> ELF passthrough */
+    case 0x81: push_rem(HAL_KEY_VOL_DOWN, 0,            0x81, is_repeat); break; /* Vol- -> ELF passthrough */
+    case 0x7F: if (!is_repeat) push_rem(HAL_KEY_MUTE, 0,            0x7F, false); break; /* Mute -> ELF passthrough */
     default:
-        return false;
+        ESP_LOGD(TAG, "Ignored remote KBD code: 0x%02X", (unsigned)kc);
+        break;
     }
 }
 
 static void dispatch_consumer_usage(uint16_t usage, bool is_repeat)
 {
-    /* Power / Power 2 toggles Sleep <-> Wake directly */
+    /* Power button toggles Sleep <-> Wake */
     if (usage == 0x0030) {
         if (is_repeat) return;
         if (hal_power_get_state() == HAL_PWR_SLEEP) {
@@ -164,28 +157,21 @@ static void dispatch_consumer_usage(uint16_t usage, bool is_repeat)
     if (hal_power_wake_if_asleep()) return;
 
     switch (usage) {
-    case 0x0042: push_hid(0, 0x52, is_repeat); break; /* Up */
-    case 0x0043: push_hid(0, 0x51, is_repeat); break; /* Down */
-    case 0x0044: push_hid(0, 0x50, is_repeat); break; /* Left */
-    case 0x0045: push_hid(0, 0x4F, is_repeat); break; /* Right */
-    case 0x0041: hal_input_push_hid_key(0, 0x28); break; /* OK -> Enter */
-    case 0x0224: hal_input_push_hid_key(0, 0x29); break; /* Back -> Esc */
-    case 0x0223: hal_input_push_hid_key(HAL_MOD_LALT, 0x14); break; /* Home -> Alt+Q */
-    case 0x0040: hal_input_push_hid_key(HAL_MOD_LALT, 0x1D); break; /* Menu -> Alt+Z */
-    case 0x009C: push_hid(0, 0x4B, is_repeat); break; /* Ch+ -> PgUp */
-    case 0x009D: push_hid(0, 0x4E, is_repeat); break; /* Ch- -> PgDn */
-    case 0x00CD: hal_input_push_hid_key(0, 0x2C); break; /* Play/Pause -> Space */
-    case 0x00B5: hal_input_push_hid_key(0, 0x2B); break; /* Next -> Tab */
-    case 0x00B6: hal_input_push_hid_key(HAL_MOD_LSHIFT, 0x2B); break; /* Prev -> Shift+Tab */
-    case 0x00E9: post_ui_action(REM_UI_VOL_DELTA, +10); break; /* Vol+ */
-    case 0x00EA: post_ui_action(REM_UI_VOL_DELTA, -10); break; /* Vol- */
-    case 0x00E2: if (!is_repeat) post_ui_action(REM_UI_MUTE_TOGGLE, 0); break; /* Mute */
-    case 0x0196: if (!is_repeat) post_ui_action(REM_UI_OPEN_APP, G3K_APP_VIDEO); break; /* Browser -> Media */
-    case 0x0183: if (!is_repeat) post_ui_action(REM_UI_OPEN_APP, G3K_APP_FILES); break; /* Music -> Files */
-    case 0x0221: if (!is_repeat) post_ui_action(REM_UI_SEARCH_KEY, 0); break; /* Search */
-    case 0x00CF: /* Voice key: intentionally ignored (ATVV disabled) */ break;
+    case 0x0042: push_rem(LV_KEY_UP,        0,            0x52, is_repeat); break; /* Up */
+    case 0x0043: push_rem(LV_KEY_DOWN,      0,            0x51, is_repeat); break; /* Down */
+    case 0x0044: push_rem(LV_KEY_LEFT,      0,            0x50, is_repeat); break; /* Left */
+    case 0x0045: push_rem(LV_KEY_RIGHT,     0,            0x4F, is_repeat); break; /* Right */
+    case 0x0041: if (!is_repeat) push_rem(LV_KEY_ENTER, 0,            0x28, false); break; /* OK -> Enter */
+    case 0x0224: if (!is_repeat) back_press_begin(2); break; /* Back -> short Esc / long Alt+Q */
+    case 0x0040: if (!is_repeat) push_rem('z',          HAL_MOD_LALT, 0x1D, false); break; /* Menu -> Alt+Z */
+    case 0x009C: push_rem(HAL_KEY_PGUP,     0,            0x4B, is_repeat); break; /* Ch+ -> PgUp */
+    case 0x009D: push_rem(HAL_KEY_PGDN,     0,            0x4E, is_repeat); break; /* Ch- -> PgDn */
+    case 0x00E9: push_rem(HAL_KEY_VOL_UP,   0,            0x80, is_repeat); break; /* Vol+ -> ELF passthrough */
+    case 0x00EA: push_rem(HAL_KEY_VOL_DOWN, 0,            0x81, is_repeat); break; /* Vol- -> ELF passthrough */
+    case 0x00E2: if (!is_repeat) push_rem(HAL_KEY_MUTE, 0,            0x7F, false); break; /* Mute -> ELF passthrough */
     default:
-        ESP_LOGI(TAG, "Unmapped Consumer Usage: 0x%04X", (unsigned)usage);
+        /* Home (0x0223), bottom 6 keys (Play/Next/Prev/Browser/Music/Search), Voice (0x00CF): intentionally unmapped */
+        ESP_LOGD(TAG, "Ignored remote Consumer Usage: 0x%04X", (unsigned)usage);
         break;
     }
 }
@@ -199,10 +185,9 @@ static void stop_repeat(void)
     }
 }
 
-static void arm_repeat(uint8_t kind, uint8_t mod, uint16_t code)
+static void arm_repeat(uint8_t kind, uint16_t code)
 {
     s_rep_kind = kind;
-    s_rep_mod  = mod;
     s_rep_code = code;
     if (s_rep_timer) {
         esp_timer_stop(s_rep_timer);
@@ -214,7 +199,7 @@ static void rep_timer_cb(void *arg)
 {
     (void)arg;
     if (s_rep_kind == 1 && s_rep_code != 0) {
-        hal_input_push_hid_repeat(s_rep_mod, (uint8_t)s_rep_code);
+        dispatch_kbd_code((uint8_t)s_rep_code, true);
         esp_timer_start_once(s_rep_timer, REPEAT_PERIOD_US);
     } else if (s_rep_kind == 2 && s_rep_code != 0) {
         dispatch_consumer_usage(s_rep_code, true);
@@ -233,11 +218,25 @@ void hal_remote_init(void)
         };
         esp_timer_create(&args, &s_rep_timer);
     }
+    if (!s_back_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = back_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "rem_back",
+        };
+        esp_timer_create(&args, &s_back_timer);
+    }
 }
 
 void hal_remote_on_disconnect(void)
 {
     stop_repeat();
+    if (s_back_timer) esp_timer_stop(s_back_timer);
+    portENTER_CRITICAL(&s_back_mux);
+    s_back_kind       = 0;
+    s_back_long_fired = false;
+    portEXIT_CRITICAL(&s_back_mux);
     memset(s_prev_kbd, 0, sizeof(s_prev_kbd));
     memset(s_prev_cons, 0, sizeof(s_prev_cons));
     if (s_prev_mouse_btn & 1) {
@@ -249,7 +248,6 @@ void hal_remote_on_disconnect(void)
 static void handle_kbd_report(const uint8_t *data, size_t len)
 {
     if (len < 8) return;
-    uint8_t mod = data[0];
     const uint8_t *keys = &data[2];
 
     uint8_t newest_rep = 0;
@@ -261,15 +259,23 @@ static void handle_kbd_report(const uint8_t *data, size_t len)
             if (s_prev_kbd[j] == kc) { was_down = true; break; }
         }
         if (!was_down) {
-            hal_input_push_hid_key(mod, kc);
+            dispatch_kbd_code(kc, false);
             if (is_kbd_repeatable(kc)) newest_rep = kc;
         }
+    }
+
+    bool back_still_down = false;
+    for (int i = 0; i < 6; i++) {
+        if (keys[i] == 0x29) { back_still_down = true; break; }
+    }
+    if (!back_still_down) {
+        back_press_end(1);
     }
 
     memcpy(s_prev_kbd, keys, 6);
 
     if (newest_rep) {
-        arm_repeat(1, mod, newest_rep);
+        arm_repeat(1, newest_rep);
     } else if (s_rep_kind == 1) {
         bool still_held = false;
         for (int i = 0; i < 6; i++) {
@@ -298,11 +304,15 @@ static void handle_consumer_report(const uint8_t *data, size_t len)
         }
     }
 
+    if (cur[0] != 0x0224 && cur[1] != 0x0224) {
+        back_press_end(2);
+    }
+
     s_prev_cons[0] = cur[0];
     s_prev_cons[1] = cur[1];
 
     if (newest_rep) {
-        arm_repeat(2, 0, newest_rep);
+        arm_repeat(2, newest_rep);
     } else if (s_rep_kind == 2) {
         if (cur[0] != s_rep_code && cur[1] != s_rep_code) {
             stop_repeat();
@@ -323,8 +333,8 @@ static void handle_mouse_report(const uint8_t *data, size_t len)
         return;
     }
 
-    bool left_now  = (btn & 0x01) != 0;
-    bool left_prev = (s_prev_mouse_btn & 0x01) != 0;
+    bool left_now   = (btn & 0x01) != 0;
+    bool left_prev  = (s_prev_mouse_btn & 0x01) != 0;
     bool right_rise = ((btn & 0x02) != 0) && ((s_prev_mouse_btn & 0x02) == 0);
     s_prev_mouse_btn = btn;
 
@@ -335,15 +345,14 @@ static void handle_mouse_report(const uint8_t *data, size_t len)
     }
 
     if (right_rise) {
-        hal_input_push_hid_key(0, 0x29); /* Right click -> Esc */
+        hal_input_push_remote_key(LV_KEY_ESC, 0, 0x29); /* Right click -> Back/Esc */
         return;
     }
 
-    /* Smart Air Mouse OK fallback: if cursor is hidden (accidental Mouse button toggle),
-     * map Left Button press to Enter/OK so navigation never breaks. */
+    /* Smart Air Mouse OK fallback when cursor is hidden */
     if (!hal_input_is_mouse_active()) {
         if (left_now && !left_prev) {
-            hal_input_push_hid_key(0, 0x28); /* Enter */
+            hal_input_push_remote_key(LV_KEY_ENTER, 0, 0x28); /* Left click -> OK/Enter */
         }
         return;
     }
@@ -364,7 +373,7 @@ void hal_remote_on_hid_report(uint8_t report_id, const uint8_t *data, size_t len
     case 3: handle_mouse_report(data, len); break;
     default:
         /* Heuristic fallback if peer lacks Report Reference descriptor */
-        if (len == 8)      handle_kbd_report(data, len);
+        if (len == 8)                  handle_kbd_report(data, len);
         else if (len == 5 || len == 2) handle_consumer_report(data, len);
         else if (len == 4 || len == 3) handle_mouse_report(data, len);
         break;

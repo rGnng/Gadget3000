@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include <time.h>
 #include "bsp/esp-bsp.h"
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -127,7 +128,7 @@ static int item_count(settings_tab_t tab)
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
     case SET_TAB_LANGUAGE:  return 2;
-    case SET_TAB_NEXTCLOUD: return 7;
+    case SET_TAB_NEXTCLOUD: return 6;
     case SET_TAB_BLUETOOTH: return 2 + (int)s_bt_paired_n + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
     default:                return 0;
@@ -860,8 +861,7 @@ static void activate_item(int idx)
         else if (idx == 2) { open_edit_modal(EDIT_NC_USER); }
         else if (idx == 3) { open_edit_modal(EDIT_NC_PASS); }
         else if (idx == 4) { open_edit_modal(EDIT_NC_DIR); }
-        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_test_async(); ui_shell_toast("Testing..."); render_panel(); }
-        else if (idx == 6) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); ui_shell_toast("Syncing..."); render_panel(); }
+        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); ui_shell_toast("Syncing..."); render_panel(); }
         break;
     case SET_TAB_BLUETOOTH: {
         int scan_idx = 1 + (int)s_bt_paired_n;
@@ -1307,8 +1307,7 @@ static void render_panel(void)
         make_opt_row(s_body, "Username",  usr_s,                       foc && s_idx == 2, on_row_click, (void *)2, NULL);
         make_opt_row(s_body, "Password",  pw_s,                        foc && s_idx == 3, on_row_click, (void *)3, NULL);
         make_opt_row(s_body, "Folder",    dir_s,                       foc && s_idx == 4, on_row_click, (void *)4, NULL);
-        make_opt_row(s_body, "Test",      "",                          foc && s_idx == 5, on_row_click, (void *)5, NULL);
-        make_opt_row(s_body, "Sync Now",  sync_msg,                    foc && s_idx == 6, on_row_click, (void *)6, &s_live_nc_lbl);
+        make_opt_row(s_body, "Sync Now",  sync_msg,                    foc && s_idx == 5, on_row_click, (void *)5, &s_live_nc_lbl);
         make_info_row(s_body, "Notify Push", g3k_nextcloud_push_status(), G3K_COL_TEXT, &s_live_nc_push_lbl);
         break;
     }
@@ -1407,7 +1406,7 @@ static void render_panel(void)
 
         make_opt_row(s_body, "Go to Tab5Launcher", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Reboot",       "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
-        make_info_row(s_body, "Version", G3K_APP_VERSION, G3K_COL_TEXT_MUTED, NULL);
+        make_info_row(s_body, "Version", esp_app_get_description()->version, G3K_COL_TEXT_MUTED, NULL);
         make_info_row(s_body, "SD Card", sd_str, G3K_COL_TEXT_MUTED, &s_live_sd_lbl);
         make_info_row(s_body, "Memory",  mem, G3K_COL_TEXT_MUTED, &s_live_mem_lbl);
         make_info_row(s_body, "Power",   bat, G3K_COL_TEXT_MUTED, &s_live_bat_lbl);

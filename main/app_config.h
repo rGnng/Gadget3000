@@ -4,7 +4,6 @@
 #include <stdbool.h>
 
 #define G3K_APP_NAME          "Gadget3000"
-#define G3K_APP_VERSION       "0.1.0"
 #define G3K_HW_TARGET         "M5Stack Tab5 (ESP32-P4 + ESP32-C6)"
 
 /* Landscape 1280x720 (rotated from native 720x1280 MIPI-DSI) */

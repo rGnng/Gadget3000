@@ -296,9 +296,9 @@ static bool hid_code_to_ui_key(uint8_t code, uint8_t mod, ui_key_t *out)
     case 0x30: *out = UI_KEY_SCREEN_NEXT; return true; /* ] */
     case 0x06: *out = UI_KEY_CONTEXT;     return true; /* C */
     case 0x2C: *out = UI_KEY_ENTER;       return true; /* Space -> Play/Pause or activate */
-    case 0x2E: case 0x57: *out = UI_KEY_VOLUME_UP;   return true; /* = / + */
-    case 0x2D: case 0x56: *out = UI_KEY_VOLUME_DOWN; return true; /* - */
-    case 0x10: *out = UI_KEY_MUTE;        return true; /* M */
+    case 0x2E: case 0x57: case 0x80: *out = UI_KEY_VOLUME_UP;   return true; /* = / + / HID Vol+ */
+    case 0x2D: case 0x56: case 0x81: *out = UI_KEY_VOLUME_DOWN; return true; /* - / HID Vol- */
+    case 0x10: case 0x7F: *out = UI_KEY_MUTE;        return true; /* M / HID Mute */
     case 0x16: *out = UI_KEY_SHUFFLE;     return true; /* S */
     case 0x15: *out = UI_KEY_REPEAT;      return true; /* R */
     case 0x14: *out = UI_KEY_QUEUE;       return true; /* Q */

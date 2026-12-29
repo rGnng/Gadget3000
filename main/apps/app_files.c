@@ -441,6 +441,7 @@ static void confirm_delete_modal(void)
 
     int rc = is_dir ? delete_recursive(full, 0) : unlink(full);
     if (rc == 0) {
+        if (is_inside_g3k(full)) g3k_nextcloud_notify_dirty();
         hal_audio_play(HAL_SFX_CONFIRM);
         if (s_selected > 0) s_selected--;
         refresh_dir(NULL);

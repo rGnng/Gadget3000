@@ -95,6 +95,9 @@ uint32_t hal_input_hid_to_lvkey(uint8_t mod, uint8_t code)
     case 0x50: return LV_KEY_LEFT;
     case 0x51: return LV_KEY_DOWN;
     case 0x52: return LV_KEY_UP;
+    case 0x7F: return HAL_KEY_MUTE;
+    case 0x80: return HAL_KEY_VOL_UP;
+    case 0x81: return HAL_KEY_VOL_DOWN;
     default: break;
     }
 
@@ -161,6 +164,28 @@ void hal_input_push_gamepad_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_key
     if (!s_key_q) return;
     if (uxQueueMessagesWaiting(s_key_q) > 0) return;
     key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD };
+    xQueueSend(s_key_q, &ev, 0);
+}
+
+void hal_input_push_remote_key(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode)
+{
+    if (lv_key == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    s_mouse_active_until_us = 0;
+    s_input_mode = HAL_INPUT_MODE_REMOTE;
+    if (!s_key_q) return;
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_REMOTE };
+    xQueueSend(s_key_q, &ev, 0);
+}
+
+void hal_input_push_remote_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode)
+{
+    if (lv_key == 0) return;
+    if (hal_power_wake_if_asleep()) return;
+    s_input_mode = HAL_INPUT_MODE_REMOTE;
+    if (!s_key_q) return;
+    if (uxQueueMessagesWaiting(s_key_q) > 0) return;
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_REMOTE };
     xQueueSend(s_key_q, &ev, 0);
 }
 

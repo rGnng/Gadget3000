@@ -60,6 +60,14 @@ def dpad_base() -> str:
     )
 
 
+def remote_ring_base() -> str:
+    """Crisp 22x22 circular remote navigation ring with subtle OK center."""
+    return (
+        '  <circle cx="11" cy="11" r="9.6" fill="none" stroke="currentColor" stroke-width="1.35"/>\n'
+        '  <circle cx="11" cy="11" r="2.2" fill="none" stroke="currentColor" stroke-width="1.15" opacity="0.55"/>\n'
+    )
+
+
 def wrap_svg(w: int, h: int, body: str) -> str:
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
@@ -402,6 +410,86 @@ ICONS = [
         '  <path d="M39.4 7.5 H44.2 M41.8 7.5 V14.5" '
         'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
     ),
+    # ==================== BLE REMOTE BUTTON SVG ICONS ====================
+    (
+        "rm_up_down", 22, 22,
+        remote_ring_base() +
+        # Filled Up & Down directional triangles on remote ring
+        '  <path d="M11 3.3 L13.7 6.8 H8.3 Z" fill="currentColor"/>\n'
+        '  <path d="M11 18.7 L13.7 15.2 H8.3 Z" fill="currentColor"/>\n'
+    ),
+    (
+        "rm_left_right", 22, 22,
+        remote_ring_base() +
+        # Filled Left & Right directional triangles on remote ring
+        '  <path d="M3.3 11 L6.8 8.3 V13.7 Z" fill="currentColor"/>\n'
+        '  <path d="M18.7 11 L15.2 8.3 V13.7 Z" fill="currentColor"/>\n'
+    ),
+    (
+        "rm_dpad", 22, 22,
+        remote_ring_base() +
+        # All 4 directional triangles on remote ring
+        '  <path d="M11 3.3 L13.4 6.5 H8.6 Z" fill="currentColor"/>\n'
+        '  <path d="M11 18.7 L13.4 15.5 H8.6 Z" fill="currentColor"/>\n'
+        '  <path d="M3.3 11 L6.5 8.6 V13.4 Z" fill="currentColor"/>\n'
+        '  <path d="M18.7 11 L15.5 8.6 V13.4 Z" fill="currentColor"/>\n'
+    ),
+    (
+        "rm_left", 22, 22,
+        remote_ring_base() +
+        # Highlighted Left triangle on remote ring
+        '  <path d="M3.2 11 L7.0 8.1 V13.9 Z" fill="currentColor"/>\n'
+    ),
+    (
+        "rm_ok", 28, 22,
+        pad_pill_frame(0, 28) +
+        # Crisp geometric O K inside pill
+        '  <rect x="6.6" y="7.4" width="5.2" height="7.2" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.45"/>\n'
+        '  <path d="M15.4 7.4 V14.6 M20.6 7.4 L15.8 11 L20.8 14.6" '
+        'stroke="currentColor" stroke-width="1.45" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "rm_back", 22, 22,
+        pad_circle_frame(11.0) +
+        # Classic remote U-turn Back arrow inside circle
+        '  <path d="M9.4 6.4 L6.4 9.0 L9.4 11.6 M6.8 9.0 H12.6 C14.6 9.0 15.6 10.2 15.6 11.9 C15.6 13.6 14.6 14.7 12.6 14.7 H8.8" '
+        'fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "rm_back_hold", 58, 22,
+        pad_circle_frame(11.0) +
+        # Circular Back arrow on left (0..22)
+        '  <path d="M9.4 6.4 L6.4 9.0 L9.4 11.6 M6.8 9.0 H12.6 C14.6 9.0 15.6 10.2 15.6 11.9 C15.6 13.6 14.6 14.7 12.6 14.7 H8.8" '
+        'fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>\n' +
+        # Pill badge "HOLD" on right (24..58)
+        pad_pill_frame(24, 34) +
+        # H O L D (y=7.5..14.5)
+        '  <path d="M29.2 7.5 V14.5 M33.0 7.5 V14.5 M29.2 11 H33.0" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <rect x="35.6" y="7.5" width="4.2" height="7.0" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/>\n'
+        '  <path d="M42.4 7.5 V14.5 H45.8" '
+        'stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+        '  <path d="M48.2 7.5 V14.5 H50.8 C52.2 14.5 52.8 13.4 52.8 11 C52.8 8.6 52.2 7.5 50.8 7.5 Z" '
+        'fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>\n'
+    ),
+    (
+        "rm_menu", 22, 22,
+        pad_circle_frame(11.0) +
+        # Classic remote 3-bar Menu glyph inside circle
+        '  <path d="M6.8 7.6 H15.2 M6.8 11 H15.2 M6.8 14.4 H15.2" '
+        'stroke="currentColor" stroke-width="1.65" stroke-linecap="square"/>\n'
+    ),
+    (
+        "rm_ch", 38, 22,
+        pad_pill_frame(0, 38) +
+        # Remote CH +/- page rocker badge: C H + up/down arrows
+        '  <path d="M12.2 7.5 H8.2 V14.5 H12.2" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        '  <path d="M15.6 7.5 V14.5 M20.4 7.5 V14.5 M15.6 11 H20.4" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        '  <path d="M27.8 6.4 L30.6 9.6 H25.0 Z" fill="currentColor"/>\n'
+        '  <path d="M27.8 15.6 L30.6 12.4 H25.0 Z" fill="currentColor"/>\n'
+    ),
 ]
 
 
@@ -523,8 +611,8 @@ def main():
         + "\n\n"
         "/* Lookup keycap SVG bitmap by canonical hint key string (e.g. \"Up/Down\", \"Enter\", \"C\") */\n"
         "const lv_image_dsc_t *ui_key_icon_for(const char *key);\n"
-        "/* Mode-aware lookup: returns gamepad button SVG when gamepad_mode=true, else keyboard keycap */\n"
-        "const lv_image_dsc_t *ui_key_icon_for_mode(const char *key, bool gamepad_mode);\n\n"
+        "/* Mode-aware lookup: mode 0=keyboard, 1=gamepad, 2=BLE remote (unmapped falls back to keyboard) */\n"
+        "const lv_image_dsc_t *ui_key_icon_for_mode(const char *key, int input_mode);\n\n"
         "#ifdef __cplusplus\n"
         "}\n"
         "#endif\n",
@@ -566,10 +654,10 @@ def main():
         "    if (strcasecmp(key, \"/\") == 0)             return &g3k_key_icon_slash;\n"
         "    return NULL;\n"
         "}\n\n"
-        "const lv_image_dsc_t *ui_key_icon_for_mode(const char *key, bool gamepad_mode)\n"
+        "const lv_image_dsc_t *ui_key_icon_for_mode(const char *key, int input_mode)\n"
         "{\n"
         "    if (!key) return NULL;\n"
-        "    if (gamepad_mode) {\n"
+        "    if (input_mode == 1) { /* HAL_INPUT_MODE_GAMEPAD */\n"
         "        if (strcasecmp(key, \"Up/Down\") == 0)       return &g3k_key_icon_gp_up_down;\n"
         "        if (strcasecmp(key, \"Left/Right\") == 0)    return &g3k_key_icon_gp_left_right;\n"
         "        if (strcasecmp(key, \"Arrows\") == 0)        return &g3k_key_icon_gp_dpad;\n"
@@ -582,6 +670,16 @@ def main():
         "        if (strcasecmp(key, \"Ctrl+[/]\") == 0 || strcasecmp(key, \"Ctrl+[]\") == 0) return &g3k_key_icon_gp_l2r2;\n"
         "        if (strcasecmp(key, \"Alt+Z\") == 0)         return &g3k_key_icon_gp_start;\n"
         "        if (strcasecmp(key, \"Alt+Q\") == 0)         return &g3k_key_icon_gp_select;\n"
+        "    } else if (input_mode == 2) { /* HAL_INPUT_MODE_REMOTE */\n"
+        "        if (strcasecmp(key, \"Up/Down\") == 0)       return &g3k_key_icon_rm_up_down;\n"
+        "        if (strcasecmp(key, \"Left/Right\") == 0)    return &g3k_key_icon_rm_left_right;\n"
+        "        if (strcasecmp(key, \"Arrows\") == 0)        return &g3k_key_icon_rm_dpad;\n"
+        "        if (strcasecmp(key, \"Left\") == 0)          return &g3k_key_icon_rm_left;\n"
+        "        if (strcasecmp(key, \"Enter\") == 0)         return &g3k_key_icon_rm_ok;\n"
+        "        if (strcasecmp(key, \"Esc\") == 0)           return &g3k_key_icon_rm_back;\n"
+        "        if (strcasecmp(key, \"Alt+Q\") == 0)         return &g3k_key_icon_rm_back_hold;\n"
+        "        if (strcasecmp(key, \"Alt+Z\") == 0)         return &g3k_key_icon_rm_menu;\n"
+        "        if (strcasecmp(key, \"PgUp/PgDn\") == 0 || strcasecmp(key, \"Page\") == 0) return &g3k_key_icon_rm_ch;\n"
         "    }\n"
         "    return ui_key_icon_for(key);\n"
         "}\n",

@@ -18,12 +18,13 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
   - **Weather**: Open-Meteo current + 24h hourly + 7-day forecast with city search & local cache.
   - **Calendar**: Gregorian month grid with Nextcloud CalDAV (`VEVENT`) agenda.
   - **NetDiag**: Interface/link telemetry, ICMP Ping, RFC 1035 DNS NSLookup (`A`/`AAAA`/`CNAME`/`MX`/`NS`/`TXT`/`PTR`), ICMP Traceroute, parallel TCP Port Scan with banner grab, HTTP/TLS Probe, and `/24` LAN ICMP sweep.
-- **Nextcloud Sync**: Power-aware automatic WebDAV sync for `/sdcard/Gadget3000` (TLS keep-alive session reuse, sleep-paused, exponential backoff, skips `/dict` and `/fonts`).
-- **Peripherals & Power**: USB HID keyboard/mouse, Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding + Air Mouse), auto-dim (monochrome darkened), auto-sleep, and auto turn-off.
+- **ELF Apps**: Dynamic RISC-V ELF app loader (`/sdcard/Gadget3000/apps/*.elf`) with embedded `.g3k_meta` name/version headers, grayscale freeze-frame system menu overlay, and built-in HTTP `:80` Bootstrap web portal (`http://<device-ip>/`) for uploading/launching ELF apps and editing live app config. Bundled apps in `elf_apps/`: **Apotris**, **Dr. Mario**, and **MPD Remote**.
+- **Nextcloud Sync**: Power-aware 3-way bidirectional WebDAV sync for `/sdcard/Gadget3000` (deletion propagation, newer-wins conflict resolution, OCS User ID resolution for email logins, `notify_push` WebSocket real-time updates, TLS keep-alive session reuse, sleep-paused, exponential backoff; static `/sdcard/dict` and `/sdcard/fonts` stay local).
+- **Peripherals & Power**: USB HID keyboard/mouse, USB game controllers (XInput / Switch / HID), Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding, Air Mouse, long-press Back for `Alt+Q`, Ch+/Ch- paging, Vol/Mute passthrough to ELF apps), adaptive keyboard/gamepad/remote keybar icons, touch enable/disable toggle, auto-dim (monochrome contrast compression below 50% backlight), auto-sleep, and auto turn-off.
 
-## SD Card Fonts
+## Embedded Fonts
 
-TrueType fonts are loaded once from `/sdcard/fonts/` into PSRAM at boot (with automatic fallback to built-in LVGL Montserrat if missing). Copy the 4 files from `assets/fonts/` to `/sdcard/fonts/`:
+TrueType fonts from `assets/fonts/` are embedded directly into firmware (`.rodata` XIP in PSRAM, zero SD card I/O at boot):
 
 - `Inter-Regular.ttf`
 - `Inter-SemiBold.ttf`
@@ -47,5 +48,7 @@ python3 tools/convert_apple_dict.py
 
 ```bash
 idf.py build
-python tools/deploy_tab5.py -p /dev/cu.usbmodem*
+python3 tools/deploy_tab5.py -p /dev/cu.usbmodem*
 ```
+
+`deploy_tab5.py` flashes directly via `esptool` while preserving Tab5Launcher (`--via-sd` is available as an optional fallback).

@@ -22,6 +22,7 @@
 #include "esp_heap_caps.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "bsp/esp-bsp.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 
 static const char *TAG = "gadget3000";
@@ -47,7 +48,7 @@ static void wireless_init_task(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "Starting %s v%s (%s)", G3K_APP_NAME, G3K_APP_VERSION, G3K_HW_TARGET);
+    ESP_LOGI(TAG, "Starting %s %s (%s)", G3K_APP_NAME, esp_app_get_description()->version, G3K_HW_TARGET);
 
     /* 1. NVS */
     esp_err_t ret = nvs_flash_init();

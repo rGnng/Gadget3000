@@ -27,14 +27,18 @@ extern "C" {
 #define HAL_IS_QUIT_KEY(lv_key, mod, hid) \
     (((mod) & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0 && ((hid) == 0x14 || (lv_key) == 'q' || (lv_key) == 'Q'))
 
-/* Extended non-ASCII navigation keys */
-#define HAL_KEY_PGUP    0xE001
-#define HAL_KEY_PGDN    0xE002
+/* Extended non-ASCII navigation & media passthrough keys */
+#define HAL_KEY_PGUP     0xE001
+#define HAL_KEY_PGDN     0xE002
+#define HAL_KEY_VOL_UP   0xE003
+#define HAL_KEY_VOL_DOWN 0xE004
+#define HAL_KEY_MUTE     0xE005
 
 /* Active UI input source for bottom tooltip rendering (defaults to keyboard) */
 typedef enum {
     HAL_INPUT_MODE_KEYBOARD = 0,
     HAL_INPUT_MODE_GAMEPAD  = 1,
+    HAL_INPUT_MODE_REMOTE   = 2,
 } hal_input_mode_t;
 
 typedef bool (*hal_key_intercept_cb_t)(uint32_t lv_key, uint8_t hid_mod, uint8_t hid_code, void *ctx);
@@ -56,6 +60,10 @@ void hal_input_push_hid_repeat(uint8_t modifier, uint8_t hid_keycode);
 /* Push a gamepad-translated UI navigation/action key (switches tooltips to gamepad mode) */
 void hal_input_push_gamepad_key(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode);
 void hal_input_push_gamepad_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode);
+
+/* Push a BLE remote-translated key (switches tooltips to remote mode) */
+void hal_input_push_remote_key(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode);
+void hal_input_push_remote_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode);
 
 /* Push a direct ASCII/LVGL key */
 void hal_input_push_key(uint32_t lv_key);

@@ -52,4 +52,8 @@ idf_component_register(
         "."
     EMBED_FILES
         "../assets/ime/ime_dict.bin"
+        "../assets/fonts/Inter-Regular.ttf"
+        "../assets/fonts/Inter-SemiBold.ttf"
+        "../assets/fonts/JetBrainsMono-Regular.ttf"
+        "../assets/fonts/NotoSansSC-Subset.ttf"
 )

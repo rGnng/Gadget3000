@@ -1,4 +1,5 @@
 #include "core/caldav.h"
+#include "core/nextcloud.h"
 #include "core/sys_state.h"
 #include "hal/hal_tab5_kbd.h"
 #include "hal/hal_sdcard.h"
@@ -894,10 +895,11 @@ void g3k_caldav_load_cache(void)
 /* ==================== CALDAV OPERATIONS ==================== */
 static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc)
 {
-    char base[160], enc_user[128], url[384];
+    char base[160], dav_user[96], enc_user[192], url[448];
     snprintf(base, sizeof(base), "%s", nc->url);
     strip_trailing_slash(base);
-    url_encode_seg(nc->username, enc_user, sizeof(enc_user));
+    g3k_nextcloud_resolve_dav_user(nc, dav_user, sizeof(dav_user));
+    url_encode_seg(dav_user, enc_user, sizeof(enc_user));
     snprintf(url, sizeof(url), "%s/remote.php/dav/calendars/%s/", base, enc_user);
 
     static const char *k_propfind =

@@ -979,7 +979,6 @@ static void render_key_hints(const g3k_hint_t *hints, size_t count, hal_input_mo
 {
     if (!s_key_hints) return;
     s_rendered_input_mode = mode;
-    const bool gp_mode = (mode == HAL_INPUT_MODE_GAMEPAD);
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_clean(s_key_hints);
 
@@ -994,7 +993,7 @@ static void render_key_hints(const g3k_hint_t *hints, size_t count, hal_input_mo
         lv_obj_set_flex_align(item, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(item, 7, 0);
 
-        const lv_image_dsc_t *ico = ui_key_icon_for_mode(hints[i].key, gp_mode);
+        const lv_image_dsc_t *ico = ui_key_icon_for_mode(hints[i].key, (int)mode);
         if (ico) {
             lv_obj_t *img = lv_image_create(item);
             lv_image_set_src(img, ico);
@@ -1262,6 +1261,9 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
     /* 4. If user is typing in custom editor or textarea/dropdown:
      *    route through IME first, allow Alt+Z (menu) and Ctrl+S/Cmd+S (save). */
     if (ui_shell_is_typing()) {
+        if (lv_key == HAL_KEY_VOL_UP || lv_key == HAL_KEY_VOL_DOWN || lv_key == HAL_KEY_MUTE) {
+            return true;
+        }
         bool save_mod = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL | HAL_MOD_LGUI | HAL_MOD_RGUI)) != 0;
         bool is_save  = save_mod && (hid == 0x16 || lv_key == 0x13);
         if (HAL_IS_MENU_KEY(lv_key, mod, hid) || is_save) {
@@ -1294,6 +1296,11 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
 
     /* 5. Active app menu-driven keyboard handler */
     if (s_app_key_cb && s_app_key_cb(lv_key, mod, hid, s_app_key_ctx)) {
+        return true;
+    }
+
+    /* 5b. Media volume/mute keys are passthrough-only for ELF apps; never control system audio */
+    if (lv_key == HAL_KEY_VOL_UP || lv_key == HAL_KEY_VOL_DOWN || lv_key == HAL_KEY_MUTE) {
         return true;
     }
 

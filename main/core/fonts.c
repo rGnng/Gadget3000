@@ -1,76 +1,29 @@
 #include "core/fonts.h"
-#include "hal/hal_sdcard.h"
 #include "app_config.h"
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 static const char *TAG = "g3k_fonts";
 
-/* TrueType font files loaded once from SD card (/sdcard/fonts/) into PSRAM.
- * Keeps firmware ~2.7 MB smaller with identical PSRAM footprint & zero SD I/O during render. */
+/* TrueType font files embedded in firmware (.rodata XIP in PSRAM -> zero SD I/O at boot). */
+extern const uint8_t _binary_Inter_Regular_ttf_start[];
+extern const uint8_t _binary_Inter_Regular_ttf_end[];
+extern const uint8_t _binary_Inter_SemiBold_ttf_start[];
+extern const uint8_t _binary_Inter_SemiBold_ttf_end[];
+extern const uint8_t _binary_JetBrainsMono_Regular_ttf_start[];
+extern const uint8_t _binary_JetBrainsMono_Regular_ttf_end[];
+extern const uint8_t _binary_NotoSansSC_Subset_ttf_start[];
+extern const uint8_t _binary_NotoSansSC_Subset_ttf_end[];
+
 typedef struct {
-    uint8_t *data;
-    size_t   size;
-    bool     attempted;
-} sd_font_buf_t;
+    const uint8_t *data;
+    size_t         size;
+} emb_font_buf_t;
 
-static sd_font_buf_t s_ttf_inter_reg;
-static sd_font_buf_t s_ttf_inter_semi;
-static sd_font_buf_t s_ttf_jb_mono;
-static sd_font_buf_t s_ttf_noto_cjk;
-
-static void load_sd_font_once(sd_font_buf_t *dst, const char *filename)
+static emb_font_buf_t get_emb_font(const uint8_t *start, const uint8_t *end)
 {
-    if (!dst || dst->data) return;
-    /* Do NOT lock out future loads if the SD card has not mounted yet! */
-    if (!hal_sdcard_is_mounted()) return;
-    if (dst->attempted) return;
-    dst->attempted = true;
-
-    char path[160];
-    snprintf(path, sizeof(path), "%s/%s", G3K_DIR_FONTS, filename);
-    struct stat st;
-    if (stat(path, &st) != 0 || st.st_size <= 0) {
-        ESP_LOGW(TAG, "Font not found on SD: %s (using built-in fallback)", path);
-        return;
-    }
-
-    size_t sz = (size_t)st.st_size;
-    uint8_t *buf = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) {
-        ESP_LOGE(TAG, "PSRAM alloc failed for font %s (%u B)", filename, (unsigned)sz);
-        return;
-    }
-
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        free(buf);
-        ESP_LOGW(TAG, "Failed to open font %s", path);
-        return;
-    }
-    size_t rd = fread(buf, 1, sz, fp);
-    fclose(fp);
-    if (rd != sz) {
-        free(buf);
-        ESP_LOGW(TAG, "Short read on font %s (%u/%u B)", path, (unsigned)rd, (unsigned)sz);
-        return;
-    }
-
-    dst->data = buf;
-    dst->size = sz;
-    ESP_LOGI(TAG, "Loaded SD font %s (%u KB -> PSRAM)", filename, (unsigned)(sz / 1024));
-}
-
-static void ensure_sd_fonts_loaded(void)
-{
-    load_sd_font_once(&s_ttf_inter_reg,  "Inter-Regular.ttf");
-    load_sd_font_once(&s_ttf_inter_semi, "Inter-SemiBold.ttf");
-    load_sd_font_once(&s_ttf_jb_mono,    "JetBrainsMono-Regular.ttf");
-    load_sd_font_once(&s_ttf_noto_cjk,   "NotoSansSC-Subset.ttf");
+    emb_font_buf_t b = { start, (end > start) ? (size_t)(end - start) : 0 };
+    return b;
 }
 
 static g3k_fonts_t s_fonts;
@@ -284,7 +237,7 @@ static void destroy_ttf_unique(lv_font_t *const *fonts, size_t n)
     }
 }
 
-static lv_font_t *make_ttf_buf(const sd_font_buf_t *src, int32_t px,
+static lv_font_t *make_ttf_buf(const emb_font_buf_t *src, int32_t px,
                                size_t cache_size, const lv_font_t *fallback)
 {
     px = clamp_px(px);
@@ -303,27 +256,28 @@ static lv_font_t *make_ttf_buf(const sd_font_buf_t *src, int32_t px,
 
 static void build_fonts(int delta_px)
 {
-    ensure_sd_fonts_loaded();
-    const sd_font_buf_t *semi_src = s_ttf_inter_semi.data ? &s_ttf_inter_semi : &s_ttf_inter_reg;
+    const emb_font_buf_t ttf_inter_reg  = get_emb_font(_binary_Inter_Regular_ttf_start,         _binary_Inter_Regular_ttf_end);
+    const emb_font_buf_t ttf_inter_semi = get_emb_font(_binary_Inter_SemiBold_ttf_start,        _binary_Inter_SemiBold_ttf_end);
+    const emb_font_buf_t ttf_jb_mono    = get_emb_font(_binary_JetBrainsMono_Regular_ttf_start, _binary_JetBrainsMono_Regular_ttf_end);
+    const emb_font_buf_t ttf_noto_cjk   = get_emb_font(_binary_NotoSansSC_Subset_ttf_start,     _binary_NotoSansSC_Subset_ttf_end);
 
-    /* Shared CJK fallback instances -> chain to LVGL Montserrat symbols.
-     * Step up fallback bitmap sizes for Large (delta >= 12) so font sizing visibly works even without SD. */
+    /* Shared CJK fallback instances -> chain to LVGL Montserrat symbols. */
     const lv_font_t *fb_sm = (delta_px >= 12) ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
     const lv_font_t *fb_md = (delta_px >= 12) ? &lv_font_montserrat_24 : &lv_font_montserrat_20;
-    s_fonts.cjk_sm = make_ttf_buf(&s_ttf_noto_cjk, 15 + delta_px, 256 * 1024, fb_sm);
-    s_fonts.cjk_md = make_ttf_buf(&s_ttf_noto_cjk, 18 + delta_px, 192 * 1024, fb_md);
-    s_fonts.cjk_lg = make_ttf_buf(&s_ttf_noto_cjk, 22 + delta_px,  96 * 1024, &lv_font_montserrat_24);
+    s_fonts.cjk_sm = make_ttf_buf(&ttf_noto_cjk,   15 + delta_px, 256 * 1024, fb_sm);
+    s_fonts.cjk_md = make_ttf_buf(&ttf_noto_cjk,   18 + delta_px, 192 * 1024, fb_md);
+    s_fonts.cjk_lg = make_ttf_buf(&ttf_noto_cjk,   22 + delta_px,  96 * 1024, &lv_font_montserrat_24);
 
-    s_fonts.ui_xs      = make_ttf_buf(&s_ttf_inter_reg, 13 + delta_px, 32 * 1024, s_fonts.cjk_sm);
-    s_fonts.ui_sm      = make_ttf_buf(&s_ttf_inter_reg, 15 + delta_px, 48 * 1024, s_fonts.cjk_sm);
-    s_fonts.ui_md      = make_ttf_buf(&s_ttf_inter_reg, 18 + delta_px, 64 * 1024, s_fonts.cjk_md);
-    s_fonts.ui_bold_sm = make_ttf_buf(semi_src,         15 + delta_px, 48 * 1024, s_fonts.cjk_sm);
-    s_fonts.ui_bold_md = make_ttf_buf(semi_src,         18 + delta_px, 64 * 1024, s_fonts.cjk_md);
-    s_fonts.ui_lg      = make_ttf_buf(semi_src,         22 + delta_px, 64 * 1024, s_fonts.cjk_lg);
-    s_fonts.ui_xl      = make_ttf_buf(semi_src,         30 + delta_px, 64 * 1024, s_fonts.cjk_lg);
+    s_fonts.ui_xs      = make_ttf_buf(&ttf_inter_reg,  13 + delta_px, 32 * 1024, s_fonts.cjk_sm);
+    s_fonts.ui_sm      = make_ttf_buf(&ttf_inter_reg,  15 + delta_px, 48 * 1024, s_fonts.cjk_sm);
+    s_fonts.ui_md      = make_ttf_buf(&ttf_inter_reg,  18 + delta_px, 64 * 1024, s_fonts.cjk_md);
+    s_fonts.ui_bold_sm = make_ttf_buf(&ttf_inter_semi, 15 + delta_px, 48 * 1024, s_fonts.cjk_sm);
+    s_fonts.ui_bold_md = make_ttf_buf(&ttf_inter_semi, 18 + delta_px, 64 * 1024, s_fonts.cjk_md);
+    s_fonts.ui_lg      = make_ttf_buf(&ttf_inter_semi, 22 + delta_px, 64 * 1024, s_fonts.cjk_lg);
+    s_fonts.ui_xl      = make_ttf_buf(&ttf_inter_semi, 30 + delta_px, 64 * 1024, s_fonts.cjk_lg);
 
-    s_fonts.mono_sm    = make_ttf_buf(&s_ttf_jb_mono,   14 + delta_px, 128 * 1024, s_fonts.cjk_sm);
-    s_fonts.mono_md    = make_ttf_buf(&s_ttf_jb_mono,   16 + delta_px, 64 * 1024, s_fonts.cjk_md);
+    s_fonts.mono_sm    = make_ttf_buf(&ttf_jb_mono,    14 + delta_px, 128 * 1024, s_fonts.cjk_sm);
+    s_fonts.mono_md    = make_ttf_buf(&ttf_jb_mono,    16 + delta_px,  64 * 1024, s_fonts.cjk_md);
 
     s_fonts.sym_md     = &lv_font_montserrat_20;
     s_fonts.sym_lg     = &lv_font_montserrat_24;
@@ -335,9 +289,7 @@ esp_err_t g3k_fonts_init(int delta_px)
     s_delta_px = delta_px;
     build_fonts(delta_px);
     s_inited = true;
-    ESP_LOGI(TAG, "Fonts initialized (SD TTF: Inter=%d Semi=%d Mono=%d CJK=%d, delta=%+d)",
-             s_ttf_inter_reg.data != NULL, s_ttf_inter_semi.data != NULL,
-             s_ttf_jb_mono.data != NULL, s_ttf_noto_cjk.data != NULL, delta_px);
+    ESP_LOGI(TAG, "Embedded TrueType fonts initialized (delta=%+d)", delta_px);
     return ESP_OK;
 }
 
@@ -390,30 +342,31 @@ int g3k_fonts_get_delta(void)
 
 bool g3k_fonts_has_sd_ttf(void)
 {
-    return s_ttf_inter_reg.data != NULL || s_ttf_inter_semi.data != NULL ||
-           s_ttf_jb_mono.data != NULL || s_ttf_noto_cjk.data != NULL;
+    return true;
 }
 
 bool g3k_fonts_create_editor_set(g3k_editor_fonts_t *out, int zoom_delta)
 {
     if (!out) return false;
-    ensure_sd_fonts_loaded();
-    const sd_font_buf_t *semi_src = s_ttf_inter_semi.data ? &s_ttf_inter_semi : &s_ttf_inter_reg;
+    const emb_font_buf_t ttf_inter_reg  = get_emb_font(_binary_Inter_Regular_ttf_start,         _binary_Inter_Regular_ttf_end);
+    const emb_font_buf_t ttf_inter_semi = get_emb_font(_binary_Inter_SemiBold_ttf_start,        _binary_Inter_SemiBold_ttf_end);
+    const emb_font_buf_t ttf_jb_mono    = get_emb_font(_binary_JetBrainsMono_Regular_ttf_start, _binary_JetBrainsMono_Regular_ttf_end);
+    const emb_font_buf_t ttf_noto_cjk   = get_emb_font(_binary_NotoSansSC_Subset_ttf_start,     _binary_NotoSansSC_Subset_ttf_end);
 
     memset(out, 0, sizeof(*out));
     int d = s_delta_px + zoom_delta;
     out->mono_px = (int)clamp_px(16 + d);
 
-    out->cjk_sm     = make_ttf_buf(&s_ttf_noto_cjk,  15 + d,  64 * 1024, &lv_font_montserrat_16);
-    out->cjk_md     = make_ttf_buf(&s_ttf_noto_cjk,  18 + d, 128 * 1024, &lv_font_montserrat_20);
-    out->cjk_lg     = make_ttf_buf(&s_ttf_noto_cjk,  22 + d,  64 * 1024, &lv_font_montserrat_24);
+    out->cjk_sm     = make_ttf_buf(&ttf_noto_cjk,   15 + d,  64 * 1024, &lv_font_montserrat_16);
+    out->cjk_md     = make_ttf_buf(&ttf_noto_cjk,   18 + d, 128 * 1024, &lv_font_montserrat_20);
+    out->cjk_lg     = make_ttf_buf(&ttf_noto_cjk,   22 + d,  64 * 1024, &lv_font_montserrat_24);
 
-    out->mono_sm    = make_ttf_buf(&s_ttf_jb_mono,   14 + d, 32 * 1024, out->cjk_sm);
-    out->mono_md    = make_ttf_buf(&s_ttf_jb_mono,   16 + d, 48 * 1024, out->cjk_md);
-    out->ui_md      = make_ttf_buf(&s_ttf_inter_reg, 18 + d, 48 * 1024, out->cjk_md);
-    out->ui_bold_sm = make_ttf_buf(semi_src,         15 + d, 32 * 1024, out->cjk_sm);
-    out->ui_bold_md = make_ttf_buf(semi_src,         18 + d, 32 * 1024, out->cjk_md);
-    out->ui_lg      = make_ttf_buf(semi_src,         22 + d, 32 * 1024, out->cjk_lg);
+    out->mono_sm    = make_ttf_buf(&ttf_jb_mono,    14 + d,  32 * 1024, out->cjk_sm);
+    out->mono_md    = make_ttf_buf(&ttf_jb_mono,    16 + d,  48 * 1024, out->cjk_md);
+    out->ui_md      = make_ttf_buf(&ttf_inter_reg,  18 + d,  48 * 1024, out->cjk_md);
+    out->ui_bold_sm = make_ttf_buf(&ttf_inter_semi, 15 + d,  32 * 1024, out->cjk_sm);
+    out->ui_bold_md = make_ttf_buf(&ttf_inter_semi, 18 + d,  32 * 1024, out->cjk_md);
+    out->ui_lg      = make_ttf_buf(&ttf_inter_semi, 22 + d,  32 * 1024, out->cjk_lg);
     return true;
 }
 

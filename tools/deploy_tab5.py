@@ -2,21 +2,23 @@
 """
 Deploy Gadget3000 to M5Stack Tab5 running rGnng/Tab5Launcher (tab5-ui).
 
-Default serial flow (100% software reset, zero esptool hard-resets -> avoids SD card latching):
-  1. Cleanly reboot into Tab5Launcher (`launcher` command) and pause auto-boot
-  2. Upload `build/gadget3000.bin` to SD card `/tab5app/gadget3000.bin` (`tab5app put`)
-  3. Inspect partitions and delete any old `gadget3000` / `gadgets3000` partition
-  4. Flash from SD & auto-launch (`tab5app install gadget3000.bin`)
+Default flow (fast direct esptool, ~10-15s, no Tab5Launcher serial SD bottleneck):
+  1. Single ROM bootloader session reads live partition table at 0x8000
+  2. Reuses existing `gadget` OTA slot if large enough, or allocates an 8 MB `gadget`
+     slot in free flash while preserving Tab5Launcher (`app0`), `nvs`, and `storage`
+  3. Flashes `build/gadget3000.bin` (+ updated PT/otadata) in one compressed esptool write
+     and hard-resets directly into Gadget3000
 
 Usage:
   python3 tools/deploy_tab5.py -p /dev/cu.usbmodem2201
+  python3 tools/deploy_tab5.py -p /dev/cu.usbmodem2201 --via-sd   # legacy Tab5Launcher SD flow
   python3 tools/deploy_tab5.py --ip 10.0.0.181
-  python3 tools/deploy_tab5.py -p /dev/cu.usbmodem2201 --esptool   # recovery fallback
 """
 
 import argparse
 import binascii
 import glob
+import hashlib
 import os
 import re
 import struct
@@ -298,7 +300,7 @@ def _delete_old_partitions(reader, extra_deletes=None):
         m = re.match(r"^(\S+)\s+type=app\s+subtype=ota_", l)
         if m:
             label = m.group(1)
-            if label.lower() in OLD_LABELS or "gadget" in label.lower() or label.lower() in extra_set:
+            if label.lower() in OLD_LABELS or label.lower().startswith("gadge") or label.lower() in extra_set:
                 to_delete.append(label)
 
     if to_delete:
@@ -616,19 +618,264 @@ def deploy_serial(port, baud, bin_path, no_reset=False, via_sd=True, delete_only
         print(f"[+] Gadget3000 deployed to 0x{created_offset:06X} and booting!")
 
 
+FLASH_TOTAL_SIZE = 0x1000000  # 16 MB flash on M5Stack Tab5
+MIN_GADGET_SLOT_SIZE = 0x800000  # 8 MB reusable OTA slot
+
+
+def _parse_partition_table(pt_bytes):
+    """Parse ESP-IDF 0x8000 partition table. Returns (entries, has_md5)."""
+    entries = []
+    has_md5 = False
+    raw_entries = bytearray()
+    for off in range(0, len(pt_bytes), 32):
+        ent = pt_bytes[off : off + 32]
+        if len(ent) < 32:
+            break
+        if ent[0:2] == b"\xAA\x50":
+            raw_entries.extend(ent)
+            ptype, subtype = ent[2], ent[3]
+            poff = int.from_bytes(ent[4:8], "little")
+            psz = int.from_bytes(ent[8:12], "little")
+            label = ent[12:28].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            flags = int.from_bytes(ent[28:32], "little")
+            entries.append(
+                {
+                    "type": ptype,
+                    "subtype": subtype,
+                    "offset": poff,
+                    "size": psz,
+                    "label": label,
+                    "flags": flags,
+                }
+            )
+        elif ent[0:2] == b"\xEB\xEB":
+            has_md5 = True
+            expected = hashlib.md5(raw_entries).digest()
+            if ent[16:32] != expected:
+                sys.exit("Live partition table MD5 mismatch; refusing to modify 0x8000.")
+            break
+        else:
+            break
+    return entries, has_md5
+
+
+def _build_partition_table(entries, include_md5=True):
+    buf = bytearray()
+    for e in entries:
+        lbl = e["label"].encode("ascii")[:15].ljust(16, b"\x00")
+        buf.extend(
+            struct.pack(
+                "<2sBBII16sI",
+                b"\xAA\x50",
+                e["type"],
+                e["subtype"],
+                e["offset"],
+                e["size"],
+                lbl,
+                e["flags"],
+            )
+        )
+    if include_md5:
+        digest = hashlib.md5(buf).digest()
+        buf.extend(b"\xEB\xEB" + b"\xFF" * 14 + digest)
+    if len(buf) > 0x1000:
+        sys.exit("Partition table exceeds 4096 bytes")
+    buf.extend(b"\xFF" * (0x1000 - len(buf)))
+    return bytes(buf)
+
+
+def _find_free_app_offset(entries, need_size):
+    """Find lowest 64KB-aligned contiguous free gap >= need_size in 16MB flash."""
+    used = sorted((e["offset"], e["offset"] + e["size"]) for e in entries)
+    cursor = 0x10000
+    for start, end in used:
+        aligned = (cursor + 0xFFFF) & ~0xFFFF
+        if aligned + need_size <= start:
+            return aligned
+        if end > cursor:
+            cursor = end
+    aligned = (cursor + 0xFFFF) & ~0xFFFF
+    if aligned + need_size <= FLASH_TOTAL_SIZE:
+        return aligned
+    return None
+
+
+def deploy_direct_esptool(port, bin_path, flash_baud=921600):
+    """Fast direct esptool deploy (~10-15s): preserves Tab5Launcher and avoids slow serial SD upload."""
+    with open(bin_path, "rb") as f:
+        data = f.read()
+    size = len(data)
+    if size < 256 or data[0] != 0xE9:
+        sys.exit(f"Invalid ESP32 app image: {bin_path} (size={size})")
+
+    t0 = time.time()
+    pt_fd, pt_tmp = tempfile.mkstemp(prefix="tab5_pt_", suffix=".bin")
+    os.close(pt_fd)
+    pt_new_fd, pt_new_tmp = tempfile.mkstemp(prefix="tab5_pt_new_", suffix=".bin")
+    os.close(pt_new_fd)
+    ota_fd, ota_tmp = tempfile.mkstemp(prefix="tab5_ota_", suffix=".bin")
+    os.close(ota_fd)
+
+    try:
+        print(f"[*] Reading live partition table from {port} (direct esptool)...")
+        subprocess.run(
+            [
+                sys.executable, "-m", "esptool",
+                "--chip", "esp32p4",
+                "--port", port,
+                "-b", str(flash_baud),
+                "--after", "no_reset",
+                "read_flash", "0x8000", "0x1000", pt_tmp,
+            ],
+            check=True,
+        )
+
+        with open(pt_tmp, "rb") as fh:
+            pt_bytes = fh.read()
+        entries, has_md5 = _parse_partition_table(pt_bytes)
+
+        otadata = next((e for e in entries if e["type"] == 0x01 and e["subtype"] == 0x00), None)
+        if not otadata:
+            sys.exit("No otadata partition found at 0x8000; cannot select Gadget3000 boot slot.")
+
+        def is_gadget_ota(e):
+            lbl = e["label"].lower()
+            return (
+                e["type"] == 0x00
+                and 0x10 <= e["subtype"] < 0x20
+                and (lbl in OLD_LABELS or lbl.startswith("gadge"))
+            )
+
+        gadget_ents = [e for e in entries if is_gadget_ota(e)]
+        gadget_ent = gadget_ents[0] if len(gadget_ents) == 1 else None
+
+        aligned_min = ((size + 0xFFFF) // 0x10000) * 0x10000
+        need_pt_write = False
+
+        if gadget_ent and gadget_ent["size"] >= size:
+            target_off = gadget_ent["offset"]
+            target_subtype = gadget_ent["subtype"]
+            target_label = gadget_ent["label"]
+            print(
+                f"[*] Reusing existing partition '{target_label}' @ 0x{target_off:06X} "
+                f"({gadget_ent['size'] // 1024} KB >= {size // 1024} KB)"
+            )
+        else:
+            # Remove any undersized or duplicate old gadget partitions and allocate one 8 MB slot
+            kept = [e for e in entries if not is_gadget_ota(e)]
+            want_size = max(MIN_GADGET_SLOT_SIZE, aligned_min)
+            target_off = _find_free_app_offset(kept, want_size)
+            alloc_size = want_size
+            if target_off is None:
+                target_off = _find_free_app_offset(kept, aligned_min)
+                alloc_size = aligned_min
+            if target_off is None:
+                sys.exit(
+                    f"Not enough contiguous free flash for {aligned_min // 1024} KB app. "
+                    "Free space by deleting unused partitions first."
+                )
+
+            used_subtypes = {e["subtype"] for e in kept if e["type"] == 0x00 and 0x10 <= e["subtype"] < 0x20}
+            target_subtype = next(s for s in range(0x10, 0x20) if s not in used_subtypes)
+            target_label = "gadget"
+            kept.append(
+                {
+                    "type": 0x00,
+                    "subtype": target_subtype,
+                    "offset": target_off,
+                    "size": alloc_size,
+                    "label": target_label,
+                    "flags": 0,
+                }
+            )
+            with open(pt_new_tmp, "wb") as fh:
+                fh.write(_build_partition_table(kept, include_md5=has_md5 or True))
+            need_pt_write = True
+            print(
+                f"[*] Allocating '{target_label}' (ota_{target_subtype - 0x10}) @ 0x{target_off:06X} "
+                f"size=0x{alloc_size:X} ({alloc_size // 1024} KB)"
+            )
+
+        # Build otadata selecting target_subtype (matches ESP-IDF esp_ota_ops.c)
+        target_seq = (target_subtype & 0x0F) + 1
+        seq_bytes = struct.pack("<I", target_seq)
+        crc_bytes = struct.pack("<I", binascii.crc32(seq_bytes, 0xFFFFFFFF) & 0xFFFFFFFF)
+        otadata_img = bytearray(b"\xFF" * otadata["size"])
+        otadata_img[0:4] = seq_bytes
+        otadata_img[28:32] = crc_bytes
+        with open(ota_tmp, "wb") as fh:
+            fh.write(otadata_img)
+
+        write_args = []
+        if need_pt_write:
+            write_args.extend(["0x8000", pt_new_tmp])
+        write_args.extend([hex(target_off), bin_path, hex(otadata["offset"]), ota_tmp])
+
+        print(f"[*] Flashing {os.path.basename(bin_path)} ({size} bytes) to 0x{target_off:06X} via esptool...")
+        subprocess.run(
+            [
+                sys.executable, "-m", "esptool",
+                "--chip", "esp32p4",
+                "--port", port,
+                "-b", str(flash_baud),
+                "--before", "no_reset",
+                "--after", "hard_reset",
+                "write_flash",
+                "--flash_mode", "dio",
+                "--flash_freq", "80m",
+                "--flash_size", "16MB",
+                *write_args,
+            ],
+            check=True,
+        )
+    finally:
+        for p_tmp in (pt_tmp, pt_new_tmp, ota_tmp):
+            try:
+                os.unlink(p_tmp)
+            except OSError:
+                pass
+
+    dt = time.time() - t0
+    print(f"[*] Flash complete in {dt:.1f}s; waiting for Gadget3000 boot...")
+    try:
+        ser = open_serial(port, 115200, attempts=20, delay=0.2)
+        reader = LineReader(ser, port, 115200)
+        try:
+            boot_hit, _ = reader.wait_for_line(
+                lambda l: "Starting Gadget3000" in l or "Gadget3000 ready" in l,
+                timeout=12.0,
+                echo=True,
+            )
+            if boot_hit:
+                reader.wait_for_line(
+                    lambda l: "SD card mounted" in l or "SD card mount failed" in l or "Gadget3000 ready" in l,
+                    timeout=8.0,
+                    echo=True,
+                )
+        finally:
+            try:
+                reader.ser.close()
+            except Exception:
+                pass
+    except SystemExit:
+        pass
+    print(f"[+] Gadget3000 deployed directly via esptool in {dt:.1f}s!")
+
+
 def main():
-    p = argparse.ArgumentParser(description="Deploy Gadget3000 to M5Stack Tab5 via Tab5Launcher")
+    p = argparse.ArgumentParser(description="Deploy Gadget3000 to M5Stack Tab5")
     p.add_argument("-f", "--file", default=DEFAULT_BIN, help="Path to build/gadget3000.bin")
     p.add_argument("-p", "--port", default=None, help="Serial port (auto-detected if omitted)")
-    p.add_argument("-b", "--baud", type=int, default=115200, help="Serial baud rate")
+    p.add_argument("-b", "--baud", type=int, default=115200, help="Launcher serial baud rate")
+    p.add_argument("--flash-baud", type=int, default=921600, help="esptool baud rate (default 921600)")
     p.add_argument("--ip", default=None, help="Tab5Launcher IP address (HTTP :80 deploy)")
     p.add_argument("--no-reset", action="store_true", help="Assume device is already in Tab5Launcher")
-    p.add_argument("--via-sd", action="store_true", default=True,
-                   help="Upload to /tab5app on SD then delete old partition & install (default)")
+    p.add_argument("--via-sd", action="store_true", default=False,
+                   help="Legacy Tab5Launcher flow: upload to /tab5app on SD then install")
     p.add_argument("--stream", action="store_true",
-                   help="Stream directly to flash via Tab5Launcher without SD card")
+                   help="Legacy Tab5Launcher flow: stream directly to flash over serial")
     p.add_argument("--esptool", action="store_true",
-                   help="Recovery fallback: flash directly via ROM bootloader esptool")
+                   help="Direct ROM bootloader esptool deploy (default)")
     p.add_argument("--delete-only", action="store_true", help="Only delete matching partitions")
     p.add_argument("--delete", action="append", default=[], help="Additional partition label(s) to delete")
     args = p.parse_args()
@@ -643,10 +890,13 @@ def main():
         port = args.port or find_serial_port()
         if not port:
             sys.exit("No USB serial port found.")
-        deploy_serial(port, args.baud, bin_path, no_reset=args.no_reset,
-                      via_sd=(not args.stream and not args.esptool),
-                      delete_only=args.delete_only, extra_deletes=args.delete,
-                      use_stream=args.stream, use_esptool=args.esptool)
+        if not args.via_sd and not args.stream and not args.delete_only and not args.delete:
+            deploy_direct_esptool(port, bin_path, flash_baud=args.flash_baud)
+        else:
+            deploy_serial(port, args.baud, bin_path, no_reset=args.no_reset,
+                          via_sd=args.via_sd,
+                          delete_only=args.delete_only, extra_deletes=args.delete,
+                          use_stream=args.stream, use_esptool=args.esptool)
 
 
 if __name__ == "__main__":

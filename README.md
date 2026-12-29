@@ -18,9 +18,19 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
   - **Weather**: Open-Meteo current + 24h hourly + 7-day forecast with city search & local cache.
   - **Calendar**: Gregorian month grid with Nextcloud CalDAV (`VEVENT`) agenda.
   - **NetDiag**: Interface/link telemetry, ICMP Ping, RFC 1035 DNS NSLookup (`A`/`AAAA`/`CNAME`/`MX`/`NS`/`TXT`/`PTR`), ICMP Traceroute, parallel TCP Port Scan with banner grab, HTTP/TLS Probe, and `/24` LAN ICMP sweep.
-- **ELF Apps**: Dynamic RISC-V ELF app loader (`/sdcard/Gadget3000/apps/*.elf`) with embedded `.g3k_meta` name/version headers, grayscale freeze-frame system menu overlay, and built-in HTTP `:80` Bootstrap web portal (`http://<device-ip>/`) for uploading/launching ELF apps and editing live app config. Bundled apps in `elf_apps/`: **Apotris**, **Dr. Mario**, and **MPD Remote**.
+- **ELF Apps**: Dynamic RISC-V ELF app loader (`/sdcard/Gadget3000/apps/*.elf`) with embedded `.g3k_meta` name/version headers, a grayscale pause menu and on-device configuration for running apps. Bundled apps in `elf_apps/`: **Apotris**, **Dr. Mario**, and **MPD Remote**.
 - **Nextcloud Sync**: Power-aware 3-way bidirectional WebDAV sync for `/sdcard/Gadget3000` (deletion propagation, newer-wins conflict resolution, OCS User ID resolution for email logins, `notify_push` WebSocket real-time updates, TLS keep-alive session reuse, sleep-paused, exponential backoff; static `/sdcard/dict` and `/sdcard/fonts` stay local).
 - **Peripherals & Power**: USB HID keyboard/mouse, USB game controllers (XInput / Switch / HID), Tab5 I2C Keyboard, Ugoos UR02 BLE HID remote (dual-link HOGP + SMP bonding, Air Mouse, long-press Back for `Alt+Q`, Ch+/Ch- paging, Vol/Mute passthrough to ELF apps), adaptive keyboard/gamepad/remote keybar icons, touch enable/disable toggle, auto-dim (monochrome contrast compression below 50% backlight), auto-sleep, and auto turn-off.
+
+## Configure a running ELF app
+
+Press **Alt+Z** or the controller menu button and choose **App Config**. This entry appears when the running app registers settings with the ELF SDK. The app stays paused while you edit.
+
+- Use **Up/Down** to select a setting. **Left/Right** or **[ / ]** adjust values and cycle choices.
+- Press **Enter** to toggle a switch, edit a number or text field, or review an action. Press **Enter** again to save an edit or confirm an action. You can also tap the rows and controls.
+- Press **Esc** to cancel an edit or return to the system menu. Choose **Resume** to continue the app. Each app controls how its settings are saved.
+
+The HTTP portal on port 80 is disabled by default. Copy ELF files to `/sdcard/Gadget3000/apps/` and launch them from **ELF Apps**. The optional portal is controlled at build time by `CONFIG_G3K_WEB_PORTAL`.
 
 ## Embedded Fonts
 

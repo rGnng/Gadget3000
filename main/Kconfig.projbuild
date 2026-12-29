@@ -1,0 +1,6 @@
+config G3K_WEB_PORTAL
+    bool "Enable Gadget3000 HTTP portal on port 80"
+    default n
+    help
+        Start the web portal for ELF upload, launch and configuration.
+        The on-device ELF App Config menu works independently of this option.

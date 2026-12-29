@@ -1,4 +1,10 @@
 #include "core/httpd_cfg.h"
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "esp_log.h"
+
+#ifdef CONFIG_G3K_WEB_PORTAL
 #include "core/nextcloud.h"
 #include "core/sys_state.h"
 #include "apps/app_elf.h"
@@ -8,39 +14,51 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <strings.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "bsp/esp-bsp.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
-#include "esp_log.h"
 #include "cJSON.h"
+#endif
 
-static const char *TAG = "g3k_httpd";
+static const char *TAG = "g3k_cfg";
 
-static httpd_handle_t        s_server       = NULL;
+static StaticSemaphore_t     s_cfg_storage;
+static uint32_t              s_cfg_generation;
 static SemaphoreHandle_t     s_cfg_mtx      = NULL;
 static g3k_cfg_provider_t    s_provider;
 static bool                  s_has_provider = false;
 
-static void ensure_mtx(void)
+void g3k_cfg_init(void)
 {
-    if (!s_cfg_mtx) {
-        s_cfg_mtx = xSemaphoreCreateMutex();
+    s_cfg_mtx = xSemaphoreCreateMutexStatic(&s_cfg_storage);
+}
+
+const g3k_cfg_provider_t *g3k_cfg_acquire(uint32_t *generation)
+{
+    xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
+    if (!s_has_provider) {
+        xSemaphoreGive(s_cfg_mtx);
+        return NULL;
     }
+    if (generation) *generation = s_cfg_generation;
+    return &s_provider;
+}
+
+void g3k_cfg_release(void)
+{
+    xSemaphoreGive(s_cfg_mtx);
 }
 
 void g3k_cfg_register(const g3k_cfg_provider_t *provider)
 {
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
+    ++s_cfg_generation;
     if (provider && provider->app_id && provider->items && provider->item_count > 0) {
         s_provider     = *provider;
         s_has_provider = true;
@@ -55,7 +73,6 @@ void g3k_cfg_register(const g3k_cfg_provider_t *provider)
 
 void g3k_cfg_unregister(void)
 {
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
     if (s_has_provider) {
         ESP_LOGI(TAG, "Unregistered config provider '%s'", s_provider.app_id ? s_provider.app_id : "");
@@ -67,12 +84,14 @@ void g3k_cfg_unregister(void)
 
 bool g3k_cfg_has_active(void)
 {
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
     bool has = s_has_provider;
     xSemaphoreGive(s_cfg_mtx);
     return has;
 }
+
+#ifdef CONFIG_G3K_WEB_PORTAL
+static httpd_handle_t s_server = NULL;
 
 /* ==================== HELPERS ==================== */
 static const char *cfg_type_str(g3k_cfg_type_t t)
@@ -428,7 +447,6 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "free_psram_kb",
                             (double)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
     cJSON_AddBoolToObject(root, "has_config", s_has_provider);
     if (s_has_provider) {
@@ -447,7 +465,6 @@ static esp_err_t handle_status(httpd_req_t *req)
 static esp_err_t handle_get_config(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
 
     cJSON_AddBoolToObject(root, "active", s_has_provider);
@@ -516,7 +533,6 @@ static esp_err_t handle_post_config(httpd_req_t *req)
     bool ok = false;
     const char *err_msg = NULL;
 
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
     if (!s_has_provider || !s_provider.set_value) {
         err_msg = "No active configurable app";
@@ -590,7 +606,6 @@ static esp_err_t handle_post_action(httpd_req_t *req)
 
     char msg[128] = "OK";
     bool ok = false;
-    ensure_mtx();
     xSemaphoreTake(s_cfg_mtx, portMAX_DELAY);
     if (s_has_provider && s_provider.on_action) {
         ok = s_provider.on_action(k->valuestring, msg, sizeof(msg), s_provider.ctx);
@@ -854,7 +869,6 @@ static esp_err_t handle_delete_app(httpd_req_t *req)
 
 esp_err_t g3k_httpd_start(void)
 {
-    ensure_mtx();
     if (s_server) return ESP_OK;
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -902,3 +916,4 @@ bool g3k_httpd_is_running(void)
 {
     return s_server != NULL;
 }
+#endif /* CONFIG_G3K_WEB_PORTAL */

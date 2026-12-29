@@ -42,7 +42,9 @@ static void wireless_init_task(void *arg)
     hal_wifi_init();
     hal_bt_init();
     g3k_nextcloud_init();
+#ifdef CONFIG_G3K_WEB_PORTAL
     g3k_httpd_start();
+#endif
     vTaskDelete(NULL);
 }
 
@@ -60,6 +62,7 @@ void app_main(void)
 
     /* 2. Central state (NVS fallback) + mount SD card & load /sdcard/Gadget3000/config.json */
     ESP_ERROR_CHECK(g3k_state_init());
+    g3k_cfg_init();
     if (hal_sdcard_mount() == ESP_OK) {
         g3k_state_load_sd();
     }

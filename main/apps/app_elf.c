@@ -11,6 +11,7 @@
 #include "hal/hal_usb.h"
 #include "hal/hal_sdcard.h"
 #include "ui/ui_shell.h"
+#include "ui/ui_elf_config.h"
 #include "app_config.h"
 
 #include <ctype.h>
@@ -863,6 +864,30 @@ static void elf_exit_from_menu(void *ud)
     if (s_resume_sem) xSemaphoreGive(s_resume_sem);
 }
 
+static void elf_show_menu_items(void);
+
+static void elf_open_config(void *ud)
+{
+    (void)ud;
+    ui_shell_set_ctx_close_cb(NULL, NULL);
+    if (!ui_elf_config_open(elf_show_menu_items)) elf_show_menu_items();
+}
+
+/* Returning from App Config must not pause again or recapture the overlay. */
+static void elf_show_menu_items(void)
+{
+    if (!s_in_sys_menu || s_exit_req) return;
+    g3k_ctx_item_t items[3];
+    size_t count = 0;
+    items[count++] = (g3k_ctx_item_t){ "Resume", "Esc", elf_resume_from_menu, NULL, NULL };
+    if (g3k_cfg_has_active()) {
+        items[count++] = (g3k_ctx_item_t){ "App Config", "Enter", elf_open_config, NULL, NULL };
+    }
+    items[count++] = (g3k_ctx_item_t){ "Exit App", "Alt+Q", elf_exit_from_menu, NULL, NULL };
+    ui_shell_open_ctx("ELF APP", items, count);
+    ui_shell_set_ctx_close_cb(elf_resume_from_menu, NULL);
+}
+
 static void elf_open_system_menu(void)
 {
     if (!s_active || !s_elf_task || s_in_sys_menu || s_exit_req) return;
@@ -894,13 +919,7 @@ static void elf_open_system_menu(void)
         ui_shell_set_elf_exclusive(false);
     }
     hal_input_set_raw_hid(NULL, NULL, NULL);
-    ui_shell_set_ctx_close_cb(elf_resume_from_menu, NULL);
-
-    static const g3k_ctx_item_t items[] = {
-        { "Resume",   "Esc",   elf_resume_from_menu, NULL, NULL },
-        { "Exit App", "Alt+Q", elf_exit_from_menu,   NULL, NULL },
-    };
-    ui_shell_open_ctx("ELF APP", items, sizeof(items) / sizeof(items[0]));
+    elf_show_menu_items();
 }
 
 static bool elf_raw_kbd_cb(uint8_t mod, const uint8_t keys[6], bool is_tap, void *ctx)
@@ -946,6 +965,7 @@ static bool elf_raw_mouse_cb(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel
 static bool elf_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
     (void)ctx;
+    if (s_in_sys_menu && ui_elf_config_key(lv_key, mod, hid)) return true;
     if (HAL_IS_MENU_KEY(lv_key, mod, hid) && s_elf_task && !s_in_sys_menu) {
         elf_open_system_menu();
         return true;
@@ -1588,6 +1608,7 @@ void app_elf_request_stop(void)
 {
     if (s_in_sys_menu) {
         s_in_sys_menu = false;
+        ui_elf_config_close();
         ui_shell_set_ctx_close_cb(NULL, NULL);
         ui_shell_close_ctx();
         elf_clear_freeze_bg();
@@ -1669,6 +1690,7 @@ bool app_elf_read_meta(const char *elf_path, g3k_elf_meta_t *out)
 
 void app_elf_destroy(void)
 {
+    ui_elf_config_close();
     s_active        = false;
     s_exit_req      = true;
     s_pause_req     = false;

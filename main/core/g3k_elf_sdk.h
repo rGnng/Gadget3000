@@ -43,7 +43,7 @@ typedef struct __attribute__((packed)) {
         ver_str,                                                                        \
     }
 
-/* ==================== UNIFIED APP CONFIG INTERFACE (HTTP :80 BOOTSTRAP) ==================== */
+/* ==================== UNIFIED APP CONFIG INTERFACE ==================== */
 typedef enum {
     G3K_CFG_BOOL = 0,    /* Switch toggle ("true" / "false") */
     G3K_CFG_INT,         /* Slider / numeric input (min_val..max_val, step) */
@@ -55,7 +55,7 @@ typedef enum {
 typedef struct {
     const char    *key;          /* Stable JSON key, e.g. "demo_delay" */
     const char    *label;        /* Human-readable label */
-    const char    *group;        /* Bootstrap card section header */
+    const char    *group;        /* Settings group name */
     const char    *description;  /* Optional helper text (may be NULL) */
     g3k_cfg_type_t type;
     int32_t        min_val;      /* For G3K_CFG_INT */
@@ -163,7 +163,7 @@ typedef struct {
     void     *(*alloc_dma)(size_t bytes, size_t align);
     void      (*free_mem)(void *ptr);
 
-    /* Unified HTTP :80 config registration */
+    /* Register settings for the host App Config menu */
     void      (*cfg_register)(const g3k_cfg_provider_t *provider);
     void      (*cfg_unregister)(void);
 

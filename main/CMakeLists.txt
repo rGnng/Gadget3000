@@ -26,6 +26,7 @@ idf_component_register(
         "hal/hal_usb.c"
         "hal/hal_launcher.c"
         "ui/ui_shell.c"
+        "ui/ui_elf_config.c"
         "ui/ui_key_icons.c"
         "ui/ui_status_icons.c"
         "ui/ui_cursor_icon.c"

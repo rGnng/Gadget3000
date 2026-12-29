@@ -1,4 +1,4 @@
-"""Run the CalDAV snapshot and deletion paths against simulated REPORT and DELETE results."""
+"""Check CalDAV month boundaries, snapshot retention and deletion with simulated HTTP."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -41,8 +41,11 @@ static struct { struct { char todo_cal_href[32],todo_cal_name[32]; } settings; }
 #define save_cal_cache()
 #define discover_calendars_sync(...) false
 static char *report;
+static char query[512];
 static int status=207, deletes, deletion_status=204;
-static int mock_report(char **body,size_t *len){
+static int mock_report(const char *request,char **body,size_t *len){
+    assert(strlen(request)<sizeof query);
+    strcpy(query,request);
     *body=strdup(report);
     *len=strlen(*body);
     return status;
@@ -52,7 +55,7 @@ static int mock_delete(const char *etag){
     deletes++;
     return deletion_status;
 }
-#define caldav_http_req(c,u,m,d,t,r,b,n) mock_report(b,n)
+#define caldav_http_req(c,u,m,d,t,r,b,n) mock_report(r,b,n)
 #define caldav_http_req_ex(c,u,m,d,t,tag,...) mock_delete(tag)
 """ + header[header.index("#define G3K_CALDAV_MAX_LISTS"):header.index("/* Discover calendars")] + section(
     "#define CALDAV_HTTP_MAX_RESP", "static void url_encode_seg("
@@ -83,7 +86,24 @@ static void make_report(size_t count, const char *kind){
     }
     strcpy(p,"</d:multistatus>");
 }
+static void check_month(const char *tz, int month, const char *start, const char *end,
+                        const char *event, int day, int hour){
+    assert(!setenv("TZ",tz,1));
+    tzset();
+    make_report(1,"VEVENT");
+    char *stamp=strstr(report,"20261201T120000Z");
+    assert(stamp && strlen(event)==16);
+    memcpy(stamp,event,16);
+    assert(fetch_events_sync(NULL,&nc,2026,month));
+    char range[96];
+    snprintf(range,sizeof range,"<c:time-range start=\"%s\" end=\"%s\"/>",start,end);
+    assert(strstr(query,range));
+    assert(s_event_n==1 && s_events[0].day==day && s_events[0].start_hour==hour &&
+           s_events[0].start_min==30);
+}
 int main(void){
+    assert(!setenv("TZ","UTC0",1));
+    tzset();
     ensure_init();
     s_list_n=1;
     s_lists[0].supports_vevent=true;
@@ -123,6 +143,19 @@ int main(void){
     assert(!fetch_events_sync(NULL,&nc,2027,1));
     assert(s_event_n==129 && s_ev_month==12 && s_ev_year==2026);
     puts("Calendar retained all 129 events after capacity and HTTP errors");
+    status=207;
+    check_month("CST-8",12,"20261130T160000Z","20261231T160000Z","20261130T163000Z",1,0);
+    // Even if the server includes this event in November, only December should display it.
+    assert(fetch_events_sync(NULL,&nc,2026,11) && s_event_n==0);
+    assert(strstr(query,"end=\"20261130T160000Z\""));
+    check_month("EST5",12,"20261201T050000Z","20270101T050000Z","20270101T043000Z",31,23);
+    check_month("UTC0",1,"20260101T000000Z","20260201T000000Z","20260101T003000Z",1,0);
+    check_month("IST-5:30",1,"20251231T183000Z","20260131T183000Z","20251231T190000Z",1,0);
+    const char *eastern="EST5EDT,M3.2.0/2,M11.1.0/2";
+    check_month(eastern,3,"20260301T050000Z","20260401T040000Z","20260401T033000Z",31,23);
+    check_month(eastern,11,"20261101T040000Z","20261201T050000Z","20261201T043000Z",30,23);
+    assert(!fetch_events_sync(NULL,&nc,2026,13) && s_event_n==1 && s_ev_month==11);
+    puts("A11 Calendar queries matched local month boundaries across offsets, DST and year rollover");
     free(report); free(s_tasks); free(s_events); free(s_lists);
 }
 """

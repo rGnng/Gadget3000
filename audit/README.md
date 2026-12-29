@@ -46,7 +46,7 @@ The SD configuration supports 255-character names. A directory entry stores only
 
 ### A5. Switching task lists can leave the previous list editable under a new heading
 
-[List switch](../main/core/caldav.c#L1939) · [Busy worker](../main/core/caldav.c#L1819) · [List header](../main/apps/app_todo.c#L191) · [Delete target](../main/core/caldav.c#L1729)
+[List switch](../main/core/caldav.c#L1961) · [Busy worker](../main/core/caldav.c#L1841) · [List header](../main/apps/app_todo.c#L191) · [Delete target](../main/core/caldav.c#L1751)
 
 Selecting list B persists its name and href before a refresh succeeds. The selector ignores the worker's return value. With a busy worker, the check observed `ESP_OK`, B in settings and A's task in memory. A failed REPORT also retains the previous snapshot. On redraw, the header uses settings while actions resolve the old tasks' UIDs and hrefs. A delete can therefore affect A while the user is viewing B.
 
@@ -54,7 +54,7 @@ Selecting list B persists its name and href before a refresh succeeds. The selec
 
 ### A6. Toggling a task can overwrite another client's edit
 
-[Toggle GET and PUT](../main/core/caldav.c#L1465) · [Request headers](../main/core/caldav.c#L254) · [Delete validation](../main/core/caldav.c#L1737)
+[Toggle GET and PUT](../main/core/caldav.c#L1487) · [Request headers](../main/core/caldav.c#L254) · [Delete validation](../main/core/caldav.c#L1759)
 
 When both the cached task and the GET response lack an ETag, the toggle still sends a complete calendar resource with no `If-Match`. The mock captured this unconditional PUT. An edit made by a second client between GET and PUT would be overwritten on a server accepting the request.
 
@@ -94,13 +94,13 @@ The check simulated a second client changing `note.md` after the device's PUT an
 
 **Fix and verify.** Invalidate the folder ETag after remote writes or verify the new inventory before marking it current. Repeat the interleaving and require the next automatic pass to fetch the later version without another server change.
 
-### A11. Calendar events near midnight can disappear from both months
+### A11. Calendar events near midnight can disappear from both months (fixed)
 
-[UTC query bounds](../main/core/caldav.c#L1182) · [Local conversion](../main/core/caldav.c#L447) · [Month filter](../main/core/caldav.c#L1231)
+[UTC query bounds](../main/core/caldav.c#L1178) · [Local conversion](../main/core/caldav.c#L447) · [Month filter](../main/core/caldav.c#L1253)
 
-At UTC+8, `2026-11-30 16:30 UTC` is December 1 at 00:30. The November query returned the event, then local-month filtering rejected it. The December query starts at December 1 00:00 UTC, after this short event ended. The mock returned no event for December and both snapshots were empty.
+At UTC+8, `2026-11-30 16:30 UTC` is December 1 at 00:30. The November query returned the event, then local-month filtering rejected it. The December query started at December 1 00:00 UTC, after this short event ended. The mock returned no event for December and both snapshots were empty.
 
-**Fix and verify.** Convert local midnight at each month boundary to UTC independently for the query. Verify positive and negative offsets, a daylight-saving transition and December to January rollover. Each short event should appear in its local month.
+**Resolution.** The query now converts each local month boundary to UTC independently. The [CalDAV regression test](../tests/test_caldav.py) checks the requested range and parsed local event time across positive and negative offsets, UTC, both daylight-saving transitions and the December to January rollover.
 
 ## Low priority
 
@@ -114,7 +114,7 @@ Entering `5 = + 1 =` displayed decimal `6` and hexadecimal `0x7`. Evaluation sto
 
 ## Verification and limits
 
-Run from the repository root with Python 3 and a GNU11-compatible `cc`. The audit script builds temporary C programs from the reviewed source. It reuses the sync and CalDAV test fixtures and runs those two baseline tests again. Its assertions describe the observed defects on this revision. A successful run reproduces the problems. After fixes, convert the corresponding checks to assert the desired behavior.
+Run from the repository root with Python 3 and a GNU11-compatible `cc`. The audit script builds temporary C programs from the reviewed source. It reuses the sync and CalDAV test fixtures and runs those two baseline tests again. A successful run verifies the A11 fix and reproduces the other 11 findings.
 
 ```sh
 for test in tests/test_*.py; do python3 "$test" || exit 1; done

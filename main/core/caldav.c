@@ -1173,14 +1173,36 @@ incomplete:
     return false;
 }
 
+/* CalDAV requires UTC bounds, but the agenda groups events by local date.
+ * Resolve each midnight separately because the UTC offset can change mid-month. */
+static bool month_start_utc(int year, int month, char out[17])
+{
+    struct tm local = {
+        .tm_year = year - 1900,
+        .tm_mon = month - 1,
+        .tm_mday = 1,
+        .tm_isdst = -1,
+    };
+    time_t t = mktime(&local);
+    struct tm utc;
+    return t != (time_t)-1 && gmtime_r(&t, &utc) &&
+           strftime(out, 17, "%Y%m%dT%H%M%SZ", &utc) == 16;
+}
+
 static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, int year, int month)
 {
+    char range_start[17], range_end[17];
+    /* mktime normalizes month 13 to January of the next year. */
+    if (year < 1 || year > 9999 || month < 1 || month > 12 ||
+        !month_start_utc(year, month, range_start) || !month_start_utc(year, month + 1, range_end)) {
+        set_status("Invalid calendar range");
+        return false;
+    }
+
     if (s_list_n == 0) {
         if (!discover_calendars_sync(cli, nc)) return false;
     }
 
-    int next_y = (month == 12) ? (year + 1) : year;
-    int next_m = (month == 12) ? 1 : (month + 1);
     char report[512];
     snprintf(report, sizeof(report),
              "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -1188,9 +1210,9 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
              "<d:prop><c:calendar-data/></d:prop>"
              "<c:filter><c:comp-filter name=\"VCALENDAR\">"
              "<c:comp-filter name=\"VEVENT\">"
-             "<c:time-range start=\"%04d%02d01T000000Z\" end=\"%04d%02d01T000000Z\"/>"
+             "<c:time-range start=\"%s\" end=\"%s\"/>"
              "</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>",
-             year, month, next_y, next_m);
+             range_start, range_end);
 
     g3k_caldav_list_t *lcopy = ps_calloc(G3K_CALDAV_MAX_LISTS, sizeof(g3k_caldav_list_t));
     g3k_caldav_event_t *tmp  = ps_calloc(G3K_CALDAV_MAX_EVENTS, sizeof(g3k_caldav_event_t));

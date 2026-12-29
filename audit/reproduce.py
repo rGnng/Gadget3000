@@ -1,4 +1,4 @@
-"""Reproduce observed defects on a63ddd6. Success means the defects were observed."""
+"""Reproduce open findings from a63ddd6. The CalDAV fixture also checks the A11 fix."""
 from pathlib import Path
 import runpy
 import subprocess
@@ -165,10 +165,6 @@ def tasks():
     fixture = harness("test_caldav.py").replace(
         "todo_cal_href[32],todo_cal_name[32]", "todo_cal_href[160],todo_cal_name[48]"
     )
-    fixture = fixture.replace(
-        "#define caldav_http_req(c,u,m,d,t,r,b,n) mock_report(b,n)",
-        "static char query[512];\n#define caldav_http_req(c,u,m,d,t,r,b,n) (strcpy(query,r),mock_report(b,n))"
-    )
     run(fixture + r"""
 typedef int esp_err_t;
 enum { ESP_OK, ESP_ERR_NOT_FOUND, ESP_ERR_INVALID_STATE, HTTP_METHOD_GET, HTTP_METHOD_PUT };
@@ -209,16 +205,6 @@ int main(void) {
     assert(toggle_vtodo_sync(NULL, &nc, &task, NULL, 0, NULL) && writes == 1);
     puts("A6  Task toggle sent an unconditional PUT when both ETags were absent");
 
-    assert(!setenv("TZ", "CST-8", 1));
-    tzset();
-    s_lists[0].supports_vevent = true;
-    make_report(1, "VEVENT");
-    memcpy(strstr(report, "20261201T120000Z"), "20261130T163000Z", 16);
-    assert(fetch_events_sync(NULL, &nc, 2026, 11) && s_event_n == 0);
-    make_report(0, "VEVENT");  // this event ended before the December UTC query
-    assert(fetch_events_sync(NULL, &nc, 2026, 12) && s_event_n == 0);
-    assert(strstr(query, "start=\"20261201T000000Z\""));
-    puts("A11 Local Dec 1 00:30 event fell between November filtering and December query");
     free(report); free(s_tasks); free(s_lists); free(s_events);
 }
 """)

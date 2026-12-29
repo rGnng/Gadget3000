@@ -315,6 +315,12 @@ static void handle_serial_cmd(const char *line)
                    st->ssh_hosts[i].pass[0] ? 1 : 0,
                    st->ssh_hosts[i].mode == G3K_SSH_MODE_REX ? "rex" : "ssh");
         }
+        printf("@TELNET_HOSTS count=%u\n", (unsigned)st->telnet_host_count);
+        for (size_t i = 0; i < st->telnet_host_count; i++) {
+            printf("@TELNET_HOST %u name=\"%s\" host=\"%s\" port=%u\n",
+                   (unsigned)i, st->telnet_hosts[i].name, st->telnet_hosts[i].host,
+                   (unsigned)st->telnet_hosts[i].port);
+        }
         g3k_state_unlock();
     } else if (strcasecmp(line, "term") == 0) {
         if (lvgl_port_lock(500)) {
@@ -365,6 +371,16 @@ static void handle_serial_cmd(const char *line)
         } else {
             printf("@ERR lvgl_locked\n");
         }
+    } else if (strncasecmp(line, "telnet ", 7) == 0) {
+        int idx = atoi(line + 7);
+        if (bsp_display_lock(1000)) {
+            app_telnet_set_next_launch(idx);
+            ui_shell_open_app(G3K_APP_TELNET);
+            bsp_display_unlock();
+            printf("@OK telnet=%d\n", idx);
+        } else {
+            printf("@ERR lvgl_locked\n");
+        }
     } else if (strncasecmp(line, "stream ", 7) == 0) {
         int idx = atoi(line + 7);
         if (bsp_display_lock(1000)) {
@@ -377,7 +393,7 @@ static void handle_serial_cmd(const char *line)
         }
     } else if (strncasecmp(line, "app ", 4) == 0) {
         int id = atoi(line + 4);
-        if (((id >= 0 && id <= G3K_APP_NETDIAG && id != G3K_APP_UTILITY) || id == G3K_APP_SETTINGS) && bsp_display_lock(1000)) {
+        if (((id >= 0 && id <= G3K_APP_TELNET && id != G3K_APP_UTILITY) || id == G3K_APP_SETTINGS) && bsp_display_lock(1000)) {
             ui_shell_open_app((g3k_app_id_t)id);
             bsp_display_unlock();
             printf("@OK app=%d\n", id);

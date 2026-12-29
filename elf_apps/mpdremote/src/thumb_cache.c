@@ -58,7 +58,7 @@ static bool is_cached_cover(const char *name)
     if(ext == name)
         return false;
     const char *suffixes[]
-        = { ".thm", ".cov", ".jpg", ".jpeg", ".png", ".wbp", ".webp", ".gif", ".art" };
+        = { ".cov", ".jpg", ".jpeg", ".png", ".wbp", ".webp", ".gif", ".art" };
     for(size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++)
     {
         if(strcasecmp(ext, suffixes[i]) == 0)
@@ -320,10 +320,6 @@ esp_err_t thumb_cache_open(uint32_t album_count)
     }
     if(!mapped)
     {
-        /* Old numeric slots are translated once using the original library.bin.
-         * Slot numbers and originals remain intact; new albums append slots. */
-        for(uint32_t slot = 1; slot <= s_count; slot++)
-            s_pid[slot - 1] = player_legacy_album_pid(slot);
         s_map_dirty = true;
         if(!map_save())
             goto fail;
@@ -658,7 +654,6 @@ esp_err_t thumb_cache_scan(const char *directory, uint32_t count)
         unlock();
         return ESP_OK;
     }
-    uint8_t *tmp = malloc(THUMB_CACHE_THUMB_SIZE);
     struct dirent *entry;
     while((entry = readdir(dir)))
     {
@@ -668,26 +663,8 @@ esp_err_t thumb_cache_scan(const char *directory, uint32_t count)
             continue;
         if(ext_is_original(end))
             bit_set(s_original, slot);
-        else if(!strcasecmp(end, ".thm") && tmp)
-        {
-            char path[512];
-            snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
-            if(!bit_get(s_valid, slot))
-            {
-                FILE *f = fopen(path, "rb");
-                if(!f)
-                    continue;
-                bool ok = fread(tmp, 1, THUMB_CACHE_THUMB_SIZE, f) == THUMB_CACHE_THUMB_SIZE;
-                fclose(f);
-                if(!ok || thumb_cache_write(slot, tmp) != ESP_OK)
-                    continue;
-            }
-            remove(path);
-        }
     }
     closedir(dir);
-    free(tmp);
-    thumb_cache_flush();
     unlock();
     return ESP_OK;
 }

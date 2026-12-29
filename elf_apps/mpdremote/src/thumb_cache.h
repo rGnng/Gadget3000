@@ -18,8 +18,7 @@ extern "C"
      * packed thumbnails and numeric cover files for the current library only. */
     esp_err_t thumb_cache_reset(void);
 
-    /* One directory pass: imports legacy <id>.thm files into the pack, deletes
-     * the imported files, and records which originals are still on SD. */
+    /* One directory pass: records which original artwork files are still on SD. */
     esp_err_t thumb_cache_scan(const char *artwork_dir, uint32_t album_count);
 
     bool thumb_cache_has(uint32_t album_id);
@@ -39,8 +38,8 @@ extern "C"
     /* Flush and close; safe to call repeatedly. */
     void thumb_cache_close(void);
     void thumb_cache_deinit(void);
-    /* PID identity is scoped to the active library UUID. Existing numeric slots
-     * migrate once; appending albums never renumbers existing thumbnails. */
+    /* PID identity is scoped to the active library UUID; appending albums never
+     * renumbers existing thumbnails. */
     uint32_t thumb_cache_slot(uint64_t album_pid, bool create);
     uint64_t thumb_cache_pid(uint32_t slot);
     bool thumb_cache_matches(uint32_t slot, uint64_t artwork_version);

@@ -12,8 +12,14 @@ esp_err_t g3k_nextcloud_init(void);
 /* Notify auto-sync engine that local files under /sdcard/Gadget3000 changed */
 void g3k_nextcloud_notify_dirty(void);
 
-/* True while a WebDAV sync/test/upload job is actively running */
+/* Notify auto-sync engine that server files may have changed (from notify_push / wake) */
+void g3k_nextcloud_notify_remote_change(void);
+
+/* True while a WebDAV sync/test/upload/download job is actively running */
 bool g3k_nextcloud_is_busy(void);
+
+/* Current notify_push status string ("Live", "Connecting", "Paused", "Unavailable", "Off") */
+const char *g3k_nextcloud_push_status(void);
 
 /* Asynchronous operations (safe to call from LVGL UI callbacks) */
 esp_err_t g3k_nextcloud_test_async(void);

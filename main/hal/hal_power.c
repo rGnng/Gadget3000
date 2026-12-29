@@ -1,6 +1,7 @@
 #include "hal/hal_power.h"
 #include "hal/hal_wifi.h"
 #include "core/sys_state.h"
+#include "core/nc_push.h"
 #include "app_config.h"
 
 #include <string.h>
@@ -167,6 +168,7 @@ static void set_pwr_state(hal_pwr_state_t next)
     if (s_pwr_state_cb) {
         s_pwr_state_cb(next);
     }
+    g3k_nc_push_poke();
 }
 
 void hal_power_set_state_cb(hal_pwr_state_cb_t cb)

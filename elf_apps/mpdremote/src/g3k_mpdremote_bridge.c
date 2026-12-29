@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+G3K_ELF_DEFINE_META("mpdremote", "MPD Remote", "1.0.0");
+
 static const g3k_elf_api_t *g_api = NULL;
 static volatile bool g_running = true;
 static volatile bool g_save_pending = false;
@@ -109,7 +111,7 @@ static const g3k_cfg_item_t kCfgItems[] = {
     { "mpd_host",     "MPD Host / IP",   "MPD Server", "Hostname or IPv4 of your MPD / Tracks server",
       G3K_CFG_STRING, 0, 0, 0, NULL, NULL },
     { "mpd_port",     "MPD Port",        "MPD Server", "Default MPD TCP port is 6600",
-      G3K_CFG_INT, 1, 65535, 1, NULL, NULL },
+      G3K_CFG_STRING, 0, 0, 0, NULL, NULL },
     { "mpd_password", "MPD Password",    "MPD Server", "Optional; leave blank to keep existing or use Clear button",
       G3K_CFG_STRING, 0, 0, 0, NULL, NULL },
 
@@ -179,6 +181,7 @@ static bool cfg_set_value(const char *key, const char *val, void *ctx)
     if (strcmp(key, "mpd_host") == 0) {
         mpd_config_t mc;
         mpd_client_config(&mc);
+        if (strcmp(mc.host, val) == 0) return true;
         snprintf(mc.host, sizeof(mc.host), "%s", val);
         return mpd_client_configure(&mc) == ESP_OK;
     }
@@ -187,6 +190,7 @@ static bool cfg_set_value(const char *key, const char *val, void *ctx)
         if (p < 1 || p > 65535) return false;
         mpd_config_t mc;
         mpd_client_config(&mc);
+        if (mc.port == (uint16_t)p) return true;
         mc.port = (uint16_t)p;
         return mpd_client_configure(&mc) == ESP_OK;
     }
@@ -194,6 +198,7 @@ static bool cfg_set_value(const char *key, const char *val, void *ctx)
         if (!val[0]) return true; /* Blank keeps existing password */
         mpd_config_t mc;
         mpd_client_config(&mc);
+        if (strcmp(mc.password, val) == 0) return true;
         snprintf(mc.password, sizeof(mc.password), "%s", val);
         return mpd_client_configure(&mc) == ESP_OK;
     }

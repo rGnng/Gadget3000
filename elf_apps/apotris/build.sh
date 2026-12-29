@@ -183,6 +183,7 @@ echo "[*] Linking $OUT_ELF..."
     -fPIC \
     -shared \
     -e app_main \
+    -Wl,-u,g3k_elf_meta \
     -Wl,--gc-sections \
     -Wl,--strip-all \
     -Wl,--strip-debug \

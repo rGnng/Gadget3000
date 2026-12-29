@@ -569,7 +569,7 @@ static void render_list_slots(void)
     if (s_hit_n == 0) {
         if (s_lbl_empty) {
             lv_label_set_text(s_lbl_empty,
-                s_dict_n == 0 ? "No dictionaries in /Gadget3000/dict" :
+                s_dict_n == 0 ? "No dictionaries in /sdcard/dict" :
                 (s_query[0] ? "No matches" : "Ready"));
             lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
         }
@@ -634,7 +634,7 @@ static void render_def_slots(void)
         lv_label_set_text(s_hero_title, "Dictionary");
         lv_label_set_text(s_hero_dict, "");
         lv_label_set_text(s_hero_pos, "");
-        lv_label_set_text(s_hero_phon, "No dictionary files in /Gadget3000/dict/");
+        lv_label_set_text(s_hero_phon, "No dictionary files in /sdcard/dict/");
         for (int i = 0; i < DICT_DEF_SLOTS; i++) lv_obj_add_flag(s_def_slot[i], LV_OBJ_FLAG_HIDDEN);
         if (s_def_thumb) lv_obj_add_flag(s_def_thumb, LV_OBJ_FLAG_HIDDEN);
         return;

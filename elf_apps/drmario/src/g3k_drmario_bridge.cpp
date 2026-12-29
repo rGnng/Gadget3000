@@ -19,6 +19,8 @@
 #include <cstring>
 #include <sys/stat.h>
 
+G3K_ELF_DEFINE_META("drmario", "Dr. Mario", "1.0.0");
+
 namespace {
 
 constexpr const char *kAppDir   = "/sdcard/Gadget3000/apps/drmario";

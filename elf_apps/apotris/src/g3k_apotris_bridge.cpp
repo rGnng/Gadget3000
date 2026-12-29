@@ -33,6 +33,8 @@ extern "C" {
 #include "Tilengine.h"
 }
 
+G3K_ELF_DEFINE_META("apotris", "Apotris", "4.2.0");
+
 namespace {
 
 constexpr int kScreenW = 1280;
@@ -868,13 +870,10 @@ bool saveGameSettings(const Save &save)
     return ok;
 }
 
-void loadGameSettings(Save &save, bool importLegacy)
+void loadGameSettings(Save &save)
 {
     FILE *f = std::fopen(kGameCfgPath, "rb");
-    if (!f) {
-        if (importLegacy) saveGameSettings(save);
-        return;
-    }
+    if (!f) return;
     auto rec = std::make_unique<GameSettingsRec>();
     const size_t n = std::fread(rec.get(), 1, sizeof(*rec), f);
     std::fclose(f);

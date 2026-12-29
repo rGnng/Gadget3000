@@ -10,6 +10,7 @@ idf_component_register(
         "core/ime.c"
         "core/theme.c"
         "core/nextcloud.c"
+        "core/nc_push.c"
         "core/caldav.c"
         "core/httpd_cfg.c"
         "hal/hal_power.c"

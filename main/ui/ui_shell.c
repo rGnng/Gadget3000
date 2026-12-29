@@ -164,6 +164,7 @@ static const char *app_title(g3k_app_id_t id)
     case G3K_APP_MARKDOWN: return "Markdown & Tables";
     case G3K_APP_SERIAL:   return "Serial Console";
     case G3K_APP_SSH:      return "Secure Shell";
+    case G3K_APP_TELNET:   return "Telnet";
     case G3K_APP_UVC:      return "USB Video Class";
     case G3K_APP_FILES:    return "File Manager";
     case G3K_APP_VIDEO:    return "Media Streaming";
@@ -1302,6 +1303,7 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         s_cur_app != G3K_APP_MARKDOWN &&
         s_cur_app != G3K_APP_SERIAL &&
         s_cur_app != G3K_APP_SSH &&
+        s_cur_app != G3K_APP_TELNET &&
         s_cur_app != G3K_APP_KVM &&
         s_cur_app != G3K_APP_DICT &&
         s_cur_app != G3K_APP_CALC &&
@@ -1347,6 +1349,7 @@ static void destroy_current_app(void)
     case G3K_APP_MARKDOWN: app_markdown_destroy(); break;
     case G3K_APP_SERIAL:   app_serial_destroy(); break;
     case G3K_APP_SSH:      app_ssh_destroy(); break;
+    case G3K_APP_TELNET:   app_telnet_destroy(); break;
     case G3K_APP_UVC:      app_uvc_destroy(); break;
     case G3K_APP_FILES:    app_files_destroy(); break;
     case G3K_APP_VIDEO:    app_video_destroy(); break;
@@ -1412,6 +1415,7 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     case G3K_APP_MARKDOWN: app_markdown_create(s_content, md_path); break;
     case G3K_APP_SERIAL:   app_serial_create(s_content); break;
     case G3K_APP_SSH:      app_ssh_create(s_content); break;
+    case G3K_APP_TELNET:   app_telnet_create(s_content); break;
     case G3K_APP_UVC:      app_uvc_create(s_content); break;
     case G3K_APP_FILES:    app_files_create(s_content); break;
     case G3K_APP_VIDEO:    app_video_create(s_content); break;

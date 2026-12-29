@@ -10,6 +10,39 @@ extern "C" {
 
 #define G3K_ELF_API_VERSION 1
 
+/* ==================== EMBEDDED ELF HEADER METADATA (.g3k_meta) ==================== */
+#define G3K_ELF_META_MAGIC   "G3KMETA1"
+#define G3K_ELF_META_SECTION ".g3k_meta"
+
+typedef struct __attribute__((packed)) {
+    char     magic[8];    /* "G3KMETA1" (not NUL-terminated) */
+    uint32_t struct_size; /* sizeof(g3k_elf_meta_t) */
+    uint32_t api_version; /* G3K_ELF_API_VERSION */
+    char     app_id[32];  /* Stable lowercase ID, e.g. "mpdremote" */
+    char     name[64];    /* Official display name, e.g. "MPD Remote" */
+    char     version[24]; /* Semantic version, e.g. "1.0.0" */
+} g3k_elf_meta_t;
+
+#ifdef __cplusplus
+#define G3K_ELF_META_LINKAGE extern "C"
+#else
+#define G3K_ELF_META_LINKAGE extern
+#endif
+
+/* Place official app metadata directly inside the ELF binary (.g3k_meta section).
+ * Link with -Wl,-u,g3k_elf_meta so --gc-sections retains it. */
+#define G3K_ELF_DEFINE_META(id_str, name_str, ver_str)                                  \
+    G3K_ELF_META_LINKAGE const g3k_elf_meta_t g3k_elf_meta;                             \
+    __attribute__((section(G3K_ELF_META_SECTION), used, visibility("default"), aligned(4))) \
+    const g3k_elf_meta_t g3k_elf_meta = {                                               \
+        { 'G', '3', 'K', 'M', 'E', 'T', 'A', '1' },                                     \
+        (uint32_t)sizeof(g3k_elf_meta_t),                                               \
+        G3K_ELF_API_VERSION,                                                            \
+        id_str,                                                                         \
+        name_str,                                                                       \
+        ver_str,                                                                        \
+    }
+
 /* ==================== UNIFIED APP CONFIG INTERFACE (HTTP :80 BOOTSTRAP) ==================== */
 typedef enum {
     G3K_CFG_BOOL = 0,    /* Switch toggle ("true" / "false") */

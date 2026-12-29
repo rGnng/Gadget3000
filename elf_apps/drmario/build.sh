@@ -88,6 +88,7 @@ echo "[*] Linking $OUT_ELF..."
     -fPIC \
     -shared \
     -e app_main \
+    -Wl,-u,g3k_elf_meta \
     -Wl,--gc-sections \
     "${OBJS[@]}" \
     -o "$OUT_UNSTRIPPED"

@@ -15,6 +15,8 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <errno.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <netinet/tcp.h>
 #include <netdb.h>
@@ -157,6 +159,7 @@ static char    s_hist_prefix[SSH_HIST_LEN];
 typedef struct {
     uint32_t      gen;
     ssh_profile_t prof;
+    bool          is_telnet;
     uint8_t       term_idx;
     uint16_t      keepalive;
     uint16_t      timeout_s;
@@ -165,7 +168,8 @@ typedef struct {
     volatile int  sock;
 } ssh_worker_ctx_t;
 
-/* SSH session state */
+/* SSH / Telnet session state */
+static bool                  s_telnet_mode    = false;
 static bool                  s_live_mode      = true;
 static uint8_t               s_term_idx       = 1;
 static volatile bool         s_running        = false;
@@ -179,6 +183,7 @@ static ssh_prompt_t          s_last_prompt    = (ssh_prompt_t)-1;
 static bool                  s_last_live      = true;
 static bool                  s_ssh2_inited    = false;
 static int                   s_next_host      = -1;
+static int                   s_next_telnet    = -1;
 static bool                  s_has_prof       = false;
 static int                   s_last_hdr_st    = -1;
 static char                  s_pending_toast[96];
@@ -206,7 +211,12 @@ static char           s_rex_pick_ids[REX_MAX_BLOCKS][REX_ID_MAX];
 
 static bool is_rex_mode(void)
 {
-    return s_has_prof && s_active_prof.mode == G3K_SSH_MODE_REX;
+    return !s_telnet_mode && s_has_prof && s_active_prof.mode == G3K_SSH_MODE_REX;
+}
+
+static bool is_telnet_mode(void)
+{
+    return s_telnet_mode;
 }
 
 static bool ssh_tx_queue(const void *s, size_t n);
@@ -216,10 +226,16 @@ void app_ssh_set_next_launch(int host_idx)
     s_next_host = host_idx;
 }
 
+void app_telnet_set_next_launch(int host_idx)
+{
+    s_next_telnet = host_idx;
+}
+
 static void save_ssh_prefs(void)
 {
     g3k_state_lock();
-    g3k_state_get()->settings.ssh_live = s_live_mode;
+    if (s_telnet_mode) g3k_state_get()->settings.telnet_live = s_live_mode;
+    else               g3k_state_get()->settings.ssh_live    = s_live_mode;
     g3k_state_unlock();
     g3k_state_save_settings();
 }
@@ -1823,7 +1839,343 @@ static void hist_step(int dir)
     }
 }
 
-/* ==================== SSH WORKER TASK ==================== */
+/* ==================== TELNET PROTOCOL (RFC 854 / 1073 / 1091) ==================== */
+#define TEL_IAC    0xFFu
+#define TEL_DONT   0xFEu
+#define TEL_DO     0xFDu
+#define TEL_WONT   0xFCu
+#define TEL_WILL   0xFBu
+#define TEL_SB     0xFAu
+#define TEL_NOP    0xF1u
+#define TEL_SE     0xF0u
+
+#define TEL_OPT_ECHO   1u
+#define TEL_OPT_SGA    3u
+#define TEL_OPT_TTYPE  24u
+#define TEL_OPT_NAWS   31u
+
+typedef enum {
+    TEL_ST_DATA = 0,
+    TEL_ST_IAC,
+    TEL_ST_OPT,
+    TEL_ST_SB,
+    TEL_ST_SB_IAC,
+} tel_state_t;
+
+typedef struct {
+    tel_state_t st;
+    uint8_t     cmd;
+    uint8_t     sb[64];
+    size_t      sb_len;
+    bool        saw_iac;
+    bool        naws_enabled;
+    const char *term_name;
+    uint8_t     will_sent[32]; /* 256-bit mask */
+    uint8_t     do_sent[32];   /* 256-bit mask */
+} tel_parser_t;
+
+static bool tel_bit_get(const uint8_t map[32], uint8_t opt) { return (map[opt >> 3] & (1u << (opt & 7u))) != 0; }
+static void tel_bit_set(uint8_t map[32], uint8_t opt)       { map[opt >> 3] |= (uint8_t)(1u << (opt & 7u)); }
+static void tel_bit_clr(uint8_t map[32], uint8_t opt)       { map[opt >> 3] &= (uint8_t)~(1u << (opt & 7u)); }
+
+static bool tel_send_all(ssh_worker_ctx_t *wctx, int sock, const uint8_t *buf, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len && worker_is_current(wctx)) {
+        ssize_t wr = send(sock, buf + sent, len - sent, 0);
+        if (wr > 0) {
+            sent += (size_t)wr;
+        } else if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        } else {
+            return false;
+        }
+    }
+    return sent == len;
+}
+
+static void tel_send_naws(ssh_worker_ctx_t *wctx, int sock, int cols, int rows)
+{
+    if (cols < 1) cols = 80;
+    if (rows < 1) rows = 24;
+    uint8_t pkt[16];
+    size_t n = 0;
+    pkt[n++] = TEL_IAC;
+    pkt[n++] = TEL_SB;
+    pkt[n++] = TEL_OPT_NAWS;
+    uint8_t dims[4] = {
+        (uint8_t)((cols >> 8) & 0xFF), (uint8_t)(cols & 0xFF),
+        (uint8_t)((rows >> 8) & 0xFF), (uint8_t)(rows & 0xFF),
+    };
+    for (int i = 0; i < 4; i++) {
+        pkt[n++] = dims[i];
+        if (dims[i] == TEL_IAC) pkt[n++] = TEL_IAC;
+    }
+    pkt[n++] = TEL_IAC;
+    pkt[n++] = TEL_SE;
+    tel_send_all(wctx, sock, pkt, n);
+}
+
+static void tel_handle_opt(ssh_worker_ctx_t *wctx, int sock, tel_parser_t *tp, uint8_t cmd, uint8_t opt)
+{
+    uint8_t rep[3] = { TEL_IAC, 0, opt };
+    if (cmd == TEL_DO) {
+        if (opt == TEL_OPT_SGA || opt == TEL_OPT_TTYPE || opt == TEL_OPT_NAWS) {
+            if (!tel_bit_get(tp->will_sent, opt)) {
+                tel_bit_set(tp->will_sent, opt);
+                rep[1] = TEL_WILL;
+                tel_send_all(wctx, sock, rep, 3);
+            }
+            if (opt == TEL_OPT_NAWS) {
+                tp->naws_enabled = true;
+                int wc = s_vis_cols > 20 ? (int)s_vis_cols : 80;
+                int wr = s_vis_rows > 4  ? (int)s_vis_rows : 24;
+                tel_send_naws(wctx, sock, wc, wr);
+            }
+        } else {
+            rep[1] = TEL_WONT;
+            tel_send_all(wctx, sock, rep, 3);
+        }
+    } else if (cmd == TEL_DONT) {
+        if (opt == TEL_OPT_NAWS) tp->naws_enabled = false;
+        if (tel_bit_get(tp->will_sent, opt)) {
+            tel_bit_clr(tp->will_sent, opt);
+            rep[1] = TEL_WONT;
+            tel_send_all(wctx, sock, rep, 3);
+        }
+    } else if (cmd == TEL_WILL) {
+        if (opt == TEL_OPT_ECHO || opt == TEL_OPT_SGA) {
+            if (!tel_bit_get(tp->do_sent, opt)) {
+                tel_bit_set(tp->do_sent, opt);
+                rep[1] = TEL_DO;
+                tel_send_all(wctx, sock, rep, 3);
+            }
+        } else {
+            rep[1] = TEL_DONT;
+            tel_send_all(wctx, sock, rep, 3);
+        }
+    } else if (cmd == TEL_WONT) {
+        if (tel_bit_get(tp->do_sent, opt)) {
+            tel_bit_clr(tp->do_sent, opt);
+            rep[1] = TEL_DONT;
+            tel_send_all(wctx, sock, rep, 3);
+        }
+    }
+}
+
+static void tel_handle_sb(ssh_worker_ctx_t *wctx, int sock, tel_parser_t *tp)
+{
+    if (tp->sb_len >= 2 && tp->sb[0] == TEL_OPT_TTYPE && tp->sb[1] == 1) {
+        const char *tn = tp->term_name ? tp->term_name : "VT100";
+        uint8_t rep[48];
+        size_t n = 0;
+        rep[n++] = TEL_IAC;
+        rep[n++] = TEL_SB;
+        rep[n++] = TEL_OPT_TTYPE;
+        rep[n++] = 0; /* IS */
+        for (size_t i = 0; tn[i] && n + 2 < sizeof(rep); i++) {
+            rep[n++] = (uint8_t)toupper((unsigned char)tn[i]);
+        }
+        rep[n++] = TEL_IAC;
+        rep[n++] = TEL_SE;
+        tel_send_all(wctx, sock, rep, n);
+    }
+}
+
+static size_t tel_feed_rx(ssh_worker_ctx_t *wctx, int sock, tel_parser_t *tp,
+                          const uint8_t *in, size_t in_len, uint8_t *out)
+{
+    size_t out_n = 0;
+    for (size_t i = 0; i < in_len; i++) {
+        uint8_t b = in[i];
+        switch (tp->st) {
+        case TEL_ST_DATA:
+            if (b == TEL_IAC) {
+                tp->saw_iac = true;
+                tp->st = TEL_ST_IAC;
+            } else {
+                out[out_n++] = b;
+            }
+            break;
+        case TEL_ST_IAC:
+            if (b == TEL_IAC) {
+                out[out_n++] = TEL_IAC;
+                tp->st = TEL_ST_DATA;
+            } else if (b == TEL_WILL || b == TEL_WONT || b == TEL_DO || b == TEL_DONT) {
+                tp->cmd = b;
+                tp->st = TEL_ST_OPT;
+            } else if (b == TEL_SB) {
+                tp->sb_len = 0;
+                tp->st = TEL_ST_SB;
+            } else {
+                tp->st = TEL_ST_DATA;
+            }
+            break;
+        case TEL_ST_OPT:
+            tel_handle_opt(wctx, sock, tp, tp->cmd, b);
+            tp->st = TEL_ST_DATA;
+            break;
+        case TEL_ST_SB:
+            if (b == TEL_IAC) {
+                tp->st = TEL_ST_SB_IAC;
+            } else if (tp->sb_len < sizeof(tp->sb)) {
+                tp->sb[tp->sb_len++] = b;
+            }
+            break;
+        case TEL_ST_SB_IAC:
+            if (b == TEL_SE) {
+                tel_handle_sb(wctx, sock, tp);
+                tp->st = TEL_ST_DATA;
+            } else if (b == TEL_IAC) {
+                if (tp->sb_len < sizeof(tp->sb)) tp->sb[tp->sb_len++] = TEL_IAC;
+                tp->st = TEL_ST_SB;
+            } else {
+                tp->st = TEL_ST_DATA;
+            }
+            break;
+        }
+    }
+    return out_n;
+}
+
+static bool tel_send_user_bytes(ssh_worker_ctx_t *wctx, int sock, const tel_parser_t *tp,
+                                const uint8_t *data, size_t len)
+{
+    uint8_t esc[SSH_TX_BUF_SZ * 2];
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = data[i];
+        if (b == TEL_IAC) {
+            if (n + 2 > sizeof(esc)) {
+                if (!tel_send_all(wctx, sock, esc, n)) return false;
+                n = 0;
+            }
+            esc[n++] = TEL_IAC;
+            esc[n++] = TEL_IAC;
+        } else if (b == '\r' && tp->saw_iac && (i + 1 >= len || data[i + 1] != '\n')) {
+            /* RFC 854 NVT CR-NUL ensures a single Enter across telnetd, Cisco, MikroTik, BBS */
+            if (n + 2 > sizeof(esc)) {
+                if (!tel_send_all(wctx, sock, esc, n)) return false;
+                n = 0;
+            }
+            esc[n++] = '\r';
+            esc[n++] = '\0';
+        } else {
+            if (n + 1 > sizeof(esc)) {
+                if (!tel_send_all(wctx, sock, esc, n)) return false;
+                n = 0;
+            }
+            esc[n++] = b;
+        }
+    }
+    return n == 0 || tel_send_all(wctx, sock, esc, n);
+}
+
+static void run_telnet_session(ssh_worker_ctx_t *wctx, int sock, uint8_t term_idx, uint16_t keepalive)
+{
+    static const char *const k_terms[3] = { "dumb", "vt100", "xterm-256color" };
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    tel_parser_t tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.term_name = k_terms[term_idx < 3 ? term_idx : 1];
+
+    if (!worker_is_current(wctx)) return;
+    s_connected = true;
+
+    uint8_t raw[2048];
+    uint8_t clean[2048];
+    TickType_t last_ka          = xTaskGetTickCount();
+    bool       cmd_pending      = (wctx->prof.cmd[0] != '\0');
+    bool       saw_rx           = false;
+    TickType_t start_tick       = last_ka;
+    TickType_t last_rx_tick     = last_ka;
+
+    while (worker_is_current(wctx)) {
+        if (s_winch_pending) {
+            s_winch_pending = false;
+            if (tp.naws_enabled) {
+                int wc = s_vis_cols > 20 ? (int)s_vis_cols : 80;
+                int wr = s_vis_rows > 4  ? (int)s_vis_rows : 24;
+                tel_send_naws(wctx, sock, wc, wr);
+            }
+        }
+
+        bool io_active = false;
+        size_t burst = 0;
+        bool sock_closed = false;
+        bool rx_stalled = false;
+
+        while (worker_is_current(wctx) && burst < 32768) {
+            size_t room = ssh_rx_free_space_ctx(wctx);
+            if (room == 0) {
+                rx_stalled = true;
+                break;
+            }
+            size_t want = room < sizeof(raw) ? room : sizeof(raw);
+            ssize_t n = recv(sock, raw, want, 0);
+            if (n > 0) {
+                size_t out_n = tel_feed_rx(wctx, sock, &tp, raw, (size_t)n, clean);
+                if (out_n > 0) {
+                    ssh_rx_append_ctx(wctx, clean, out_n);
+                }
+                saw_rx = true;
+                last_rx_tick = xTaskGetTickCount();
+                burst += (size_t)n;
+                io_active = true;
+            } else if (n == 0) {
+                sock_closed = true;
+                break;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                sock_closed = true;
+                break;
+            }
+        }
+        if (sock_closed) break;
+
+        if (cmd_pending) {
+            TickType_t now_t = xTaskGetTickCount();
+            bool ready = (saw_rx && (now_t - last_rx_tick) >= pdMS_TO_TICKS(250)) ||
+                         ((now_t - start_tick) >= pdMS_TO_TICKS(2000));
+            if (ready) {
+                cmd_pending = false;
+                char cmd_line[132];
+                int clen = snprintf(cmd_line, sizeof(cmd_line), "%s\r", wctx->prof.cmd);
+                if (clen > 0) {
+                    if (!tel_send_user_bytes(wctx, sock, &tp, (const uint8_t *)cmd_line, (size_t)clen)) break;
+                }
+            }
+        }
+
+        uint8_t tx_local[SSH_TX_BUF_SZ];
+        size_t tx_n = 0;
+        if (xSemaphoreTake(s_io_mtx, 0) == pdTRUE) {
+            if (worker_is_current(wctx) && s_tx_len > 0) {
+                tx_n = s_tx_len;
+                memcpy(tx_local, s_tx_buf, tx_n);
+                s_tx_len = 0;
+            }
+            xSemaphoreGive(s_io_mtx);
+        }
+        if (tx_n > 0) {
+            io_active = true;
+            if (!tel_send_user_bytes(wctx, sock, &tp, tx_local, tx_n)) break;
+        }
+
+        if (tp.saw_iac && keepalive > 0 &&
+            (xTaskGetTickCount() - last_ka) >= pdMS_TO_TICKS(keepalive * 1000U)) {
+            uint8_t nop[2] = { TEL_IAC, TEL_NOP };
+            if (!tel_send_all(wctx, sock, nop, sizeof(nop))) break;
+            last_ka = xTaskGetTickCount();
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(rx_stalled ? 5 : (io_active ? 1 : 5)));
+    }
+}
+
+/* ==================== SSH / TELNET WORKER TASK ==================== */
 static void ssh_worker_task(void *arg)
 {
     ssh_worker_ctx_t *wctx = (ssh_worker_ctx_t *)arg;
@@ -1832,14 +2184,15 @@ static void ssh_worker_task(void *arg)
     int sock = -1;
     LIBSSH2_SESSION *session = NULL;
     LIBSSH2_CHANNEL *channel = NULL;
-    uint16_t port = wctx->prof.port ? wctx->prof.port : 22;
+    bool telnet_mode = wctx->is_telnet;
+    uint16_t port = wctx->prof.port ? wctx->prof.port : (telnet_mode ? 23 : 22);
 
     char user[64] = {0};
     char pass[96] = {0};
     snprintf(user, sizeof(user), "%s", wctx->prof.user);
 
-    /* PuTTY-style interactive username prompt when no username is saved */
-    while (worker_is_current(wctx) && !user[0]) {
+    /* PuTTY-style interactive username prompt when no username is saved (SSH/Rex only) */
+    while (!telnet_mode && worker_is_current(wctx) && !user[0]) {
         ssh_rx_str_ctx(wctx, "login as: ");
         if (!wait_for_prompt_ctx(wctx, SSH_PROMPT_USER, user, sizeof(user))) {
             goto cleanup;
@@ -1853,8 +2206,11 @@ static void ssh_worker_task(void *arg)
     if (!worker_is_current(wctx)) goto cleanup;
 
     char banner[160];
-    int bn = snprintf(banner, sizeof(banner), "Connecting to %.31s@%.63s:%u...\r\n",
-                      user, wctx->prof.host, (unsigned)port);
+    int bn = telnet_mode
+             ? snprintf(banner, sizeof(banner), "Connecting via Telnet to %.63s:%u...\r\n",
+                        wctx->prof.host, (unsigned)port)
+             : snprintf(banner, sizeof(banner), "Connecting to %.31s@%.63s:%u...\r\n",
+                        user, wctx->prof.host, (unsigned)port);
     if (bn > 0) ssh_rx_append_ctx(wctx, banner, (size_t)bn);
 
     uint8_t  term_idx  = wctx->term_idx;
@@ -1901,6 +2257,11 @@ static void ssh_worker_task(void *arg)
     }
     freeaddrinfo(res);
     if (!worker_is_current(wctx)) goto cleanup;
+
+    if (telnet_mode) {
+        run_telnet_session(wctx, sock, term_idx, keepalive);
+        goto cleanup;
+    }
 
     if (!s_ssh2_inited) {
         libssh2_init(0);
@@ -2234,6 +2595,7 @@ static void update_chrome(bool force)
     const char *nm = s_active_prof.name[0] ? s_active_prof.name : s_active_prof.host;
     const char *st_s = (st == 3) ? "CONNECTED" : (st == 2 ? "AUTH" : (st == 1 ? "CONNECTING" : "DISCONNECTED"));
     bool rex_m = is_rex_mode();
+    bool tel_m = is_telnet_mode();
 
     char sub[112];
     if (!s_has_prof) {
@@ -2256,7 +2618,7 @@ static void update_chrome(bool force)
     } else {
         snprintf(sub, sizeof(sub), "%.48s  %s", nm, st_s);
     }
-    ui_shell_set_top_title(rex_m ? "REX" : "SSH", sub);
+    ui_shell_set_top_title(rex_m ? "REX" : (tel_m ? "TELNET" : "SSH"), sub);
 
     static const char *const k_terms[3] = { "DUMB", "VT100", "XTERM" };
     char right[88];
@@ -2281,12 +2643,12 @@ static void update_chrome(bool force)
         } else {
             snprintf(right, sizeof(right), "%.30s:%u  %s  %s",
                      s_active_prof.host,
-                     (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
+                     (unsigned)(s_active_prof.port ? s_active_prof.port : (tel_m ? 23 : 22)),
                      s_live_mode ? "LIVE" : "LINE",
                      k_terms[s_term_idx < 3 ? s_term_idx : 1]);
         }
     } else {
-        snprintf(right, sizeof(right), "SSH2  %s", s_live_mode ? "LIVE" : "LINE");
+        snprintf(right, sizeof(right), "%s  %s", tel_m ? "TELNET" : "SSH2", s_live_mode ? "LIVE" : "LINE");
     }
     ui_shell_set_status_right(right);
 }
@@ -2333,14 +2695,21 @@ static void start_session(void)
         return;
     }
 
-    wctx->prof    = s_active_prof;
-    wctx->running = true;
-    wctx->sock    = -1;
+    wctx->prof      = s_active_prof;
+    wctx->is_telnet = s_telnet_mode;
+    wctx->running   = true;
+    wctx->sock      = -1;
 
     g3k_state_lock();
-    wctx->term_idx  = g3k_state_get()->settings.ssh_term_type;
-    wctx->keepalive = g3k_state_get()->settings.ssh_keepalive;
-    wctx->timeout_s = g3k_state_get()->settings.ssh_timeout;
+    if (s_telnet_mode) {
+        wctx->term_idx  = g3k_state_get()->settings.telnet_term_type;
+        wctx->keepalive = g3k_state_get()->settings.telnet_keepalive;
+        wctx->timeout_s = g3k_state_get()->settings.telnet_timeout;
+    } else {
+        wctx->term_idx  = g3k_state_get()->settings.ssh_term_type;
+        wctx->keepalive = g3k_state_get()->settings.ssh_keepalive;
+        wctx->timeout_s = g3k_state_get()->settings.ssh_timeout;
+    }
     g3k_state_unlock();
 
     int old_sock = -1;
@@ -2906,7 +3275,8 @@ static void open_ssh_ctx(void)
         { "Send Ctrl+C",  "^C",                                                    ctx_ctrlc,       NULL, NULL },
         { "Clear Screen", "",                                                      ctx_clear,       NULL, NULL },
     };
-    ui_shell_open_ctx(is_rex_mode() ? "REX" : "SECURE SHELL", items, sizeof(items) / sizeof(items[0]));
+    ui_shell_open_ctx(is_rex_mode() ? "REX" : (is_telnet_mode() ? "TELNET" : "SECURE SHELL"),
+                      items, sizeof(items) / sizeof(items[0]));
 }
 
 static bool ssh_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
@@ -2970,11 +3340,12 @@ static void ssh_poll_cb(lv_timer_t *t)
     }
 }
 
-void app_ssh_create(lv_obj_t *parent)
+static void terminal_app_create(lv_obj_t *parent, bool telnet_mode)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
     if (!s_io_mtx)     s_io_mtx     = xSemaphoreCreateMutex();
     if (!s_prompt_sem) s_prompt_sem = xSemaphoreCreateBinary();
+    s_telnet_mode   = telnet_mode;
     s_rx_len        = 0;
     s_tx_len        = 0;
     s_esc_state     = 0;
@@ -3003,20 +3374,39 @@ void app_ssh_create(lv_obj_t *parent)
     hist_ensure_loaded();
     s_hist_browsing = false;
 
-    int launch_host = s_next_host;
-    s_next_host = -1;
+    int launch_host = telnet_mode ? s_next_telnet : s_next_host;
+    if (telnet_mode) s_next_telnet = -1;
+    else             s_next_host   = -1;
 
     g3k_state_lock();
     g3k_state_t *st = g3k_state_get();
-    if (launch_host >= 0 && (size_t)launch_host < st->ssh_host_count) {
-        s_active_prof = st->ssh_hosts[launch_host];
-        s_has_prof = true;
-    } else if (st->ssh_host_count > 0) {
-        s_active_prof = st->ssh_hosts[0];
-        s_has_prof = true;
+    if (telnet_mode) {
+        const g3k_telnet_host_t *th = NULL;
+        if (launch_host >= 0 && (size_t)launch_host < st->telnet_host_count) {
+            th = &st->telnet_hosts[launch_host];
+        } else if (st->telnet_host_count > 0) {
+            th = &st->telnet_hosts[0];
+        }
+        if (th) {
+            snprintf(s_active_prof.name, sizeof(s_active_prof.name), "%s", th->name);
+            snprintf(s_active_prof.host, sizeof(s_active_prof.host), "%s", th->host);
+            s_active_prof.port = th->port ? th->port : 23;
+            snprintf(s_active_prof.cmd, sizeof(s_active_prof.cmd), "%s", th->cmd);
+            s_has_prof = true;
+        }
+        s_live_mode = st->settings.telnet_live;
+        s_term_idx  = st->settings.telnet_term_type < 3 ? st->settings.telnet_term_type : 1;
+    } else {
+        if (launch_host >= 0 && (size_t)launch_host < st->ssh_host_count) {
+            s_active_prof = st->ssh_hosts[launch_host];
+            s_has_prof = true;
+        } else if (st->ssh_host_count > 0) {
+            s_active_prof = st->ssh_hosts[0];
+            s_has_prof = true;
+        }
+        s_live_mode = st->settings.ssh_live;
+        s_term_idx  = st->settings.ssh_term_type < 3 ? st->settings.ssh_term_type : 1;
     }
-    s_live_mode = st->settings.ssh_live;
-    s_term_idx  = st->settings.ssh_term_type < 3 ? st->settings.ssh_term_type : 1;
     g3k_state_unlock();
 
     /* Compute terminal metrics from strict 1:2 monospace terminal font */
@@ -3141,6 +3531,16 @@ void app_ssh_create(lv_obj_t *parent)
     s_tmr = lv_timer_create(ssh_poll_cb, 16, NULL);
 }
 
+void app_ssh_create(lv_obj_t *parent)
+{
+    terminal_app_create(parent, false);
+}
+
+void app_telnet_create(lv_obj_t *parent)
+{
+    terminal_app_create(parent, true);
+}
+
 void app_ssh_debug_dump(void)
 {
     vt_row_t *scr = active_scr();
@@ -3207,6 +3607,7 @@ void app_ssh_destroy(void)
         s_row_bg[i]   = NULL;
     }
     s_cursor_obj    = NULL;
+    s_telnet_mode   = false;
     s_has_prof      = false;
     s_winch_pending = false;
     s_last_hdr_st   = -1;
@@ -3215,4 +3616,9 @@ void app_ssh_destroy(void)
     s_term_pane = s_tx_bar = s_ps_lbl = s_tx_ta = NULL;
     ui_shell_set_top_title(NULL, NULL);
     ui_shell_set_status_right("");
+}
+
+void app_telnet_destroy(void)
+{
+    app_ssh_destroy();
 }

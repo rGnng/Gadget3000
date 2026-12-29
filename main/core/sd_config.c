@@ -1,5 +1,6 @@
 #include "core/sd_config.h"
 #include "core/sys_state.h"
+#include "core/nextcloud.h"
 #include "hal/hal_sdcard.h"
 #include "app_config.h"
 
@@ -208,6 +209,17 @@ esp_err_t g3k_sd_config_load(void)
         s->settings.ssh_live = get_json_bool(ssh_cfg, "live_mode", s->settings.ssh_live);
     }
 
+    const cJSON *tel_cfg = cJSON_GetObjectItemCaseSensitive(root, "telnet_settings");
+    if (cJSON_IsObject(tel_cfg)) {
+        int term = get_json_int(tel_cfg, "term_type", (int)s->settings.telnet_term_type);
+        if (term >= 0 && term <= 2) s->settings.telnet_term_type = (uint8_t)term;
+        int ka = get_json_int(tel_cfg, "keepalive", (int)s->settings.telnet_keepalive);
+        if (ka >= 0 && ka <= 600) s->settings.telnet_keepalive = (uint16_t)ka;
+        int to = get_json_int(tel_cfg, "timeout", (int)s->settings.telnet_timeout);
+        if (to >= 3 && to <= 120) s->settings.telnet_timeout = (uint16_t)to;
+        s->settings.telnet_live = get_json_bool(tel_cfg, "live_mode", s->settings.telnet_live);
+    }
+
     const cJSON *todo_cfg = cJSON_GetObjectItemCaseSensitive(root, "todo");
     if (cJSON_IsObject(todo_cfg)) {
         copy_json_str(todo_cfg, "cal_href", s->settings.todo_cal_href, sizeof(s->settings.todo_cal_href));
@@ -273,6 +285,23 @@ esp_err_t g3k_sd_config_load(void)
         }
     }
 
+    const cJSON *tel = cJSON_GetObjectItemCaseSensitive(root, "telnet_hosts");
+    if (cJSON_IsArray(tel)) {
+        s->telnet_host_count = 0;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, tel) {
+            if (!cJSON_IsObject(item) || s->telnet_host_count >= G3K_MAX_TELNET_HOSTS) break;
+            g3k_telnet_host_t *th = &s->telnet_hosts[s->telnet_host_count];
+            memset(th, 0, sizeof(*th));
+            copy_json_str(item, "name", th->name, sizeof(th->name));
+            copy_json_str(item, "host", th->host, sizeof(th->host));
+            copy_json_str(item, "cmd",  th->cmd,  sizeof(th->cmd));
+            int port = get_json_int(item, "port", 23);
+            th->port = (port > 0 && port <= 65535) ? (uint16_t)port : 23;
+            if (th->host[0]) s->telnet_host_count++;
+        }
+    }
+
     const cJSON *ssh = cJSON_GetObjectItemCaseSensitive(root, "ssh_hosts");
     if (cJSON_IsArray(ssh)) {
         s->ssh_host_count = 0;
@@ -289,8 +318,8 @@ esp_err_t g3k_sd_config_load(void)
             int port = get_json_int(item, "port", 22);
             h->port = (port > 0 && port <= 65535) ? (uint16_t)port : 22;
             const cJSON *mo = cJSON_GetObjectItemCaseSensitive(item, "mode");
-            if (cJSON_IsString(mo) && mo->valuestring && strcasecmp(mo->valuestring, "rex") == 0) {
-                h->mode = G3K_SSH_MODE_REX;
+            if (cJSON_IsString(mo) && mo->valuestring) {
+                h->mode = (strcasecmp(mo->valuestring, "rex") == 0) ? G3K_SSH_MODE_REX : G3K_SSH_MODE_SSH;
             } else if (cJSON_IsNumber(mo)) {
                 h->mode = (mo->valueint == G3K_SSH_MODE_REX) ? G3K_SSH_MODE_REX : G3K_SSH_MODE_SSH;
             } else {
@@ -402,6 +431,12 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddNumberToObject(ssh_cfg, "timeout", snap->settings.ssh_timeout);
     cJSON_AddBoolToObject(ssh_cfg,   "live_mode", snap->settings.ssh_live);
 
+    cJSON *tel_cfg = cJSON_AddObjectToObject(root, "telnet_settings");
+    cJSON_AddNumberToObject(tel_cfg, "term_type", snap->settings.telnet_term_type);
+    cJSON_AddNumberToObject(tel_cfg, "keepalive", snap->settings.telnet_keepalive);
+    cJSON_AddNumberToObject(tel_cfg, "timeout", snap->settings.telnet_timeout);
+    cJSON_AddBoolToObject(tel_cfg,   "live_mode", snap->settings.telnet_live);
+
     cJSON *todo_cfg = cJSON_AddObjectToObject(root, "todo");
     cJSON_AddStringToObject(todo_cfg, "cal_href", snap->settings.todo_cal_href);
     cJSON_AddStringToObject(todo_cfg, "cal_name", snap->settings.todo_cal_name);
@@ -440,9 +475,18 @@ esp_err_t g3k_sd_config_save(void)
         cJSON_AddStringToObject(it, "user", snap->ssh_hosts[i].user);
         cJSON_AddStringToObject(it, "pass", snap->ssh_hosts[i].pass);
         cJSON_AddStringToObject(it, "cmd",  snap->ssh_hosts[i].cmd);
-        cJSON_AddStringToObject(it, "mode",
-                                snap->ssh_hosts[i].mode == G3K_SSH_MODE_REX ? "rex" : "ssh");
+        cJSON_AddStringToObject(it, "mode", snap->ssh_hosts[i].mode == G3K_SSH_MODE_REX ? "rex" : "ssh");
         cJSON_AddItemToArray(ssh, it);
+    }
+
+    cJSON *tel = cJSON_AddArrayToObject(root, "telnet_hosts");
+    for (size_t i = 0; i < snap->telnet_host_count && i < G3K_MAX_TELNET_HOSTS; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "name", snap->telnet_hosts[i].name);
+        cJSON_AddStringToObject(it, "host", snap->telnet_hosts[i].host);
+        cJSON_AddNumberToObject(it, "port", snap->telnet_hosts[i].port);
+        cJSON_AddStringToObject(it, "cmd",  snap->telnet_hosts[i].cmd);
+        cJSON_AddItemToArray(tel, it);
     }
 
     cJSON *streams = cJSON_AddArrayToObject(root, "media_streams");
@@ -495,5 +539,6 @@ esp_err_t g3k_sd_config_save(void)
     io_unlock();
 
     ESP_LOGI(TAG, "Saved config to %s (%u bytes)", G3K_CONFIG_PATH, (unsigned)len);
+    g3k_nextcloud_notify_dirty();
     return ESP_OK;
 }

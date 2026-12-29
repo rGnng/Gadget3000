@@ -7,6 +7,7 @@
 #include "apps/app_files.h"
 #include "apps/app_video.h"
 #include "apps/app_kvm.h"
+#include "apps/app_elf.h"
 #include "apps/app_settings.h"
 #include "core/caldav.h"
 #include "core/fonts.h"
@@ -31,7 +32,6 @@
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
 #include "esp_system.h"
-#include "cJSON.h"
 
 typedef struct {
     g3k_app_id_t id;
@@ -44,12 +44,13 @@ static const launcher_item_t s_items[] = {
     { G3K_APP_MARKDOWN, "1", "Markdown & Tables", "MARKDOWN & TABLES" },
     { G3K_APP_SERIAL,   "2", "Serial Console",    "SERIAL CONSOLE" },
     { G3K_APP_SSH,      "3", "Secure Shell",      "SECURE SHELL" },
-    { G3K_APP_FILES,    "4", "File Manager",      "FILE MANAGER" },
-    { G3K_APP_VIDEO,    "5", "Media Streaming",   "MEDIA STREAMING" },
-    { G3K_APP_KVM,      "6", "KVM",               "KVM" },
-    { G3K_APP_TODO,     "7", "ToDo",              "TODO" },
-    { G3K_APP_UTILITY,  "8", "Utility",           "UTILITY" },
-    { G3K_APP_ELF_APPS, "9", "ELF Apps",          "ELF APPS" },
+    { G3K_APP_TELNET,   "4", "Telnet",            "TELNET" },
+    { G3K_APP_FILES,    "5", "File Manager",      "FILE MANAGER" },
+    { G3K_APP_VIDEO,    "6", "Media Streaming",   "MEDIA STREAMING" },
+    { G3K_APP_KVM,      "7", "KVM",               "KVM" },
+    { G3K_APP_TODO,     "8", "ToDo",              "TODO" },
+    { G3K_APP_UTILITY,  "9", "Utility",           "UTILITY" },
+    { G3K_APP_ELF_APPS, "0", "ELF Apps",          "ELF APPS" },
 };
 
 #define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
@@ -88,6 +89,12 @@ typedef enum {
     SUB_ACT_SSH_SET_TERM,
     SUB_ACT_SSH_SET_KA,
     SUB_ACT_SSH_SET_TO,
+    SUB_ACT_TEL_NEW,
+    SUB_ACT_TEL_HOST,
+    SUB_ACT_TEL_SET_LIVE,
+    SUB_ACT_TEL_SET_TERM,
+    SUB_ACT_TEL_SET_KA,
+    SUB_ACT_TEL_SET_TO,
     SUB_ACT_UVC_START,
     SUB_ACT_UVC_DCIM,
     SUB_ACT_FILES_DIR,
@@ -127,11 +134,18 @@ static int          s_host_focus    = 0; /* 0..4: text inputs, 5: Mode (SSH/Rex)
 static uint8_t      s_host_mode     = G3K_SSH_MODE_SSH;
 static int          s_host_edit_idx = -1; /* -1=New, >=0=Edit existing */
 
-/* SSH Delete Host confirmation modal state */
+/* SSH/Telnet Delete Host confirmation modal state */
 static lv_obj_t    *s_del_scrim     = NULL;
 static lv_obj_t    *s_del_list      = NULL;
 static int          s_del_idx       = 0; /* 0:Delete, 1:Cancel */
 static int          s_del_host_idx  = -1;
+static bool         s_del_is_telnet = false;
+
+/* Telnet New/Edit Host modal state */
+static lv_obj_t    *s_tel_scrim     = NULL;
+static lv_obj_t    *s_tel_tas[4];   /* 0:Name, 1:Host, 2:Port, 3:Cmd */
+static int          s_tel_focus     = 0;
+static int          s_tel_edit_idx  = -1; /* -1=New, >=0=Edit existing */
 
 /* SSH Public Key modal state */
 static lv_obj_t    *s_pub_scrim     = NULL;
@@ -209,6 +223,7 @@ static size_t     s_sub_count        = 0;
 static sub_item_t s_sub_items[MAX_SUB_ITEMS];
 static bool       s_md_has_recent    = false;
 static bool       s_ssh_has_hosts    = false;
+static bool       s_tel_has_hosts    = false;
 static bool       s_todo_has_items   = false;
 static char       s_todo_sec_hdr[48] = "TODO";
 static uint32_t   s_todo_gen         = 0;
@@ -268,6 +283,7 @@ static void build_sub_items(g3k_app_id_t app_id)
     s_sub_count = 0;
     s_md_has_recent   = false;
     s_ssh_has_hosts   = false;
+    s_tel_has_hosts   = false;
     s_todo_has_items  = false;
 
     switch (app_id) {
@@ -372,6 +388,39 @@ static void build_sub_items(g3k_app_id_t app_id)
         add_sub("SETTINGS",    0,  "Terminal",       s_ssh_terms[term_t],        SUB_ACT_SSH_SET_TERM,  0, NULL);
         add_sub("SETTINGS",    0,  "Keepalive",      ka_r,                       SUB_ACT_SSH_SET_KA,    0, NULL);
         add_sub("SETTINGS",    0,  "Timeout",        to_r,                       SUB_ACT_SSH_SET_TO,    0, NULL);
+        break;
+    }
+
+    case G3K_APP_TELNET: {
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        size_t n = st->telnet_host_count;
+        if (n > G3K_MAX_TELNET_HOSTS) n = G3K_MAX_TELNET_HOSTS;
+        for (size_t i = 0; i < n && s_sub_count < MAX_SUB_ITEMS - 5; i++) {
+            char dst[56];
+            uint16_t port = st->telnet_hosts[i].port ? st->telnet_hosts[i].port : 23;
+            snprintf(dst, sizeof(dst), "%.38s:%u", st->telnet_hosts[i].host, (unsigned)port);
+            const char *nm = st->telnet_hosts[i].name[0] ? st->telnet_hosts[i].name : st->telnet_hosts[i].host;
+            char sc = (i < 9) ? s_hist_keys[i] : 0;
+            add_sub("HOSTS", sc, nm, dst, SUB_ACT_TEL_HOST, (int)i, NULL);
+        }
+        s_tel_has_hosts = (n > 0);
+        bool     tel_live = st->settings.telnet_live;
+        uint8_t  term_t   = st->settings.telnet_term_type < 3 ? st->settings.telnet_term_type : 1;
+        uint16_t ka       = st->settings.telnet_keepalive;
+        uint16_t to       = st->settings.telnet_timeout ? st->settings.telnet_timeout : 10;
+        g3k_state_unlock();
+
+        char ka_r[16], to_r[16];
+        if (ka == 0) snprintf(ka_r, sizeof(ka_r), "Off");
+        else         snprintf(ka_r, sizeof(ka_r), "%us", (unsigned)ka);
+        snprintf(to_r, sizeof(to_r), "%us", (unsigned)to);
+
+        add_sub("CONNECTION", 'N', "New Host",  "+",                        SUB_ACT_TEL_NEW,      -1, NULL);
+        add_sub("SETTINGS",    0,  "Send Mode", tel_live ? "Live" : "Line", SUB_ACT_TEL_SET_LIVE,  0, NULL);
+        add_sub("SETTINGS",    0,  "Terminal",  s_ssh_terms[term_t],        SUB_ACT_TEL_SET_TERM,  0, NULL);
+        add_sub("SETTINGS",    0,  "Keepalive", ka_r,                       SUB_ACT_TEL_SET_KA,    0, NULL);
+        add_sub("SETTINGS",    0,  "Timeout",   to_r,                       SUB_ACT_TEL_SET_TO,    0, NULL);
         break;
     }
 
@@ -505,32 +554,23 @@ static void build_sub_items(g3k_app_id_t app_id)
                     if (stat(fpath, &st) != 0 || !S_ISREG(st.st_mode)) continue;
 
                     char disp[64];
+                    char ver[24] = {0};
                     size_t stem = nlen - 4;
                     if (stem >= sizeof(disp)) stem = sizeof(disp) - 1;
                     memcpy(disp, nm, stem);
                     disp[stem] = '\0';
 
-                    /* Optional friendly display name from <apps>/<stem>/app.json */
-                    char meta_path[320];
-                    snprintf(meta_path, sizeof(meta_path), "%s/%s/app.json", G3K_DIR_APPS, disp);
-                    FILE *mf = fopen(meta_path, "rb");
-                    if (mf) {
-                        char mbuf[512];
-                        size_t mn = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
-                        fclose(mf);
-                        mbuf[mn] = '\0';
-                        cJSON *mj = cJSON_Parse(mbuf);
-                        if (mj) {
-                            const cJSON *jname = cJSON_GetObjectItemCaseSensitive(mj, "name");
-                            if (cJSON_IsString(jname) && jname->valuestring && jname->valuestring[0]) {
-                                snprintf(disp, sizeof(disp), "%.63s", jname->valuestring);
-                            }
-                            cJSON_Delete(mj);
-                        }
+                    /* Read official name & version embedded in ELF .g3k_meta header section */
+                    g3k_elf_meta_t emeta;
+                    if (app_elf_read_meta(fpath, &emeta)) {
+                        snprintf(disp, sizeof(disp), "%.63s", emeta.name);
+                        if (emeta.version[0]) snprintf(ver, sizeof(ver), "%.23s", emeta.version);
                     }
 
-                    char sz_str[24];
-                    snprintf(sz_str, sizeof(sz_str), "%lu KB", (unsigned long)((st.st_size + 1023) / 1024));
+                    char sz_str[44];
+                    unsigned long kb = (unsigned long)((st.st_size + 1023) / 1024);
+                    if (ver[0]) snprintf(sz_str, sizeof(sz_str), "v%s  %lu KB", ver, kb);
+                    else        snprintf(sz_str, sizeof(sz_str), "%lu KB", kb);
                     char sc = (found < 9) ? s_hist_keys[found] : 0;
                     add_sub("INSTALLED", sc, disp, sz_str, SUB_ACT_ELF_LAUNCH, 0, fpath);
                     found++;
@@ -763,7 +803,7 @@ static void update_ssh_host_mode_ui(void)
 {
     if (s_host_mode_lbl) {
         lv_label_set_text(s_host_mode_lbl,
-                          s_host_mode == G3K_SSH_MODE_REX ? "<  Rex  >" : "<  SSH  >");
+            s_host_mode == G3K_SSH_MODE_REX ? "<  Rex  >" : "<  SSH  >");
     }
 }
 
@@ -812,7 +852,7 @@ static void confirm_ssh_host_modal(void)
         ui_shell_toast("Host required");
         return;
     }
-    int port = atoi(port_s ? port_s : "22");
+    int port = (port_s && port_s[0]) ? atoi(port_s) : 22;
     if (port < 1 || port > 65535) port = 22;
     h.port = (uint16_t)port;
     if (!h.name[0]) {
@@ -1095,6 +1135,281 @@ static void open_ssh_host_modal(int edit_idx)
     update_launcher_hints();
 }
 
+/* ==================== TELNET NEW/EDIT HOST MODAL ==================== */
+static void close_telnet_host_modal(void)
+{
+    if (s_tel_scrim) {
+        ui_shell_clear_custom_input(s_tel_scrim);
+        lv_obj_delete(s_tel_scrim);
+        s_tel_scrim = NULL;
+    }
+    for (int i = 0; i < 4; i++) s_tel_tas[i] = NULL;
+    s_tel_focus    = 0;
+    s_tel_edit_idx = -1;
+    update_launcher_hints();
+}
+
+static void focus_telnet_host_field(int idx)
+{
+    if (idx < 0) idx = 0;
+    if (idx > 3) idx = 3;
+    s_tel_focus = idx;
+    for (int i = 0; i < 4; i++) {
+        if (!s_tel_tas[i]) continue;
+        if (i == idx) {
+            lv_obj_add_state(s_tel_tas[i], LV_STATE_FOCUSED);
+            lv_textarea_set_cursor_pos(s_tel_tas[i], LV_TEXTAREA_CURSOR_LAST);
+        } else {
+            lv_obj_remove_state(s_tel_tas[i], LV_STATE_FOCUSED);
+        }
+    }
+}
+
+static void confirm_telnet_host_modal(void)
+{
+    if (!s_tel_tas[1]) { close_telnet_host_modal(); return; }
+
+    g3k_telnet_host_t h;
+    memset(&h, 0, sizeof(h));
+    snprintf(h.name, sizeof(h.name), "%s", lv_textarea_get_text(s_tel_tas[0]));
+    snprintf(h.host, sizeof(h.host), "%s", lv_textarea_get_text(s_tel_tas[1]));
+    const char *port_s = lv_textarea_get_text(s_tel_tas[2]);
+    snprintf(h.cmd,  sizeof(h.cmd),  "%s", lv_textarea_get_text(s_tel_tas[3]));
+
+    trim_inplace(h.name);
+    trim_inplace(h.host);
+    trim_inplace(h.cmd);
+
+    if (!h.host[0]) {
+        hal_audio_play(HAL_SFX_ERROR);
+        focus_telnet_host_field(1);
+        ui_shell_toast("Host required");
+        return;
+    }
+    int port = (port_s && port_s[0]) ? atoi(port_s) : 23;
+    if (port < 1 || port > 65535) port = 23;
+    h.port = (uint16_t)port;
+    if (!h.name[0]) {
+        snprintf(h.name, sizeof(h.name), "%.31s", h.host);
+    }
+
+    int target_idx = -1;
+    bool is_edit = (s_tel_edit_idx >= 0);
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (is_edit && (size_t)s_tel_edit_idx < st->telnet_host_count) {
+        target_idx = s_tel_edit_idx;
+        st->telnet_hosts[target_idx] = h;
+    } else if (!is_edit && st->telnet_host_count < G3K_MAX_TELNET_HOSTS) {
+        target_idx = (int)st->telnet_host_count;
+        st->telnet_hosts[st->telnet_host_count++] = h;
+    }
+    g3k_state_unlock();
+
+    if (target_idx < 0) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Host list full");
+        return;
+    }
+
+    g3k_state_save_telnet();
+    close_telnet_host_modal();
+    hal_audio_play(HAL_SFX_CONFIRM);
+    ui_shell_toast(is_edit ? "Host updated" : "Host saved");
+
+    build_sub_items(s_items[s_sel].id);
+    if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
+    render_right_pane();
+}
+
+static bool telnet_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)ctx;
+    bool ctrl = (mod & (HAL_MOD_LCTRL | HAL_MOD_RCTRL)) != 0;
+    bool alt  = (mod & (HAL_MOD_LALT  | HAL_MOD_RALT))  != 0;
+    bool gui  = (mod & (HAL_MOD_LGUI  | HAL_MOD_RGUI))  != 0;
+
+    if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_telnet_host_modal(); return true; }
+    if (lv_key == LV_KEY_NEXT || lv_key == LV_KEY_DOWN) {
+        hal_audio_play(HAL_SFX_NAV);
+        focus_telnet_host_field((s_tel_focus + 1) % 4);
+        return true;
+    }
+    if (lv_key == LV_KEY_PREV || lv_key == LV_KEY_UP) {
+        hal_audio_play(HAL_SFX_NAV);
+        focus_telnet_host_field((s_tel_focus + 3) % 4);
+        return true;
+    }
+    if (lv_key == LV_KEY_ENTER) { confirm_telnet_host_modal(); return true; }
+
+    lv_obj_t *ta = (s_tel_focus >= 0 && s_tel_focus < 4) ? s_tel_tas[s_tel_focus] : NULL;
+    if (!ta) return true;
+    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
+    if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(ta); return true; }
+    if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(ta); return true; }
+    if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(ta, 0); return true; }
+    if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST); return true; }
+    if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        if (s_tel_focus == 2 && !isdigit((int)lv_key)) return true; /* Port digits only */
+        lv_textarea_add_char(ta, lv_key);
+        return true;
+    }
+    return true;
+}
+
+static void telnet_host_modal_commit_cb(const char *utf8, void *ctx)
+{
+    (void)ctx;
+    lv_obj_t *ta = (s_tel_focus >= 0 && s_tel_focus < 4) ? s_tel_tas[s_tel_focus] : NULL;
+    if (ta && s_tel_focus != 2 && utf8 && utf8[0]) {
+        lv_textarea_add_text(ta, utf8);
+    }
+}
+
+static void on_tel_field_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    focus_telnet_host_field(idx);
+}
+
+static void on_tel_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_tel_scrim) {
+        hal_audio_play(HAL_SFX_BACK);
+        close_telnet_host_modal();
+    }
+}
+
+static void on_tel_cancel_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_BACK); close_telnet_host_modal(); }
+static void on_tel_save_btn(lv_event_t *e)   { (void)e; confirm_telnet_host_modal(); }
+
+static void open_telnet_host_modal(int edit_idx)
+{
+    close_edit_modal();
+    close_ssh_host_modal();
+    close_telnet_host_modal();
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
+
+    g3k_telnet_host_t init_h;
+    memset(&init_h, 0, sizeof(init_h));
+    init_h.port = 23;
+    s_tel_edit_idx = -1;
+    if (edit_idx >= 0) {
+        g3k_state_lock();
+        g3k_state_t *st = g3k_state_get();
+        if ((size_t)edit_idx < st->telnet_host_count) {
+            init_h = st->telnet_hosts[edit_idx];
+            if (init_h.port == 0) init_h.port = 23;
+            s_tel_edit_idx = edit_idx;
+        }
+        g3k_state_unlock();
+    }
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
+
+    s_tel_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_tel_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+    lv_obj_align(s_tel_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_remove_flag(s_tel_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_tel_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_tel_scrim, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(s_tel_scrim, 0, 0);
+    lv_obj_set_style_radius(s_tel_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_tel_scrim, 0, 0);
+    lv_obj_add_event_cb(s_tel_scrim, on_tel_scrim_click, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_tel_scrim);
+    lv_obj_set_size(box, 660, LV_SIZE_CONTENT);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+
+    g3k_ui_pane_hdr(box, s_tel_edit_idx >= 0 ? "EDIT TELNET HOST" : "NEW TELNET HOST", "TAB / ENTER", NULL);
+
+    lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(body, 16, 0);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 10, 0);
+
+    char port_init[12];
+    snprintf(port_init, sizeof(port_init), "%u", (unsigned)init_h.port);
+    const char *init_vals[4] = { init_h.name, init_h.host, port_init, init_h.cmd };
+
+    static const struct {
+        const char *label;
+        const char *ph;
+        uint32_t    max_len;
+    } fields[4] = {
+        { "Name",    "Router",            31  },
+        { "Host",    "192.168.1.1",       63  },
+        { "Port",    "23",                5   },
+        { "Command", "Optional startup",  127 },
+    };
+
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *row = lv_obj_create(body);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(row, 12, 0);
+
+        lv_obj_t *lbl = lv_label_create(row);
+        lv_label_set_text(lbl, fields[i].label);
+        lv_obj_set_width(lbl, 112);
+        lv_obj_set_style_text_font(lbl, f->ui_sm, 0);
+        lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+
+        lv_obj_t *ta = g3k_ui_input(row, fields[i].ph, false);
+        lv_obj_set_height(ta, 42);
+        if (i == 2) lv_obj_set_width(ta, 140);
+        else        lv_obj_set_flex_grow(ta, 1);
+        lv_textarea_set_max_length(ta, fields[i].max_len);
+        lv_textarea_set_text(ta, init_vals[i]);
+        lv_obj_add_event_cb(ta, on_tel_field_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (grp) lv_group_remove_obj(ta);
+        s_tel_tas[i] = ta;
+    }
+
+    lv_obj_t *acts = lv_obj_create(body);
+    lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(acts, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(acts, 0, 0);
+    lv_obj_set_style_pad_top(acts, 6, 0);
+    lv_obj_set_style_pad_bottom(acts, 0, 0);
+    lv_obj_set_style_pad_hor(acts, 0, 0);
+    lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(acts, 8, 0);
+
+    lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_tel_cancel_btn, NULL);
+    lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_tel_save_btn, NULL);
+    if (grp) {
+        lv_group_remove_obj(b_cancel);
+        lv_group_remove_obj(b_ok);
+    }
+
+    focus_telnet_host_field(0);
+    ui_shell_set_custom_input(telnet_host_modal_key_cb, telnet_host_modal_commit_cb, s_tel_scrim);
+    update_launcher_hints();
+}
+
 /* ==================== SSH DELETE HOST CONFIRM MODAL ==================== */
 static void close_ssh_del_modal(void)
 {
@@ -1104,30 +1419,43 @@ static void close_ssh_del_modal(void)
         s_del_scrim = NULL;
         s_del_list  = NULL;
     }
-    s_del_host_idx = -1;
+    s_del_host_idx  = -1;
+    s_del_is_telnet = false;
     update_launcher_hints();
 }
 
 static void confirm_ssh_del_modal(void)
 {
-    int idx = s_del_host_idx;
+    int  idx       = s_del_host_idx;
+    bool is_telnet = s_del_is_telnet;
     close_ssh_del_modal();
     if (idx < 0) return;
 
     bool deleted = false;
     g3k_state_lock();
     g3k_state_t *st = g3k_state_get();
-    if ((size_t)idx < st->ssh_host_count) {
-        for (size_t i = (size_t)idx; i + 1 < st->ssh_host_count; i++) {
-            st->ssh_hosts[i] = st->ssh_hosts[i + 1];
+    if (is_telnet) {
+        if ((size_t)idx < st->telnet_host_count) {
+            for (size_t i = (size_t)idx; i + 1 < st->telnet_host_count; i++) {
+                st->telnet_hosts[i] = st->telnet_hosts[i + 1];
+            }
+            st->telnet_host_count--;
+            deleted = true;
         }
-        st->ssh_host_count--;
-        deleted = true;
+    } else {
+        if ((size_t)idx < st->ssh_host_count) {
+            for (size_t i = (size_t)idx; i + 1 < st->ssh_host_count; i++) {
+                st->ssh_hosts[i] = st->ssh_hosts[i + 1];
+            }
+            st->ssh_host_count--;
+            deleted = true;
+        }
     }
     g3k_state_unlock();
 
     if (deleted) {
-        g3k_state_save_ssh();
+        if (is_telnet) g3k_state_save_telnet();
+        else           g3k_state_save_ssh();
         hal_audio_play(HAL_SFX_CONFIRM);
         ui_shell_toast("Host deleted");
         build_sub_items(s_items[s_sel].id);
@@ -1198,24 +1526,40 @@ static bool ssh_del_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void
     return true;
 }
 
-static void open_ssh_del_modal(int host_idx)
+static void open_host_del_modal(int host_idx, bool is_telnet)
 {
     close_ssh_del_modal();
-    g3k_ssh_host_t h;
+    char msg[128] = {0};
     bool ok = false;
     g3k_state_lock();
     g3k_state_t *st = g3k_state_get();
-    if (host_idx >= 0 && (size_t)host_idx < st->ssh_host_count) {
-        h = st->ssh_hosts[host_idx];
-        ok = true;
+    if (is_telnet) {
+        if (host_idx >= 0 && (size_t)host_idx < st->telnet_host_count) {
+            const g3k_telnet_host_t *th = &st->telnet_hosts[host_idx];
+            const char *nm = th->name[0] ? th->name : th->host;
+            snprintf(msg, sizeof(msg), "%.24s  %.48s:%u", nm, th->host, (unsigned)(th->port ? th->port : 23));
+            ok = true;
+        }
+    } else {
+        if (host_idx >= 0 && (size_t)host_idx < st->ssh_host_count) {
+            const g3k_ssh_host_t *h = &st->ssh_hosts[host_idx];
+            const char *nm = h->name[0] ? h->name : h->host;
+            if (h->user[0]) {
+                snprintf(msg, sizeof(msg), "%.24s  %.16s@%.36s:%u", nm, h->user, h->host, (unsigned)h->port);
+            } else {
+                snprintf(msg, sizeof(msg), "%.24s  %.48s:%u", nm, h->host, (unsigned)h->port);
+            }
+            ok = true;
+        }
     }
     g3k_state_unlock();
     if (!ok) return;
 
     ui_shell_blur_input();
     hal_audio_play(HAL_SFX_MENU);
-    s_del_host_idx = host_idx;
-    s_del_idx      = 0;
+    s_del_host_idx  = host_idx;
+    s_del_is_telnet = is_telnet;
+    s_del_idx       = 0;
 
     const g3k_fonts_t *f = g3k_fonts_get();
 
@@ -1257,13 +1601,6 @@ static void open_ssh_del_modal(int host_idx)
     lv_obj_set_style_pad_hor(info, 16, 0);
     lv_obj_set_style_pad_ver(info, 0, 0);
 
-    const char *nm = h.name[0] ? h.name : h.host;
-    char msg[128];
-    if (h.user[0]) {
-        snprintf(msg, sizeof(msg), "%.24s  %.16s@%.36s:%u", nm, h.user, h.host, (unsigned)h.port);
-    } else {
-        snprintf(msg, sizeof(msg), "%.24s  %.48s:%u", nm, h.host, (unsigned)h.port);
-    }
     lv_obj_t *lbl = lv_label_create(info);
     lv_label_set_text(lbl, msg);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
@@ -1288,6 +1625,9 @@ static void open_ssh_del_modal(int host_idx)
     ui_shell_set_custom_input(ssh_del_modal_key_cb, NULL, s_del_scrim);
     update_launcher_hints();
 }
+
+static void open_ssh_del_modal(int host_idx)    { open_host_del_modal(host_idx, false); }
+static void open_telnet_del_modal(int host_idx) { open_host_del_modal(host_idx, true); }
 
 /* ==================== SSH PUBLIC KEY MODAL ==================== */
 static void close_ssh_pub_modal(void)
@@ -1923,6 +2263,8 @@ static bool is_adjustable_act(sub_act_t act)
            act == SUB_ACT_SER_SET_EOL || act == SUB_ACT_SER_SET_BLE_PROF ||
            act == SUB_ACT_SSH_SET_LIVE || act == SUB_ACT_SSH_SET_TERM ||
            act == SUB_ACT_SSH_SET_KA || act == SUB_ACT_SSH_SET_TO ||
+           act == SUB_ACT_TEL_SET_LIVE || act == SUB_ACT_TEL_SET_TERM ||
+           act == SUB_ACT_TEL_SET_KA || act == SUB_ACT_TEL_SET_TO ||
            act == SUB_ACT_KVM_SET_MOUSE || act == SUB_ACT_KVM_SET_BAUD;
 }
 
@@ -1932,17 +2274,17 @@ static void update_launcher_hints(void)
     int mode = 0; /* 0=left, 1=right_default, 2=right_ssh_host, 3=right_adjust, 4=form_modal, 5=del_modal, 6=pub_modal, 7=right_vid_stream */
     if (s_del_scrim || s_vdel_scrim) {
         mode = 5;
-    } else if (s_host_scrim || s_vid_scrim) {
+    } else if (s_host_scrim || s_tel_scrim || s_vid_scrim) {
         mode = 4;
     } else if (s_pub_scrim) {
         mode = 6;
     } else if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
         sub_act_t act = s_sub_items[s_sub_idx].act;
-        if (act == SUB_ACT_SSH_HOST)        mode = 2;
-        else if (act == SUB_ACT_VID_STREAM) mode = 7;
-        else if (act == SUB_ACT_TODO_ITEM)  mode = 8;
-        else if (is_adjustable_act(act))    mode = 3;
-        else                                mode = 1;
+        if (act == SUB_ACT_SSH_HOST || act == SUB_ACT_TEL_HOST) mode = 2;
+        else if (act == SUB_ACT_VID_STREAM)                     mode = 7;
+        else if (act == SUB_ACT_TODO_ITEM)                      mode = 8;
+        else if (is_adjustable_act(act))                        mode = 3;
+        else                                                    mode = 1;
     }
     if (mode == s_last_hint_mode) return;
     s_last_hint_mode = mode;
@@ -2098,6 +2440,41 @@ static bool adjust_sub_item(int idx, int delta)
         if (nxt != cur) { s->ssh_timeout = s_ssh_tos[nxt]; changed = true; }
         break;
     }
+    case SUB_ACT_TEL_SET_LIVE: {
+        s->telnet_live = !s->telnet_live;
+        changed = true;
+        break;
+    }
+    case SUB_ACT_TEL_SET_TERM: {
+        int cur = s->telnet_term_type < 3 ? s->telnet_term_type : 1;
+        s->telnet_term_type = (uint8_t)((cur + (delta > 0 ? 1 : -1) + 3) % 3);
+        changed = true;
+        break;
+    }
+    case SUB_ACT_TEL_SET_KA: {
+        size_t cnt = sizeof(s_ssh_kas) / sizeof(s_ssh_kas[0]);
+        int cur = 2;
+        for (size_t i = 0; i < cnt; i++) {
+            if (s_ssh_kas[i] == s->telnet_keepalive) { cur = (int)i; break; }
+        }
+        int nxt = cur + (delta > 0 ? 1 : -1);
+        if (nxt < 0) nxt = 0;
+        if (nxt >= (int)cnt) nxt = (int)cnt - 1;
+        if (nxt != cur) { s->telnet_keepalive = s_ssh_kas[nxt]; changed = true; }
+        break;
+    }
+    case SUB_ACT_TEL_SET_TO: {
+        size_t cnt = sizeof(s_ssh_tos) / sizeof(s_ssh_tos[0]);
+        int cur = 1;
+        for (size_t i = 0; i < cnt; i++) {
+            if (s_ssh_tos[i] == s->telnet_timeout) { cur = (int)i; break; }
+        }
+        int nxt = cur + (delta > 0 ? 1 : -1);
+        if (nxt < 0) nxt = 0;
+        if (nxt >= (int)cnt) nxt = (int)cnt - 1;
+        if (nxt != cur) { s->telnet_timeout = s_ssh_tos[nxt]; changed = true; }
+        break;
+    }
     case SUB_ACT_KVM_SET_MOUSE: {
         app_kvm_set_mouse_abs(!app_kvm_get_mouse_abs());
         changed = true;
@@ -2133,6 +2510,9 @@ static bool adjust_sub_item(int idx, int delta)
            act == SUB_ACT_SSH_SET_LIVE ||
            act == SUB_ACT_SSH_SET_TERM || act == SUB_ACT_SSH_SET_KA ||
            act == SUB_ACT_SSH_SET_TO ||
+           act == SUB_ACT_TEL_SET_LIVE ||
+           act == SUB_ACT_TEL_SET_TERM || act == SUB_ACT_TEL_SET_KA ||
+           act == SUB_ACT_TEL_SET_TO ||
            act == SUB_ACT_KVM_SET_MOUSE || act == SUB_ACT_KVM_SET_BAUD;
 }
 
@@ -2150,6 +2530,10 @@ static void execute_sub_item(int idx)
     case SUB_ACT_SSH_SET_TERM:
     case SUB_ACT_SSH_SET_KA:
     case SUB_ACT_SSH_SET_TO:
+    case SUB_ACT_TEL_SET_LIVE:
+    case SUB_ACT_TEL_SET_TERM:
+    case SUB_ACT_TEL_SET_KA:
+    case SUB_ACT_TEL_SET_TO:
     case SUB_ACT_KVM_SET_MOUSE:
     case SUB_ACT_KVM_SET_BAUD:
         adjust_sub_item(idx, 1);
@@ -2165,6 +2549,9 @@ static void execute_sub_item(int idx)
         return;
     case SUB_ACT_SSH_PUBKEY:
         open_ssh_pub_modal();
+        return;
+    case SUB_ACT_TEL_NEW:
+        open_telnet_host_modal(-1);
         return;
     case SUB_ACT_VID_NEW:
         open_vid_stream_modal(-1);
@@ -2205,6 +2592,10 @@ static void execute_sub_item(int idx)
     case SUB_ACT_SSH_HOST:
         app_ssh_set_next_launch(it->param);
         ui_shell_open_app(G3K_APP_SSH);
+        break;
+    case SUB_ACT_TEL_HOST:
+        app_telnet_set_next_launch(it->param);
+        ui_shell_open_app(G3K_APP_TELNET);
         break;
     case SUB_ACT_UVC_START:
         ui_shell_open_app(G3K_APP_UVC);
@@ -2430,6 +2821,9 @@ static void render_right_pane(void)
     } else if (s_items[s_sel].id == G3K_APP_SSH && !s_ssh_has_hosts) {
         add_section_hdr(s_right_list, "HOSTS");
         add_empty_hint(s_right_list, "No saved hosts");
+    } else if (s_items[s_sel].id == G3K_APP_TELNET && !s_tel_has_hosts) {
+        add_section_hdr(s_right_list, "HOSTS");
+        add_empty_hint(s_right_list, "No saved hosts");
     } else if (s_items[s_sel].id == G3K_APP_TODO && !s_todo_has_items) {
         add_section_hdr(s_right_list, s_todo_sec_hdr);
         add_empty_hint(s_right_list, g3k_caldav_is_busy() ? "Syncing..." : "No active tasks");
@@ -2602,6 +2996,30 @@ static bool move_ssh_host(int idx, int delta)
     return moved;
 }
 
+static bool move_telnet_host(int idx, int delta)
+{
+    bool moved = false;
+    int dst = idx + delta;
+    g3k_state_lock();
+    g3k_state_t *st = g3k_state_get();
+    if (idx >= 0 && dst >= 0 &&
+        (size_t)idx < st->telnet_host_count && (size_t)dst < st->telnet_host_count) {
+        g3k_telnet_host_t tmp = st->telnet_hosts[idx];
+        st->telnet_hosts[idx] = st->telnet_hosts[dst];
+        st->telnet_hosts[dst] = tmp;
+        moved = true;
+    }
+    g3k_state_unlock();
+    if (moved) {
+        g3k_state_save_telnet();
+        s_sub_idx += delta;
+        build_sub_items(G3K_APP_TELNET);
+        render_right_pane();
+        hal_audio_play(HAL_SFX_NAV);
+    }
+    return moved;
+}
+
 static bool move_vid_stream(int idx, int delta)
 {
     bool moved = false;
@@ -2639,6 +3057,11 @@ static void ctx_ssh_del_host(void *ud)
 static void ctx_ssh_move_up(void *ud)   { move_ssh_host((int)(intptr_t)ud, -1); }
 static void ctx_ssh_move_down(void *ud) { move_ssh_host((int)(intptr_t)ud, +1); }
 
+static void ctx_tel_edit_host(void *ud) { open_telnet_host_modal((int)(intptr_t)ud); }
+static void ctx_tel_del_host(void *ud)  { open_telnet_del_modal((int)(intptr_t)ud); }
+static void ctx_tel_move_up(void *ud)   { move_telnet_host((int)(intptr_t)ud, -1); }
+static void ctx_tel_move_down(void *ud) { move_telnet_host((int)(intptr_t)ud, +1); }
+
 static void ctx_vid_edit_stream(void *ud)
 {
     open_vid_stream_modal((int)(intptr_t)ud);
@@ -2667,6 +3090,16 @@ static void open_home_ctx(void)
             ui_shell_open_ctx("HOST", items, 4);
             return;
         }
+        if (act == SUB_ACT_TEL_HOST) {
+            const g3k_ctx_item_t items[] = {
+                { "Edit Host",   "Space",  ctx_tel_edit_host, idx_p, NULL },
+                { "Move Up",     "Ctrl+[", ctx_tel_move_up,   idx_p, NULL },
+                { "Move Down",   "Ctrl+]", ctx_tel_move_down, idx_p, NULL },
+                { "Delete Host", "Del",    ctx_tel_del_host,  idx_p, NULL },
+            };
+            ui_shell_open_ctx("TELNET HOST", items, 4);
+            return;
+        }
         if (act == SUB_ACT_VID_STREAM) {
             const g3k_ctx_item_t items[] = {
                 { "Edit Stream",   "Space",  ctx_vid_edit_stream, idx_p, NULL },
@@ -2685,7 +3118,7 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
 {
     (void)ctx;
 
-    if (s_edit_scrim || s_host_scrim || s_del_scrim || s_pub_scrim || s_vid_scrim || s_vdel_scrim) {
+    if (s_edit_scrim || s_host_scrim || s_tel_scrim || s_del_scrim || s_pub_scrim || s_vid_scrim || s_vdel_scrim) {
         return true;
     }
 
@@ -2695,7 +3128,7 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     }
 
     if (!s_right_focused) {
-        /* Left pane: numeric 1..8 selects app & hands focus to right pane */
+        /* Left pane: numeric 1..9, 0 selects app & hands focus to right pane */
         int target = -1;
         switch (lv_key) {
         case '1': target = 0; break;
@@ -2706,6 +3139,8 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         case '6': target = 5; break;
         case '7': target = 6; break;
         case '8': target = 7; break;
+        case '9': target = 8; break;
+        case '0': target = 9; break;
         default: break;
         }
         if (target >= 0 && (size_t)target < LAUNCHER_COUNT) {
@@ -2790,6 +3225,11 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
                 if (ctrl && (lv_key == ']' || hid == 0x30)) { move_ssh_host(param, +1); return true; }
                 if (lv_key == LV_KEY_DEL) { open_ssh_del_modal(param); return true; }
                 if (lv_key == ' ' || lv_key == 0x05) { open_ssh_host_modal(param); return true; }
+            } else if (act == SUB_ACT_TEL_HOST) {
+                if (ctrl && (lv_key == '[' || hid == 0x2F)) { move_telnet_host(param, -1); return true; }
+                if (ctrl && (lv_key == ']' || hid == 0x30)) { move_telnet_host(param, +1); return true; }
+                if (lv_key == LV_KEY_DEL) { open_telnet_del_modal(param); return true; }
+                if (lv_key == ' ' || lv_key == 0x05) { open_telnet_host_modal(param); return true; }
             } else if (act == SUB_ACT_VID_STREAM) {
                 if (ctrl && (lv_key == '[' || hid == 0x2F)) { move_vid_stream(param, -1); return true; }
                 if (ctrl && (lv_key == ']' || hid == 0x30)) { move_vid_stream(param, +1); return true; }
@@ -2992,6 +3432,7 @@ void ui_launcher_destroy(void)
     if (s_todo_tmr) { lv_timer_delete(s_todo_tmr); s_todo_tmr = NULL; }
     close_edit_modal();
     close_ssh_host_modal();
+    close_telnet_host_modal();
     close_ssh_del_modal();
     close_ssh_pub_modal();
     close_vid_stream_modal();

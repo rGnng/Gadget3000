@@ -802,7 +802,7 @@ write("game.cpp", game.replace("new TitleScene()", "new MainMenuScene()"))
 saving = (upstream / "source/saving.cpp").read_text()
 saving = '#include <memory>\n#include "game_settings.hpp"\n' + saving
 saving = replace_once(saving, "    savefile = new Save();\n    loadSavefile();",
-                      "    loadSavefile();\n    const auto legacyTag = savefile->newGame;")
+                      "    loadSavefile();")
 saving = replace_once(saving, "        savefile = new Save();\n\n        setDefaults(savefile, 0);",
                       "        delete savefile;\n        savefile = new Save();\n\n        setDefaults(savefile, 0);")
 saving = replace_once(saving, "        resetSkins(savefile);\n\n        savefile->newGame",
@@ -826,7 +826,7 @@ saving = saving[:a] + defaults + """Settings upstreamGameDefaults() {
 
 """ + saving[b:]
 saving = replace_once(saving, "    saveSavefile();\n}",
-                      "    tab5tris::loadGameSettings(*savefile, legacyTag >= 0x4b && legacyTag <= SAVE_TAG);\n"
+                      "    tab5tris::loadGameSettings(*savefile);\n"
                       "    saveSavefile();\n}")
 saving = replace_once(saving, ".rotate180 = UNBOUND,", ".rotate180 = KEY_180,")
 saving = replace_once(saving, ".zone = KEY_SELECT,", ".zone = KEY_L,")

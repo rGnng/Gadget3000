@@ -134,7 +134,6 @@ int player_song_index(uint64_t track_pid);
 /* iAP2 media library update: remember when an album PID was first seen.
  * Used as the local fallback order for albums without an AFC date. */
 void player_note_iap2_album(uint64_t album_pid);
-uint64_t player_legacy_album_pid(uint32_t slot);
 /* Media item property numbers follow the iAP2 MediaItem property group. */
 typedef struct {
     uint64_t pid, album_pid, artist_pid, album_artist_pid;

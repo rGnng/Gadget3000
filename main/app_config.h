@@ -25,11 +25,12 @@
 #define G3K_DIR_NOTES         "/sdcard/Gadget3000/notes"
 #define G3K_DIR_DCIM          "/sdcard/Gadget3000/dcim"
 #define G3K_DIR_LOGS          "/sdcard/Gadget3000/logs"
-#define G3K_DIR_DICT          "/sdcard/Gadget3000/dict"
 #define G3K_DIR_APPS          "/sdcard/Gadget3000/apps"
+#define G3K_DIR_DICT          "/sdcard/dict"
 #define G3K_DIR_FONTS         "/sdcard/fonts"
 
 #define G3K_MAX_SSH_HOSTS     12
+#define G3K_MAX_TELNET_HOSTS  12
 #define G3K_MAX_STREAMS       12
 
 /* Tab5 Hardware I2C Addresses & Ext.Port1 Pins */
@@ -75,4 +76,5 @@ typedef enum {
     G3K_APP_UTILITY  = 14,
     G3K_APP_NETDIAG  = 15,
     G3K_APP_ELF_APPS = 16,
+    G3K_APP_TELNET   = 17,
 } g3k_app_id_t;

@@ -9,7 +9,7 @@ namespace tab5tris {
 
 void applyTab5GameDefaults(Settings& settings);
 bool saveDefaultPreset(Save& save, bool tab5Preset);
-void loadGameSettings(Save& save, bool importLegacy);
+void loadGameSettings(Save& save);
 bool saveGameSettings(const Save& save);
 
 }

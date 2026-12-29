@@ -1,5 +1,7 @@
 #include "core/httpd_cfg.h"
+#include "core/nextcloud.h"
 #include "core/sys_state.h"
+#include "apps/app_elf.h"
 #include "hal/hal_sdcard.h"
 #include "ui/ui_shell.h"
 #include "app_config.h"
@@ -103,6 +105,7 @@ static const char *app_id_label(g3k_app_id_t id)
     case G3K_APP_CALENDAR: return "Calendar";
     case G3K_APP_NETDIAG:  return "NetDiag";
     case G3K_APP_ELF_APPS: return "ELF App";
+    case G3K_APP_TELNET:   return "Telnet";
     default:               return "Gadget3000";
     }
 }
@@ -228,7 +231,7 @@ static const char k_index_html[] =
 "</main>\n"
 "<div id=\"toastBox\"></div>\n"
 "<script>\n"
-"let lastProviderKey='',curTab='cfg',pendingTimers={};\n"
+"let lastProviderKey='',curTab='cfg',curItems=[];\n"
 "function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[m]));}\n"
 "function toast(msg,ok=true){\n"
 "  const el=document.createElement('div');\n"
@@ -251,15 +254,21 @@ static const char k_index_html[] =
 "  if(!r.ok)throw new Error(j.error||r.statusText);\n"
 "  return j;\n"
 "}\n"
-"async function setVal(key,val){\n"
+"async function saveAll(){\n"
+"  const btn=document.getElementById('saveAllBtn');\n"
+"  if(btn)btn.disabled=true;\n"
 "  try{\n"
-"    await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,value:String(val)})});\n"
-"    toast('Saved '+key);\n"
+"    const values={};\n"
+"    for(const it of curItems){\n"
+"      if(it.type==='action')continue;\n"
+"      const el=document.getElementById('cfg_'+it.key);\n"
+"      if(!el)continue;\n"
+"      values[it.key]=(it.type==='bool')?String(el.checked):String(el.value);\n"
+"    }\n"
+"    await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({values})});\n"
+"    toast('Settings saved');\n"
 "  }catch(e){toast('Error: '+e.message,false);}\n"
-"}\n"
-"function setValDebounced(key,val){\n"
-"  clearTimeout(pendingTimers[key]);\n"
-"  pendingTimers[key]=setTimeout(()=>setVal(key,val),180);\n"
+"  finally{if(btn)btn.disabled=false;}\n"
 "}\n"
 "async function runAction(key){\n"
 "  try{\n"
@@ -270,7 +279,8 @@ static const char k_index_html[] =
 "}\n"
 "function renderConfig(cfg){\n"
 "  const root=document.getElementById('cfgRoot');\n"
-"  if(!cfg.active||!cfg.items||!cfg.items.length){\n"
+"  curItems=(cfg&&cfg.active&&cfg.items)?cfg.items:[];\n"
+"  if(!curItems.length){\n"
 "    root.innerHTML='<div class=\"card\"><div class=\"card-body text-center py-5\">'+\n"
 "      '<h5 class=\"mb-2\">No Active ELF Configuration</h5>'+\n"
 "      '<p class=\"text-muted-g mb-3\">Launch an ELF app that exposes configuration items on your Tab5 or from the ELF Apps tab.</p>'+\n"
@@ -278,16 +288,20 @@ static const char k_index_html[] =
 "      '</div></div>';\n"
 "    return;\n"
 "  }\n"
-"  const groups=[];const map={};\n"
-"  for(const it of cfg.items){\n"
+"  const groups=[];const map={};let hasEditable=false;\n"
+"  for(const it of curItems){\n"
 "    const g=it.group||'General';\n"
 "    if(!map[g]){map[g]=[];groups.push(g);}\n"
 "    map[g].push(it);\n"
+"    if(it.type!=='action')hasEditable=true;\n"
 "  }\n"
 "  let html='<div class=\"d-flex justify-content-between align-items-center mb-3\">'+\n"
 "    '<div><h4 class=\"mb-0\">'+esc(cfg.app_name||cfg.app_id)+'</h4>'+\n"
 "    '<span class=\"text-muted-g\">v'+esc(cfg.app_version||'1.0')+' &middot; '+esc(cfg.app_id)+'</span></div>'+\n"
-"    '<button class=\"btn btn-sm btn-outline-secondary\" onclick=\"loadConfig(true)\">Reload</button></div>';\n"
+"    '<div class=\"d-flex gap-2\">'+\n"
+"    '<button class=\"btn btn-sm btn-outline-secondary\" onclick=\"loadConfig(true)\">Reload</button>'+\n"
+"    (hasEditable?'<button class=\"btn btn-sm btn-primary\" id=\"saveAllBtn\" onclick=\"saveAll()\">Save</button>':'')+\n"
+"    '</div></div>';\n"
 "  for(const g of groups){\n"
 "    html+='<div class=\"card\"><div class=\"card-header\">'+esc(g)+'</div><div class=\"card-body\">';\n"
 "    const actions=[];\n"
@@ -301,24 +315,25 @@ static const char k_index_html[] =
 "      if(it.type==='bool'){\n"
 "        const chk=(it.value==='true'||it.value==='1')?' checked':'';\n"
 "        html+='<div class=\"form-check form-switch d-flex justify-content-sm-end\">'+\n"
-"          '<input class=\"form-check-input\" type=\"checkbox\" role=\"switch\" id=\"'+id+'\"'+chk+\n"
-"          ' onchange=\"setVal(\\''+esc(it.key)+'\\',this.checked)\"></div>';\n"
+"          '<input class=\"form-check-input\" type=\"checkbox\" role=\"switch\" id=\"'+id+'\"'+chk+'></div>';\n"
 "      }else if(it.type==='int'){\n"
 "        const mn=(it.min!=null?it.min:0),mx=(it.max!=null?it.max:100),st=it.step||1,v=(it.value!=null?it.value:mn),u=it.unit||'';\n"
-"        html+='<div class=\"d-flex align-items-center gap-3\">'+\n"
-"          '<input type=\"range\" class=\"form-range flex-grow-1\" id=\"'+id+'\" min=\"'+mn+'\" max=\"'+mx+'\" step=\"'+st+'\" value=\"'+esc(v)+'\"'+\n"
-"          ' oninput=\"document.getElementById(\\''+id+'_v\\').textContent=this.value+\\''+esc(u)+'\\';setValDebounced(\\''+esc(it.key)+'\\',this.value)\">'+\n"
-"          '<span class=\"badge text-bg-secondary\" style=\"min-width:4.2rem\" id=\"'+id+'_v\">'+esc(v)+esc(u)+'</span></div>';\n"
+"        if(((mx-mn)/st)>500){\n"
+"          html+='<input type=\"text\" inputmode=\"numeric\" class=\"form-control form-control-sm\" id=\"'+id+'\" value=\"'+esc(v)+'\" onkeydown=\"if(event.key===\\'Enter\\')saveAll()\">';\n"
+"        }else{\n"
+"          html+='<div class=\"d-flex align-items-center gap-3\">'+\n"
+"            '<input type=\"range\" class=\"form-range flex-grow-1\" id=\"'+id+'\" min=\"'+mn+'\" max=\"'+mx+'\" step=\"'+st+'\" value=\"'+esc(v)+'\"'+\n"
+"            ' oninput=\"document.getElementById(\\''+id+'_v\\').textContent=this.value+\\''+esc(u)+'\\'\">'+\n"
+"            '<span class=\"badge text-bg-secondary\" style=\"min-width:4.2rem\" id=\"'+id+'_v\">'+esc(v)+esc(u)+'</span></div>';\n"
+"        }\n"
 "      }else if(it.type==='select'){\n"
 "        const opts=(it.options||'').split('|');\n"
-"        html+='<select class=\"form-select form-select-sm\" id=\"'+id+'\" onchange=\"setVal(\\''+esc(it.key)+'\\',this.value)\">';\n"
+"        html+='<select class=\"form-select form-select-sm\" id=\"'+id+'\">';\n"
 "        opts.forEach((o,idx)=>{const sel=(String(idx)===String(it.value)||o===it.value)?' selected':'';\n"
 "          html+='<option value=\"'+idx+'\"'+sel+'>'+esc(o)+'</option>';});\n"
 "        html+='</select>';\n"
 "      }else{\n"
-"        html+='<div class=\"input-group input-group-sm\">'+\n"
-"          '<input type=\"text\" class=\"form-control\" id=\"'+id+'\" value=\"'+esc(it.value||'')+'\">'+\n"
-"          '<button class=\"btn btn-outline-primary\" onclick=\"setVal(\\''+esc(it.key)+'\\',document.getElementById(\\''+id+'\\').value)\">Save</button></div>';\n"
+"        html+='<input type=\"text\" class=\"form-control form-control-sm\" id=\"'+id+'\" value=\"'+esc(it.value||'')+'\" onkeydown=\"if(event.key===\\'Enter\\')saveAll()\">';\n"
 "      }\n"
 "      html+='</div></div>';\n"
 "    }\n"
@@ -343,7 +358,8 @@ static const char k_index_html[] =
 "    const r=await api('/api/apps');\n"
 "    if(!r.apps||!r.apps.length){box.innerHTML='<div class=\"text-muted-g py-2\">No .elf apps found in /sdcard/Gadget3000/apps</div>';return;}\n"
 "    box.innerHTML=r.apps.map(a=>'<div class=\"list-group-item bg-transparent text-light d-flex justify-content-between align-items-center px-0\">'+\n"
-"      '<div><div class=\"fw-medium\">'+esc(a.name)+'</div><div class=\"text-muted-g\">'+Math.round(a.size/1024)+' KB</div></div>'+\n"
+"      '<div><div class=\"fw-medium\">'+esc(a.display_name||a.name)+(a.version?' <span class=\"badge text-bg-secondary ms-1\">v'+esc(a.version)+'</span>':'')+'</div>'+\n"
+"      '<div class=\"text-muted-g\">'+esc(a.name)+' &middot; '+Math.round(a.size/1024)+' KB</div></div>'+\n"
 "      '<button class=\"btn btn-sm btn-primary\" onclick=\"launchElf(\\''+esc(a.name)+'\\')\">Launch</button></div>').join('');\n"
 "  }catch(e){box.innerHTML='<div class=\"text-danger\">'+esc(e.message)+'</div>';}\n"
 "}\n"
@@ -608,6 +624,11 @@ static esp_err_t handle_list_apps(httpd_req_t *req)
                     cJSON *o = cJSON_CreateObject();
                     cJSON_AddStringToObject(o, "name", ent->d_name);
                     cJSON_AddNumberToObject(o, "size", (double)st.st_size);
+                    g3k_elf_meta_t meta;
+                    if (app_elf_read_meta(path, &meta)) {
+                        cJSON_AddStringToObject(o, "display_name", meta.name);
+                        if (meta.version[0]) cJSON_AddStringToObject(o, "version", meta.version);
+                    }
                     cJSON_AddItemToArray(arr, o);
                 }
             }
@@ -770,10 +791,53 @@ static esp_err_t handle_upload_app(httpd_req_t *req)
     }
 
     ESP_LOGI(TAG, "Uploaded ELF app %s (%u bytes)", dst, (unsigned)req->content_len);
+    g3k_nextcloud_notify_dirty();
     cJSON *resp = cJSON_CreateObject();
     cJSON_AddBoolToObject(resp, "ok", true);
     cJSON_AddStringToObject(resp, "path", dst);
     cJSON_AddNumberToObject(resp, "size", (double)req->content_len);
+    esp_err_t err = send_json(req, "200 OK", resp);
+    cJSON_Delete(resp);
+    return err;
+}
+
+static esp_err_t handle_delete_app(httpd_req_t *req)
+{
+    char name[100] = {0};
+    if (!get_query_param(req, "name", name, sizeof(name)) || !valid_elf_name(name)) {
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddBoolToObject(e, "ok", false);
+        cJSON_AddStringToObject(e, "error", "Invalid ELF filename");
+        esp_err_t r = send_json(req, "400 Bad Request", e);
+        cJSON_Delete(e);
+        return r;
+    }
+    if (!hal_sdcard_is_mounted()) {
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddBoolToObject(e, "ok", false);
+        cJSON_AddStringToObject(e, "error", "SD not mounted");
+        esp_err_t r = send_json(req, "503 Service Unavailable", e);
+        cJSON_Delete(e);
+        return r;
+    }
+
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", G3K_DIR_APPS, name);
+    bool removed = (unlink(path) == 0);
+    if (!removed) {
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddBoolToObject(e, "ok", false);
+        cJSON_AddStringToObject(e, "error", "Failed to delete ELF file");
+        esp_err_t r = send_json(req, "404 Not Found", e);
+        cJSON_Delete(e);
+        return r;
+    }
+
+    ESP_LOGI(TAG, "Deleted ELF app %s", path);
+    g3k_nextcloud_notify_dirty();
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddStringToObject(resp, "deleted", name);
     esp_err_t err = send_json(req, "200 OK", resp);
     cJSON_Delete(resp);
     return err;
@@ -804,8 +868,9 @@ esp_err_t g3k_httpd_start(void)
         { "/api/config",      HTTP_GET,  handle_get_config,  NULL },
         { "/api/config",      HTTP_POST, handle_post_config, NULL },
         { "/api/action",      HTTP_POST, handle_post_action, NULL },
-        { "/api/apps",        HTTP_GET,  handle_list_apps,   NULL },
-        { "/api/apps/launch", HTTP_POST, handle_launch_app,  NULL },
+        { "/api/apps",        HTTP_GET,    handle_list_apps,   NULL },
+        { "/api/apps",        HTTP_DELETE, handle_delete_app,  NULL },
+        { "/api/apps/launch", HTTP_POST,   handle_launch_app,  NULL },
         { "/api/apps/upload", HTTP_PUT,  handle_upload_app,  NULL },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {

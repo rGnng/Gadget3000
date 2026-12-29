@@ -136,6 +136,12 @@ typedef struct {
     uint16_t ssh_timeout;        /* Connect timeout seconds (5..60, default 10) */
     bool     ssh_live;           /* true=Live (real-time PTY), false=Line (compose & send) */
 
+    /* Telnet persistent settings */
+    uint8_t  telnet_term_type;   /* 0=dumb, 1=vt100, 2=xterm */
+    uint16_t telnet_keepalive;   /* Keepalive seconds (0=Off, 15, 30, 60, 120) */
+    uint16_t telnet_timeout;     /* Connect timeout seconds (5..60, default 10) */
+    bool     telnet_live;        /* true=Live (real-time), false=Line (compose & send) */
+
     /* ToDo (Nextcloud CalDAV Tasks) persistent selection */
     char     todo_cal_href[160];
     char     todo_cal_name[48];
@@ -168,9 +174,16 @@ typedef struct {
     uint16_t port;
     char     user[32];
     char     pass[64];
-    char     cmd[128]; /* Optional startup command run after SSH shell connects */
+    char     cmd[128]; /* Optional startup command run after SSH connects */
     uint8_t  mode;     /* g3k_ssh_mode_t: 0=SSH (default), 1=Rex */
 } g3k_ssh_host_t;
+
+typedef struct {
+    char     name[32];
+    char     host[64];
+    uint16_t port;     /* Default 23 */
+    char     cmd[128]; /* Optional startup command run after Telnet connects */
+} g3k_telnet_host_t;
 
 typedef struct {
     char    name[32];
@@ -188,6 +201,8 @@ typedef struct {
     g3k_peripherals_t     periph;
     g3k_ssh_host_t        ssh_hosts[G3K_MAX_SSH_HOSTS];
     size_t                ssh_host_count;
+    g3k_telnet_host_t     telnet_hosts[G3K_MAX_TELNET_HOSTS];
+    size_t                telnet_host_count;
     g3k_media_stream_t    streams[G3K_MAX_STREAMS];
     size_t                stream_count;
 } g3k_state_t;
@@ -212,6 +227,7 @@ esp_err_t g3k_state_save_settings(void);
 esp_err_t g3k_state_save_wifi(void);
 esp_err_t g3k_state_save_nextcloud(void);
 esp_err_t g3k_state_save_ssh(void);
+esp_err_t g3k_state_save_telnet(void);
 esp_err_t g3k_state_save_streams(void);
 
 #ifdef __cplusplus

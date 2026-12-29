@@ -103,9 +103,6 @@ static int artist_order_count;
 static MOCK_LARGE_BSS char artwork_remote[MAX_ALBUMS][128];
 static int artwork_count;
 static MOCK_LARGE_BSS uint64_t legacy_album_pids[MAX_ALBUMS];
-uint64_t player_legacy_album_pid(uint32_t slot) {
-    return slot && slot<=MAX_ALBUMS ? legacy_album_pids[slot-1] : 0;
-}
 
 /* iAP2 album first-seen order.  The AFC date is authoritative when present;
  * this map only provides the local fallback for albums missing that date. */

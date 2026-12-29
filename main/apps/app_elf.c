@@ -1,6 +1,7 @@
 #include "apps/app_elf.h"
 #include "core/g3k_elf_sdk.h"
 #include "core/httpd_cfg.h"
+#include "core/nc_push.h"
 #include "core/fonts.h"
 #include "core/theme.h"
 #include "core/sys_state.h"
@@ -1085,7 +1086,84 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path)
         ESP_LOGE(TAG, "Failed to start ELF runner task (free PSRAM=%u KB)",
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
         lv_label_set_text(s_status_lbl, "Failed to start ELF runner task");
+    } else {
+        g3k_nc_push_poke();
     }
+}
+
+bool app_elf_is_running(void)
+{
+    return s_active;
+}
+
+bool app_elf_read_meta(const char *elf_path, g3k_elf_meta_t *out)
+{
+    if (!elf_path || !out) return false;
+    memset(out, 0, sizeof(*out));
+
+    FILE *f = fopen(elf_path, "rb");
+    if (!f) return false;
+
+    /* ELF32 header (52 bytes) */
+    uint8_t ehdr[52];
+    bool ok = false;
+    if (fread(ehdr, 1, sizeof(ehdr), f) == sizeof(ehdr) &&
+        ehdr[0] == 0x7F && ehdr[1] == 'E' && ehdr[2] == 'L' && ehdr[3] == 'F' &&
+        ehdr[4] == 1 && ehdr[5] == 1) { /* ELFCLASS32, ELFDATA2LSB */
+        uint32_t shoff     = (uint32_t)ehdr[32] | ((uint32_t)ehdr[33] << 8) |
+                             ((uint32_t)ehdr[34] << 16) | ((uint32_t)ehdr[35] << 24);
+        uint16_t shentsize = (uint16_t)ehdr[46] | ((uint16_t)ehdr[47] << 8);
+        uint16_t shnum     = (uint16_t)ehdr[48] | ((uint16_t)ehdr[49] << 8);
+        uint16_t shstrndx  = (uint16_t)ehdr[50] | ((uint16_t)ehdr[51] << 8);
+
+        if (shoff > 0 && shentsize >= 40 && shentsize <= 128 &&
+            shnum > 0 && shnum <= 96 && shstrndx < shnum) {
+            uint8_t shdr[128];
+            long str_sh_off = (long)shoff + (long)shstrndx * (long)shentsize;
+            if (fseek(f, str_sh_off, SEEK_SET) == 0 && fread(shdr, 1, shentsize, f) == shentsize) {
+                uint32_t str_off = (uint32_t)shdr[16] | ((uint32_t)shdr[17] << 8) |
+                                   ((uint32_t)shdr[18] << 16) | ((uint32_t)shdr[19] << 24);
+                uint32_t str_sz  = (uint32_t)shdr[20] | ((uint32_t)shdr[21] << 8) |
+                                   ((uint32_t)shdr[22] << 16) | ((uint32_t)shdr[23] << 24);
+                if (str_sz > 0 && str_sz <= 8192) {
+                    char *shstr = (char *)malloc(str_sz + 1);
+                    if (shstr) {
+                        if (fseek(f, (long)str_off, SEEK_SET) == 0 &&
+                            fread(shstr, 1, str_sz, f) == str_sz) {
+                            shstr[str_sz] = '\0';
+                            for (uint16_t i = 0; i < shnum; i++) {
+                                if (fseek(f, (long)shoff + (long)i * (long)shentsize, SEEK_SET) != 0) break;
+                                if (fread(shdr, 1, shentsize, f) != shentsize) break;
+                                uint32_t name_off = (uint32_t)shdr[0] | ((uint32_t)shdr[1] << 8) |
+                                                    ((uint32_t)shdr[2] << 16) | ((uint32_t)shdr[3] << 24);
+                                if (name_off >= str_sz) continue;
+                                if (strcmp(shstr + name_off, G3K_ELF_META_SECTION) != 0) continue;
+
+                                uint32_t sec_off = (uint32_t)shdr[16] | ((uint32_t)shdr[17] << 8) |
+                                                   ((uint32_t)shdr[18] << 16) | ((uint32_t)shdr[19] << 24);
+                                uint32_t sec_sz  = (uint32_t)shdr[20] | ((uint32_t)shdr[21] << 8) |
+                                                   ((uint32_t)shdr[22] << 16) | ((uint32_t)shdr[23] << 24);
+                                if (sec_sz >= sizeof(g3k_elf_meta_t) &&
+                                    fseek(f, (long)sec_off, SEEK_SET) == 0 &&
+                                    fread(out, 1, sizeof(g3k_elf_meta_t), f) == sizeof(g3k_elf_meta_t) &&
+                                    memcmp(out->magic, G3K_ELF_META_MAGIC, 8) == 0) {
+                                    out->app_id[sizeof(out->app_id) - 1]   = '\0';
+                                    out->name[sizeof(out->name) - 1]       = '\0';
+                                    out->version[sizeof(out->version) - 1] = '\0';
+                                    ok = (out->name[0] != '\0');
+                                }
+                                break;
+                            }
+                        }
+                        free(shstr);
+                    }
+                }
+            }
+        }
+    }
+
+    fclose(f);
+    return ok;
 }
 
 void app_elf_destroy(void)
@@ -1115,4 +1193,5 @@ void app_elf_destroy(void)
     elf_clear_freeze_bg();
     api_pause_lvgl(false);
     s_status_lbl = NULL;
+    g3k_nc_push_poke();
 }

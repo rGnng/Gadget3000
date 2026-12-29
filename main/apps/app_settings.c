@@ -5,6 +5,7 @@
 #include "core/ime.h"
 #include "core/theme.h"
 #include "core/nextcloud.h"
+#include "core/nc_push.h"
 #include "hal/hal_wifi.h"
 #include "hal/hal_bt.h"
 #include "hal/hal_sdcard.h"
@@ -61,7 +62,8 @@ static lv_timer_t *s_poll_timer = NULL;
 
 static lv_obj_t *s_live_time_lbl  = NULL;
 static lv_obj_t *s_live_wifi_lbl  = NULL;
-static lv_obj_t *s_live_nc_lbl    = NULL;
+static lv_obj_t *s_live_nc_lbl      = NULL;
+static lv_obj_t *s_live_nc_push_lbl = NULL;
 static lv_obj_t *s_live_bt_lbl    = NULL;
 static lv_obj_t *s_live_mem_lbl   = NULL;
 static lv_obj_t *s_live_sd_lbl    = NULL;
@@ -461,7 +463,12 @@ static void toggle_nc_auto_sync(void)
     g3k_state_get()->nextcloud.auto_sync = next;
     g3k_state_unlock();
     g3k_state_save_nextcloud();
-    if (next) g3k_nextcloud_notify_dirty();
+    if (next) {
+        g3k_nextcloud_notify_dirty();
+        g3k_nextcloud_notify_remote_change();
+    } else {
+        g3k_nc_push_poke();
+    }
     render_panel();
 }
 
@@ -566,6 +573,8 @@ static void confirm_edit_modal(void)
         }
         g3k_state_unlock();
         g3k_state_save_nextcloud();
+        g3k_nextcloud_notify_remote_change();
+        g3k_nc_push_poke();
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     case EDIT_NC_USER:
@@ -573,6 +582,8 @@ static void confirm_edit_modal(void)
         snprintf(g3k_state_get()->nextcloud.username, sizeof(g3k_state_get()->nextcloud.username), "%s", val);
         g3k_state_unlock();
         g3k_state_save_nextcloud();
+        g3k_nextcloud_notify_remote_change();
+        g3k_nc_push_poke();
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     case EDIT_NC_PASS:
@@ -580,6 +591,8 @@ static void confirm_edit_modal(void)
         snprintf(g3k_state_get()->nextcloud.password, sizeof(g3k_state_get()->nextcloud.password), "%s", val);
         g3k_state_unlock();
         g3k_state_save_nextcloud();
+        g3k_nextcloud_notify_remote_change();
+        g3k_nc_push_poke();
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     case EDIT_NC_DIR:
@@ -587,6 +600,8 @@ static void confirm_edit_modal(void)
         snprintf(g3k_state_get()->nextcloud.remote_dir, sizeof(g3k_state_get()->nextcloud.remote_dir), "%s", val);
         g3k_state_unlock();
         g3k_state_save_nextcloud();
+        g3k_nextcloud_notify_remote_change();
+        g3k_nc_push_poke();
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     default:
@@ -1080,7 +1095,7 @@ static void render_panel(void)
     lv_obj_clean(s_body);
 
     s_live_time_lbl = NULL;
-    s_live_wifi_lbl = s_live_nc_lbl  = s_live_bt_lbl = NULL;
+    s_live_wifi_lbl = s_live_nc_lbl = s_live_nc_push_lbl = s_live_bt_lbl = NULL;
     s_live_mem_lbl  = s_live_sd_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
 
     if (s_tab == SET_TAB_NETWORK) {
@@ -1294,6 +1309,7 @@ static void render_panel(void)
         make_opt_row(s_body, "Folder",    dir_s,                       foc && s_idx == 4, on_row_click, (void *)4, NULL);
         make_opt_row(s_body, "Test",      "",                          foc && s_idx == 5, on_row_click, (void *)5, NULL);
         make_opt_row(s_body, "Sync Now",  sync_msg,                    foc && s_idx == 6, on_row_click, (void *)6, &s_live_nc_lbl);
+        make_info_row(s_body, "Notify Push", g3k_nextcloud_push_status(), G3K_COL_TEXT, &s_live_nc_push_lbl);
         break;
     }
 
@@ -1439,13 +1455,18 @@ static void settings_poll_cb(lv_timer_t *t)
             s_last_hp_state = hp;
             render_panel();
         }
-    } else if (s_tab == SET_TAB_NEXTCLOUD && s_live_nc_lbl) {
-        g3k_state_lock();
-        g3k_nextcloud_state_t nc = g3k_state_get()->nextcloud;
-        g3k_state_unlock();
-        const char *sync_msg = (nc.status != G3K_NC_IDLE && nc.status != G3K_NC_UNCONFIGURED)
-                               ? nc.last_sync_msg : "";
-        lv_label_set_text(s_live_nc_lbl, sync_msg);
+    } else if (s_tab == SET_TAB_NEXTCLOUD) {
+        if (s_live_nc_lbl) {
+            g3k_state_lock();
+            g3k_nextcloud_state_t nc = g3k_state_get()->nextcloud;
+            g3k_state_unlock();
+            const char *sync_msg = (nc.status != G3K_NC_IDLE && nc.status != G3K_NC_UNCONFIGURED)
+                                   ? nc.last_sync_msg : "";
+            lv_label_set_text(s_live_nc_lbl, sync_msg);
+        }
+        if (s_live_nc_push_lbl) {
+            lv_label_set_text(s_live_nc_push_lbl, g3k_nextcloud_push_status());
+        }
     } else if (s_tab == SET_TAB_BLUETOOTH) {
         g3k_state_lock();
         g3k_bt_state_t bt = g3k_state_get()->bt;
@@ -1539,7 +1560,7 @@ void app_settings_embed_destroy(void)
     }
     s_body = NULL;
     s_live_time_lbl = NULL;
-    s_live_wifi_lbl = s_live_nc_lbl  = s_live_bt_lbl = NULL;
+    s_live_wifi_lbl = s_live_nc_lbl = s_live_nc_push_lbl = s_live_bt_lbl = NULL;
     s_live_mem_lbl  = s_live_sd_lbl  = s_live_bat_lbl = s_live_up_lbl = NULL;
     s_on_focus_cb = NULL;
     s_on_leave_cb = NULL;

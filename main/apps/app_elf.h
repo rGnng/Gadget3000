@@ -13,6 +13,7 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path);
 void app_elf_destroy(void);
 bool app_elf_is_running(void);
 bool app_elf_has_live_task(void);
+bool app_elf_consume_exit(uint32_t id, bool *normal);
 void app_elf_request_stop(void);
 
 /* Read embedded .g3k_meta section from an ELF32 file header without loading the app */
@@ -24,12 +25,12 @@ void        g3k_elf_wrap_lv_timer_delete(lv_timer_t *timer);
 lv_result_t g3k_elf_wrap_lv_async_call(lv_async_cb_t async_xcb, void *user_data);
 lv_anim_t  *g3k_elf_wrap_lv_anim_start(const lv_anim_t *a);
 bool        g3k_elf_wrap_lv_anim_delete(void *var, lv_anim_exec_xcb_t exec_cb);
-void        g3k_elf_wrap_lv_display_add_event_cb(lv_display_t *disp, lv_event_cb_t event_cb,
+lv_event_dsc_t *g3k_elf_wrap_lv_display_add_event_cb(lv_display_t *disp, lv_event_cb_t event_cb,
                                                  lv_event_code_t filter, void *user_data);
 uint32_t    g3k_elf_wrap_lv_display_remove_event_cb_with_user_data(lv_display_t *disp,
                                                                    lv_event_cb_t event_cb,
                                                                    void *user_data);
-void        g3k_elf_wrap_lv_indev_add_event_cb(lv_indev_t *indev, lv_event_cb_t event_cb,
+lv_event_dsc_t *g3k_elf_wrap_lv_indev_add_event_cb(lv_indev_t *indev, lv_event_cb_t event_cb,
                                                lv_event_code_t filter, void *user_data);
 uint32_t    g3k_elf_wrap_lv_indev_remove_event_cb_with_user_data(lv_indev_t *indev,
                                                                  lv_event_cb_t event_cb,

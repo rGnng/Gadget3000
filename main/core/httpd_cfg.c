@@ -665,8 +665,16 @@ static esp_err_t handle_launch_app(httpd_req_t *req)
     }
 
     if (bsp_display_lock(500)) {
-        ui_shell_open_elf_app(path);
+        bool accepted = ui_shell_open_elf_app(path);
         bsp_display_unlock();
+        if (!accepted) {
+            cJSON *e = cJSON_CreateObject();
+            cJSON_AddBoolToObject(e, "ok", false);
+            cJSON_AddStringToObject(e, "error", "Launch blocked. Save or close the current document.");
+            esp_err_t r = send_json(req, "409 Conflict", e);
+            cJSON_Delete(e);
+            return r;
+        }
     } else {
         cJSON *e = cJSON_CreateObject();
         cJSON_AddBoolToObject(e, "ok", false);

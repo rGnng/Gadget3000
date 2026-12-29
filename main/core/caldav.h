@@ -12,7 +12,7 @@ extern "C" {
 #define G3K_CALDAV_MAX_LISTS       16
 #define G3K_CALDAV_MAX_TASKS       128   /* Initial capacity; grows dynamically up to HARD_MAX */
 #define G3K_CALDAV_HARD_MAX_TASKS  4096
-#define G3K_CALDAV_MAX_EVENTS      128
+#define G3K_CALDAV_MAX_EVENTS      512
 
 typedef struct {
     char href[160];

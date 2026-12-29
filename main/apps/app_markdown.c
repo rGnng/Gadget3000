@@ -793,7 +793,7 @@ static bool load_file_path(const char *path)
     return true;
 }
 
-static bool write_current_file(void)
+static bool write_document(const char *name)
 {
     if (s_doc_truncated) {
         hal_audio_play(HAL_SFX_ERROR);
@@ -814,33 +814,33 @@ static bool write_current_file(void)
     mkdir(s_cur_dir, 0775);
 
     char fname[128] = {0};
-    snprintf(fname, sizeof(fname), "%s", s_cur_fname);
+    snprintf(fname, sizeof(fname), "%s", name ? name : s_cur_fname);
     trim_inplace(fname);
     if (!fname[0]) {
         char stem[48];
         make_default_stem(stem, sizeof(stem));
         snprintf(fname, sizeof(fname), "%s.md", stem);
-    } else if (s_is_new_file) {
+    } else if (s_is_new_file && !name) {
         size_t fl = strlen(fname);
         if (fl < 3 || strcasecmp(fname + fl - 3, ".md") != 0) {
             strncat(fname, ".md", sizeof(fname) - fl - 1);
         }
     }
-    snprintf(s_cur_fname, sizeof(s_cur_fname), "%s", fname);
+    char dst[sizeof(s_cur_path)];
 
     if (strncmp(fname, G3K_SD_MOUNT "/", strlen(G3K_SD_MOUNT) + 1) == 0) {
-        snprintf(s_cur_path, sizeof(s_cur_path), "%s", fname);
+        snprintf(dst, sizeof(dst), "%s", fname);
     } else if (fname[0] == '/') {
-        snprintf(s_cur_path, sizeof(s_cur_path), "%s%s", G3K_SD_MOUNT, fname);
+        snprintf(dst, sizeof(dst), "%s%s", G3K_SD_MOUNT, fname);
     } else if (strchr(fname, '/')) {
-        snprintf(s_cur_path, sizeof(s_cur_path), "%s/%s", G3K_SD_MOUNT, fname);
+        snprintf(dst, sizeof(dst), "%s/%s", G3K_SD_MOUNT, fname);
     } else {
-        snprintf(s_cur_path, sizeof(s_cur_path), "%s/%s", s_cur_dir, fname);
+        snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
     }
 
     /* Chunked streaming write: tmp -> fsync -> safe .bak swap */
     char tmp_path[540];
-    snprintf(tmp_path, sizeof(tmp_path), "%.519s.tmp", s_cur_path);
+    snprintf(tmp_path, sizeof(tmp_path), "%.519s.tmp", dst);
 
     FILE *f = fopen(tmp_path, "wb");
     if (!f) {
@@ -872,7 +872,7 @@ static bool write_current_file(void)
 
     if (io_err) {
         unlink(tmp_path);
-        ESP_LOGE(TAG, "Write error '%s' (%u bytes written)", s_cur_path, (unsigned)len);
+        ESP_LOGE(TAG, "Write error '%s' (%u bytes written)", dst, (unsigned)len);
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Write error");
         return false;
@@ -881,28 +881,28 @@ static bool write_current_file(void)
     /* Safe FATFS-compatible replace: move original to .bak first so rename failure
      * can restore original and never destroys both original and temporary files. */
     struct stat st;
-    bool had_orig = (stat(s_cur_path, &st) == 0);
+    bool had_orig = (stat(dst, &st) == 0);
     char bak_path[540];
-    snprintf(bak_path, sizeof(bak_path), "%.519s.bak", s_cur_path);
+    snprintf(bak_path, sizeof(bak_path), "%.519s.bak", dst);
 
     if (had_orig) {
         unlink(bak_path);
-        if (rename(s_cur_path, bak_path) != 0) {
-            ESP_LOGE(TAG, "Backup rename failed '%s' -> '%s' (keeping original & tmp)", s_cur_path, bak_path);
+        if (rename(dst, bak_path) != 0) {
+            ESP_LOGE(TAG, "Backup rename failed '%s' -> '%s' (keeping original & tmp)", dst, bak_path);
             hal_audio_play(HAL_SFX_ERROR);
             ui_shell_toast("Save backup failed");
             return false;
         }
     }
 
-    if (rename(tmp_path, s_cur_path) != 0) {
-        bool restored = had_orig && (rename(bak_path, s_cur_path) == 0);
+    if (rename(tmp_path, dst) != 0) {
+        bool restored = had_orig && (rename(bak_path, dst) == 0);
         if (restored) {
             unlink(tmp_path);
-            ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (original restored)", tmp_path, s_cur_path);
+            ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (original restored)", tmp_path, dst);
         } else {
             /* Keep tmp_path (and bak_path if present) intact for manual recovery */
-            ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (kept recovery file(s))", tmp_path, s_cur_path);
+            ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (kept recovery file(s))", tmp_path, dst);
         }
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Save rename failed");
@@ -912,10 +912,9 @@ static bool write_current_file(void)
     if (had_orig) {
         unlink(bak_path);
     }
-    ESP_LOGI(TAG, "Saved '%s' (%u bytes)", s_cur_path, (unsigned)len);
+    ESP_LOGI(TAG, "Saved '%s' (%u bytes)", dst, (unsigned)len);
+    commit_opened_path(dst);
     g3k_nextcloud_notify_dirty();
-    s_is_new_file = false;
-    s_doc_dirty   = false;
     if (s_editor) ui_editor_clear_dirty(s_editor);
     update_top_header();
     hal_audio_play(HAL_SFX_CONFIRM);
@@ -926,6 +925,11 @@ static bool write_current_file(void)
 }
 
 static void do_new(void);
+
+static bool write_current_file(void)
+{
+    return write_document(NULL);
+}
 
 static void exec_deferred_unsaved_act(unsaved_act_t act)
 {
@@ -945,8 +949,11 @@ static void exec_deferred_unsaved_act(unsaved_act_t act)
 }
 
 /* ---------- Filename Modal (Pre-selected YYYYMMDD_NNN + fixed .md) ---------- */
+static char s_confirm_overwrite[sizeof(s_cur_path)];
+
 static void close_fn_dialog(bool restore_focus)
 {
+    s_confirm_overwrite[0] = '\0';
     if (s_fn_scrim) {
         ui_shell_clear_custom_input(s_fn_scrim);
         lv_obj_delete(s_fn_scrim);
@@ -992,7 +999,12 @@ static void confirm_fn_dialog(void)
 {
     char stem[100] = {0};
     if (s_fn_ta) {
-        snprintf(stem, sizeof(stem), "%s", lv_textarea_get_text(s_fn_ta));
+        const char *text = lv_textarea_get_text(s_fn_ta);
+        if (strlen(text) >= sizeof(stem) || strchr(text, '/') || strchr(text, '\\')) {
+            ui_shell_toast("Invalid or overly long filename");
+            return;
+        }
+        snprintf(stem, sizeof(stem), "%s", text);
     }
     trim_inplace(stem);
     strip_md_ext(stem);
@@ -1001,19 +1013,34 @@ static void confirm_fn_dialog(void)
         make_default_stem(stem, sizeof(stem));
     }
 
-    bool          save_now  = s_fn_save_now;
+    char fname[128], dst[sizeof(s_cur_path)];
+    snprintf(fname, sizeof(fname), "%s.md", stem);
+    snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
+    if (strcasecmp(dst, s_cur_path) != 0) {
+        struct stat st;
+        if (stat(dst, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) { ui_shell_toast("Choose a different filename"); return; }
+            if (strcmp(s_confirm_overwrite, dst) != 0) {
+                snprintf(s_confirm_overwrite, sizeof(s_confirm_overwrite), "%s", dst);
+                ui_shell_toast("File exists. Save again to replace");
+                return;
+            }
+        } else if (errno != ENOENT) {
+            ui_shell_toast("Cannot check destination");
+            return;
+        }
+    }
+    bool save_now = s_fn_save_now;
     unsaved_act_t after_act = s_fn_after_act;
     close_fn_dialog(false);
-
-    snprintf(s_cur_fname, sizeof(s_cur_fname), "%s.md", stem);
-    snprintf(s_cur_path, sizeof(s_cur_path), "%s/%s", s_cur_dir, s_cur_fname);
-
     if (save_now) {
-        if (write_current_file() && after_act != UNSAVED_ACT_NONE) {
+        if (write_document(fname) && after_act != UNSAVED_ACT_NONE) {
             exec_deferred_unsaved_act(after_act);
             return;
         }
     } else {
+        snprintf(s_cur_fname, sizeof(s_cur_fname), "%s", fname);
+        snprintf(s_cur_path, sizeof(s_cur_path), "%s", dst);
         s_is_new_file = false;
         s_doc_dirty   = true;
         update_top_header();
@@ -1387,6 +1414,27 @@ static void open_unsaved_dialog(unsaved_act_t act)
     lv_obj_set_style_pad_row(s_unsaved_list, 0, 0);
 
     render_unsaved_rows();
+}
+
+bool app_markdown_busy(void)
+{
+    return s_fn_scrim || s_unsaved_scrim || has_unsaved_edits();
+}
+
+bool app_markdown_has_path(const char *path)
+{
+    return s_workspace && s_cur_path[0] && !strcasecmp(path, s_cur_path);
+}
+
+void app_markdown_retarget(const char *from, const char *to)
+{
+    if (!app_markdown_has_path(from)) return;
+    /* Preserve live widgets, dirty state and selection, including edits since the last save. */
+    const char *base = strrchr(to, '/');
+    snprintf(s_cur_fname, sizeof(s_cur_fname), "%s", base ? base + 1 : to);
+    snprintf(s_cur_path, sizeof(s_cur_path), "%s", to);
+    s_confirm_overwrite[0] = '\0';
+    update_top_header();
 }
 
 static bool md_exit_guard_cb(void *ctx)

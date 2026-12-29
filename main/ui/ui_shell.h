@@ -29,8 +29,8 @@ typedef struct {
 void         ui_shell_init(void);
 void         ui_shell_open_app(g3k_app_id_t app_id);
 void         ui_shell_open_markdown_file(const char *filepath);
-void         ui_shell_open_elf_app(const char *elf_path);
-void         ui_shell_on_elf_exited(bool normal_exit);
+bool         ui_shell_open_elf_app(const char *elf_path);
+void         ui_shell_on_elf_exited(uint32_t id);
 void         ui_shell_refresh_fonts(void);
 void         ui_shell_refresh_theme(void);
 void         ui_shell_invalidate_display(void);

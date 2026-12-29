@@ -166,7 +166,8 @@ static esp_err_t http_evt_cb(esp_http_client_event_t *evt)
 
     if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
         if (strcasecmp(evt->header_key, "ETag") == 0) {
-            snprintf(rb->etag, sizeof(rb->etag), "%s", evt->header_value);
+            snprintf(rb->etag, sizeof(rb->etag), "%s",
+                     strlen(evt->header_value) < sizeof(rb->etag) ? evt->header_value : "");
         }
         return ESP_OK;
     }
@@ -257,7 +258,11 @@ static int caldav_http_req_ex(esp_http_client_handle_t cli,
         esp_http_client_delete_header(cli, "If-Match");
         if (depth_hdr)    esp_http_client_set_header(cli, "Depth", depth_hdr);
         if (content_type) esp_http_client_set_header(cli, "Content-Type", content_type);
-        if (if_match && if_match[0]) esp_http_client_set_header(cli, "If-Match", if_match);
+        if (if_match && if_match[0] &&
+            esp_http_client_set_header(cli, "If-Match", if_match) != ESP_OK) {
+            s_active_rb = NULL;
+            break;
+        }
         if (req_body)     esp_http_client_set_post_field(cli, req_body, (int)strlen(req_body));
         else              esp_http_client_set_post_field(cli, NULL, 0);
 
@@ -628,7 +633,9 @@ static bool parse_vevent_ics(char *ics, const char *cal_name, g3k_caldav_event_t
             parse_ics_datetime(val, &ey, &em, &ed, &out->end_hour, &out->end_min, &ead);
         }
     }
-    return found && has_start && out->summary[0] != '\0';
+    if (!found || in_ev || !has_start) return false;
+    if (!out->summary[0]) snprintf(out->summary, sizeof(out->summary), "(Untitled)");
+    return true;
 }
 
 static int cmp_task(const void *a, const void *b)
@@ -799,7 +806,11 @@ void g3k_caldav_load_cache(void)
                         s_task_n = 0;
                         const cJSON *it = NULL;
                         cJSON_ArrayForEach(it, jt) {
-                            if (!tasks_vec_ensure_cap(&s_tasks, &s_task_cap, s_task_n + 1)) break;
+                            if (!tasks_vec_ensure_cap(&s_tasks, &s_task_cap, s_task_n + 1)) {
+                                s_tasks_synced_ctag[0] = '\0';
+                                s_task_n = 0;
+                                break;
+                            }
                             g3k_caldav_task_t *t = &s_tasks[s_task_n];
                             memset(t, 0, sizeof(*t));
                             const cJSON *jh = cJSON_GetObjectItemCaseSensitive(it, "href");
@@ -1014,6 +1025,28 @@ static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_next
     return true;
 }
 
+static bool decode_calendar_data(const char *start, const char *end, char **buf, size_t *cap)
+{
+    size_t need = (size_t)(end - start) + 1;
+    if (need > CALDAV_HTTP_MAX_RESP) return false;
+    if (need > *cap) {
+        char *next = ps_calloc(1, need);
+        if (!next) return false;
+        free(*buf);
+        *buf = next;
+        *cap = need;
+    }
+    xml_unescape(start, need - 1, *buf, *cap);
+    return strstr(*buf, "END:VCALENDAR") != NULL;
+}
+
+/* Distinguish a clean end of the report from an unterminated last response. */
+static bool report_finished(const char **cursor, const char *end)
+{
+    while (*cursor < end && isspace((unsigned char)**cursor)) (*cursor)++;
+    return *cursor == end;
+}
+
 static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, bool force)
 {
     char href[160] = "", cname[48] = "", cur_ctag[96] = "";
@@ -1076,42 +1109,40 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
     size_t tmp_cap = 0;
     size_t ics_cap = 32768;
     char *ics_buf = ps_calloc(1, ics_cap);
+    const char *failure = "Incomplete task report";
     if (!tasks_vec_ensure_cap(&tmp, &tmp_cap, G3K_CALDAV_MAX_TASKS) || !ics_buf) {
-        free(tmp); free(ics_buf); free(body);
-        return false;
+        failure = "Task sync out of memory";
+        goto incomplete;
     }
 
     size_t cnt = 0;
     const char *p = body, *end = body + blen;
     const char *rs = NULL, *re = NULL;
-    while ((p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
+    if (!find_xml_tag_content(body, end, "multistatus", &p, &end)) goto incomplete;
+    while (!report_finished(&p, end)) {
+        p = find_xml_tag_content(p, end, "response", &rs, &re);
+        if (!p) goto incomplete;
         const char *hs = NULL, *he = NULL;
         const char *es = NULL, *ee = NULL;
         const char *ds = NULL, *de = NULL;
-        if (!find_xml_tag_content(rs, re, "calendar-data", &ds, &de) || de <= ds) continue;
+        if (!find_xml_tag_content(rs, re, "calendar-data", &ds, &de) || de <= ds) goto incomplete;
         if (!tasks_vec_ensure_cap(&tmp, &tmp_cap, cnt + 1)) {
-            ESP_LOGW(TAG, "Task list reached hard cap (%u)", (unsigned)G3K_CALDAV_HARD_MAX_TASKS);
-            break;
+            failure = cnt >= G3K_CALDAV_HARD_MAX_TASKS ? "Task limit exceeded" : "Task sync out of memory";
+            goto incomplete;
         }
         char thref[224] = "";
         if (find_xml_tag_content(rs, re, "href", &hs, &he) && he > hs) {
             xml_unescape(hs, (size_t)(he - hs), thref, sizeof(thref));
+            if (strlen(thref) >= sizeof(thref) - 1) goto incomplete;
         }
         char tetag[96] = "";
         if (find_xml_tag_content(rs, re, "getetag", &es, &ee) && ee > es) {
             xml_unescape(es, (size_t)(ee - es), tetag, sizeof(tetag));
         }
-        size_t need = (size_t)(de - ds) + 1;
-        if (need > ics_cap && need <= CALDAV_HTTP_MAX_RESP) {
-            char *nb = heap_caps_realloc(ics_buf, need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!nb) nb = realloc(ics_buf, need);
-            if (nb) { ics_buf = nb; ics_cap = need; }
-        }
-        xml_unescape(ds, (size_t)(de - ds), ics_buf, ics_cap);
-        if (parse_vtodo_ics(ics_buf, thref, &tmp[cnt])) {
-            snprintf(tmp[cnt].etag, sizeof(tmp[cnt].etag), "%s", tetag);
-            cnt++;
-        }
+        if (!thref[0] || !decode_calendar_data(ds, de, &ics_buf, &ics_cap) ||
+            !parse_vtodo_ics(ics_buf, thref, &tmp[cnt])) goto incomplete;
+        snprintf(tmp[cnt].etag, sizeof(tmp[cnt].etag), "%s", tetag);
+        cnt++;
     }
     free(ics_buf);
     free(body);
@@ -1119,20 +1150,27 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
     if (cnt > 1) qsort(tmp, cnt, sizeof(g3k_caldav_task_t), cmp_task);
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (cnt == 0 || tasks_vec_ensure_cap(&s_tasks, &s_task_cap, cnt)) {
-        if (cnt > 0) memcpy(s_tasks, tmp, cnt * sizeof(g3k_caldav_task_t));
-        s_task_n = cnt;
-    }
+    g3k_caldav_task_t *old = s_tasks;
+    s_tasks = tmp;
+    s_task_cap = tmp_cap;
+    s_task_n = cnt;
     snprintf(s_tasks_synced_ctag, sizeof(s_tasks_synced_ctag), "%s", cur_ctag);
     snprintf(s_status, sizeof(s_status), "%s (%u)", cname[0] ? cname : "Tasks", (unsigned)s_task_n);
     s_gen++;
     xSemaphoreGive(s_mtx);
-    free(tmp);
+    free(old);
 
     s_last_tasks_sync_us = esp_timer_get_time();
     save_todo_cache();
     ESP_LOGI(TAG, "Fetched %u VTODO task(s) from '%s'", (unsigned)cnt, cname);
     return true;
+
+incomplete:
+    free(ics_buf);
+    free(tmp);
+    free(body);
+    set_status(failure);
+    return false;
 }
 
 static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, int year, int month)
@@ -1156,7 +1194,8 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
 
     g3k_caldav_list_t *lcopy = ps_calloc(G3K_CALDAV_MAX_LISTS, sizeof(g3k_caldav_list_t));
     g3k_caldav_event_t *tmp  = ps_calloc(G3K_CALDAV_MAX_EVENTS, sizeof(g3k_caldav_event_t));
-    char *ics_buf            = ps_calloc(1, 8192);
+    size_t ics_cap = 8192;
+    char *ics_buf = ps_calloc(1, ics_cap);
     if (!lcopy || !tmp || !ics_buf) { free(lcopy); free(tmp); free(ics_buf); return false; }
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -1166,7 +1205,7 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
 
     size_t cnt = 0;
     bool had_err = false;
-    for (size_t i = 0; i < ln && cnt < G3K_CALDAV_MAX_EVENTS; i++) {
+    for (size_t i = 0; i < ln && !had_err; i++) {
         if (!lcopy[i].supports_vevent) continue;
         char url[400];
         build_full_url(url, sizeof(url), nc->url, lcopy[i].href);
@@ -1177,16 +1216,24 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
         if (st == 207 && body) {
             const char *p = body, *end = body + blen;
             const char *rs = NULL, *re = NULL;
-            while (cnt < G3K_CALDAV_MAX_EVENTS &&
-                   (p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
+            if (!find_xml_tag_content(body, end, "multistatus", &p, &end)) had_err = true;
+            while (!had_err && !report_finished(&p, end)) {
+                p = find_xml_tag_content(p, end, "response", &rs, &re);
+                if (!p) { had_err = true; break; }
                 const char *ds = NULL, *de = NULL;
-                if (!find_xml_tag_content(rs, re, "calendar-data", &ds, &de) || de <= ds) continue;
-                xml_unescape(ds, (size_t)(de - ds), ics_buf, 8192);
-                if (parse_vevent_ics(ics_buf, lcopy[i].name, &tmp[cnt])) {
-                    if (tmp[cnt].year == (uint16_t)year && tmp[cnt].month == (uint8_t)month) {
-                        cnt++;
-                    }
+                g3k_caldav_event_t event = {0};
+                if (!find_xml_tag_content(rs, re, "calendar-data", &ds, &de) || de <= ds ||
+                    !decode_calendar_data(ds, de, &ics_buf, &ics_cap) ||
+                    !parse_vevent_ics(ics_buf, lcopy[i].name, &event)) {
+                    had_err = true;
+                    break;
                 }
+                if (event.year != (uint16_t)year || event.month != (uint8_t)month) continue;
+                if (cnt == G3K_CALDAV_MAX_EVENTS) {
+                    had_err = true;
+                    break;
+                }
+                tmp[cnt++] = event;
             }
         } else {
             had_err = true;
@@ -1196,23 +1243,26 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
 
     free(lcopy);
     free(ics_buf);
+    if (had_err) {
+        free(tmp);
+        set_status(cnt == G3K_CALDAV_MAX_EVENTS ? "Event limit exceeded" : "Incomplete calendar sync");
+        return false;
+    }
     if (cnt > 1) qsort(tmp, cnt, sizeof(g3k_caldav_event_t), cmp_event);
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    memcpy(s_events, tmp, cnt * sizeof(g3k_caldav_event_t));
+    g3k_caldav_event_t *old = s_events;
+    s_events = tmp;
     s_event_n  = cnt;
     s_ev_year  = year;
     s_ev_month = month;
     s_gen++;
     xSemaphoreGive(s_mtx);
-    free(tmp);
-
-    if (!had_err) {
-        s_last_events_sync_us = esp_timer_get_time();
-        save_cal_cache();
-    }
-    ESP_LOGI(TAG, "Fetched %u VEVENT(s) for %04d-%02d (err=%d)", (unsigned)cnt, year, month, (int)had_err);
-    return !had_err;
+    free(old);
+    s_last_events_sync_us = esp_timer_get_time();
+    save_cal_cache();
+    ESP_LOGI(TAG, "Fetched %u VEVENT(s) for %04d-%02d", (unsigned)cnt, year, month);
+    return true;
 }
 
 static void format_utc_stamp(char *out, size_t out_sz)
@@ -1682,23 +1732,44 @@ static void caldav_worker_task(void *pv)
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         for (size_t i = 0; i < s_task_n; i++) {
             if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
-                s_tasks[i].pending = true;
                 snprintf(href, sizeof(href), "%s", s_tasks[i].href);
                 snprintf(etag, sizeof(etag), "%s", s_tasks[i].etag);
+                size_t len = strlen(etag);
+                if (len < 2 || etag[0] != '"' || etag[len - 1] != '"' ||
+                    len == sizeof(etag) - 1 || memchr(etag + 1, '"', len - 2)) {
+                    etag[0] = '\0';
+                }
+                s_tasks[i].pending = href[0] && etag[0];
                 s_gen++;
                 break;
             }
         }
         xSemaphoreGive(s_mtx);
-        if (href[0]) {
+        if (!href[0] || !etag[0]) {
+            /* A fresh tag may describe someone else's edit. Require a new user action. */
+            ok = false;
+            if (fetch_tasks_sync(session, &nc, true)) set_status("Refreshed. Review before deleting");
+            else set_status("Cannot verify task version");
+        } else {
             char url[400];
             build_full_url(url, sizeof(url), nc.url, href);
             set_status("Deleting task...");
             int st = caldav_http_req_ex(session, url, HTTP_METHOD_DELETE, NULL, NULL,
-                                        etag[0] ? etag : NULL, NULL, NULL, NULL, NULL, 0);
-            if (st >= 200 && st < 300) {
+                                        etag, NULL, NULL, NULL, NULL, 0);
+            if (st == 200 || st == 204 || st == 404) {
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                for (size_t i = 0; i < s_task_n; ++i) {
+                    if (strcmp(s_tasks[i].href, href) != 0) continue;
+                    memmove(&s_tasks[i], &s_tasks[i + 1], (s_task_n - i - 1) * sizeof(*s_tasks));
+                    s_task_n--;
+                    break;
+                }
                 s_tasks_synced_ctag[0] = '\0';
-                if (!fetch_tasks_sync(session, &nc, true)) ok = false;
+                s_last_tasks_sync_us = 0;
+                s_gen++;
+                xSemaphoreGive(s_mtx);
+                save_todo_cache();
+                if (!fetch_tasks_sync(session, &nc, true)) set_status("Deleted. Refresh pending");
             } else {
                 xSemaphoreTake(s_mtx, portMAX_DELAY);
                 for (size_t i = 0; i < s_task_n; i++) {

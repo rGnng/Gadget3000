@@ -1415,6 +1415,20 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
         return;
     }
     destroy_current_app();
+    if (s_cur_app == G3K_APP_MARKDOWN) {
+        /* Only replace fonts once the document and all of its widgets have closed. */
+        g3k_state_lock();
+        int delta = g3k_state_get()->settings.font_delta;
+        g3k_theme_id_t theme = g3k_state_get()->settings.theme;
+        g3k_state_unlock();
+        bool fonts = delta != g3k_fonts_get_delta();
+        if (fonts) g3k_fonts_set_delta(delta);
+        if (fonts || theme != g3k_theme_get()) {
+            g3k_theme_set(theme);
+            apply_shell_styles();
+            if (fonts) g3k_fonts_release_old();
+        }
+    }
     s_cur_app = app_id;
     hal_power_set_idle_inhibit(s_cur_app != G3K_APP_LAUNCHER);
     update_breadcrumb(app_id);
@@ -1473,7 +1487,7 @@ static void nav_async_cb(void *arg)
         int  saved_col  = s_ctx_set_col;
         s_is_refreshing = true;
         apply_shell_styles();
-        if (!(s_cur_app == G3K_APP_ELF_APPS && app_elf_has_live_task())) {
+        if (s_cur_app != G3K_APP_MARKDOWN && !(s_cur_app == G3K_APP_ELF_APPS && app_elf_has_live_task())) {
             open_app_now(s_cur_app, NULL);
         }
         s_is_refreshing = false;
@@ -1486,6 +1500,11 @@ static void nav_async_cb(void *arg)
             s_ctx_set_col = saved_col;
             ui_shell_open_settings();
         }
+        return;
+    }
+
+    if (target == G3K_APP_ELF_APPS && s_cur_app == G3K_APP_MARKDOWN && app_markdown_busy()) {
+        ui_shell_toast("Save or close the document before launching");
         return;
     }
 
@@ -1506,7 +1525,8 @@ static void nav_async_cb(void *arg)
 
 static void elf_exited_async_cb(void *arg)
 {
-    bool normal_exit = (arg != NULL);
+    bool normal_exit = false;
+    if (!app_elf_consume_exit((uint32_t)(uintptr_t)arg, &normal_exit)) return;
     if (s_elf_defer_pending) {
         s_elf_defer_pending = false;
         g3k_app_id_t target = s_elf_defer_app;
@@ -1521,11 +1541,11 @@ static void elf_exited_async_cb(void *arg)
     }
 }
 
-void ui_shell_on_elf_exited(bool normal_exit)
+void ui_shell_on_elf_exited(uint32_t id)
 {
-    if (bsp_display_lock(1000)) {
-        lv_async_call(elf_exited_async_cb, normal_exit ? (void *)1 : NULL);
-        bsp_display_unlock();
+    /* Called with the display locked. Completion survives an allocation failure. */
+    if (lv_async_call(elf_exited_async_cb, (void *)(uintptr_t)id) != LV_RESULT_OK) {
+        ESP_LOGW(TAG, "ELF exit will be consumed by status timer");
     }
 }
 
@@ -1560,8 +1580,9 @@ void ui_shell_open_markdown_file(const char *filepath)
     }
 }
 
-void ui_shell_open_elf_app(const char *elf_path)
+bool ui_shell_open_elf_app(const char *elf_path)
 {
+    if (s_cur_app == G3K_APP_MARKDOWN && app_markdown_busy()) return false;
     s_pending_app = G3K_APP_ELF_APPS;
     s_pending_has_md = (elf_path && elf_path[0]);
     if (s_pending_has_md) {
@@ -1571,8 +1592,12 @@ void ui_shell_open_elf_app(const char *elf_path)
     s_pending_refresh_theme = false;
     if (!s_nav_pending) {
         s_nav_pending = true;
-        lv_async_call(nav_async_cb, NULL);
+        if (lv_async_call(nav_async_cb, NULL) != LV_RESULT_OK) {
+            s_nav_pending = false;
+            return false;
+        }
     }
+    return true;
 }
 
 bool ui_shell_is_refreshing(void)
@@ -1889,7 +1914,7 @@ static void sync_sd_missing_state(bool sd_ok, bool force)
 /* ==================== STATUS BAR LIVE UPDATE ==================== */
 static void status_timer_cb(lv_timer_t *t)
 {
-    (void)t;
+    if (t && s_cur_app == G3K_APP_ELF_APPS) elf_exited_async_cb(NULL);
 
     /* Never refresh status bar or touch LVGL while an ELF app owns the display */
     if (s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) {

@@ -2,6 +2,10 @@
 #include "core/nc_push.h"
 #include "core/sys_state.h"
 #include "apps/app_elf.h"
+#include "apps/app_markdown.h"
+#include "bsp/esp-bsp.h"
+#include "ui/ui_shell.h"
+#include <time.h>
 #include "hal/hal_power.h"
 #include "hal/hal_sdcard.h"
 #include "hal/hal_tab5_kbd.h"
@@ -52,7 +56,8 @@ typedef struct {
     bool      seen;        /* Present on local filesystem during this sync */
     bool      remote_seen; /* Present on remote server during Pass A */
     bool      handled;     /* Already resolved during Pass A (skip in Pass B) */
-    bool      skip_upload; /* Download failed in Pass A: never upload older local over newer remote */
+    bool      delete_remote; /* Candidate only, recheck after both scans */
+    bool      delete_local;
 } nc_cache_entry_t;
 
 typedef struct {
@@ -158,32 +163,39 @@ static void clean_etag(const char *raw, char *out, size_t out_sz)
     out[0] = '\0';
     if (!raw) return;
 
-    /* Unescape &quot; and strip weak-validator W/ and surrounding quotes/whitespace */
-    char tmp[128];
-    size_t w = 0;
-    for (const char *p = raw; *p && w + 1 < sizeof(tmp); ) {
-        if (strncmp(p, "&quot;", 6) == 0) {
-            tmp[w++] = '"';
-            p += 6;
-        } else {
-            tmp[w++] = *p++;
-        }
-    }
-    tmp[w] = '\0';
+    /* XML extraction already unescapes entities. Keep quotes and weak prefixes
+     * exactly as issued. Never turn a truncated or weak tag into a write token. */
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    size_t n = strlen(raw);
+    while (n && isspace((unsigned char)raw[n - 1])) n--;
+    if (n >= out_sz || strpbrk(raw, "\r\n\t")) return;
+    memcpy(out, raw, n);
+    out[n] = '\0';
+}
 
-    const char *s = tmp;
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
-    if ((s[0] == 'W' || s[0] == 'w') && s[1] == '/') s += 2;
-    if (*s == '"') s++;
-    size_t slen = strlen(s);
-    while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t' ||
-                        s[slen - 1] == '\r' || s[slen - 1] == '\n' ||
-                        s[slen - 1] == '"')) {
-        slen--;
+static bool strong_etag(const char *tag)
+{
+    size_t n = tag ? strlen(tag) : 0;
+    if (n < 2 || tag[0] != '"' || tag[n - 1] != '"') return false;
+    for (size_t i = 1; i + 1 < n; i++) {
+        unsigned char c = tag[i];
+        if (c <= 32 || c == '"' || c == 127) return false;
     }
-    if (slen >= out_sz) slen = out_sz - 1;
-    memcpy(out, s, slen);
-    out[slen] = '\0';
+    return true;
+}
+
+static void clear_conditions(esp_http_client_handle_t cli)
+{
+    esp_http_client_delete_header(cli, "If-Match");
+    esp_http_client_delete_header(cli, "If-None-Match");
+}
+
+static bool set_write_condition(esp_http_client_handle_t cli, const char *tag)
+{
+    clear_conditions(cli);
+    /* NULL explicitly means create-only. Empty means an unknown existing revision. */
+    if (!tag) return esp_http_client_set_header(cli, "If-None-Match", "*") == ESP_OK;
+    return strong_etag(tag) && esp_http_client_set_header(cli, "If-Match", tag) == ESP_OK;
 }
 
 /* Exact UTC civil date -> Unix timestamp (Howard Hinnant algorithm, immune to local TZ/DST) */
@@ -557,7 +569,7 @@ static esp_http_client_handle_t nc_session_open(const g3k_nextcloud_state_t *nc,
 }
 
 static esp_err_t nc_http_simple(esp_http_client_handle_t cli, const char *url,
-                                esp_http_client_method_t method, int *out_status)
+                                esp_http_client_method_t method, const char *expected, int *out_status)
 {
     if (out_status) *out_status = 0;
     if (!cli) return ESP_ERR_INVALID_ARG;
@@ -566,6 +578,8 @@ static esp_err_t nc_http_simple(esp_http_client_handle_t cli, const char *url,
     for (int attempt = 0; attempt < 2; attempt++) {
         esp_http_client_set_url(cli, url);
         esp_http_client_set_method(cli, method);
+        clear_conditions(cli);
+        if (method == HTTP_METHOD_DELETE && (!expected || !set_write_condition(cli, expected))) return ESP_FAIL;
         esp_http_client_delete_header(cli, "Depth");
         esp_http_client_delete_header(cli, "Content-Type");
         esp_http_client_delete_header(cli, "X-OC-Mtime");
@@ -608,6 +622,7 @@ static esp_err_t nc_propfind_etag(esp_http_client_handle_t cli, const char *url,
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 2; attempt++) {
         esp_http_client_set_url(cli, url);
+        clear_conditions(cli);
         esp_http_client_set_method(cli, HTTP_METHOD_PROPFIND);
         esp_http_client_set_header(cli, "Depth", "0");
         esp_http_client_set_header(cli, "Content-Type", "application/xml; charset=utf-8");
@@ -750,33 +765,53 @@ static bool find_response_block(const char *buf, size_t len,
     return false;
 }
 
-static bool xml_has_closing_tag(const char *buf, size_t len, const char *local_name)
+/* Check the collection envelope and reject unparsed responses between
+ * complete blocks. A Depth:1 result must account for the requested folder. */
+static bool listing_boundary(const char *s, size_t len, bool first, bool last)
 {
-    if (!buf || !local_name || len == 0) return false;
-    size_t tlen = strlen(local_name);
-    const char *p = buf;
-    const char *end = buf + len;
-    while (p < end) {
-        const char *lt = memchr(p, '<', (size_t)(end - p));
-        if (!lt) return false;
-        if (lt + 2 < end && lt[1] == '/') {
-            const char *gt = memchr(lt, '>', (size_t)(end - lt));
-            if (!gt) return false;
-            const char *nm = lt + 2;
-            const char *q = nm;
-            while (q < gt && *q != ' ' && *q != '\t' && *q != '>') {
-                if (*q == ':') nm = q + 1;
-                q++;
-            }
-            if ((size_t)(q - nm) == tlen && strncasecmp(nm, local_name, tlen) == 0) {
-                return true;
-            }
-            p = gt + 1;
-        } else {
-            p = lt + 1;
+    const char *end = s + len;
+    bool found = false;
+    while (s < end) {
+        if (isspace((unsigned char)*s)) { s++; continue; }
+        if (*s != '<') return false;
+        const char *gt = memchr(s, '>', (size_t)(end - s));
+        if (!gt) return false;
+        if (first && s + 1 < gt && s[1] == '?') { s = gt + 1; continue; }
+        if ((!first && !last) || found || (s[1] == '/') != last) return false;
+        const char *name = s + (last ? 2 : 1);
+        const char *q = name;
+        for (; q < gt && !isspace((unsigned char)*q); ++q) {
+            if (*q == ':') name = q + 1;
         }
+        if (q - name != 11 || strncasecmp(name, "multistatus", 11)) return false;
+        found = true;
+        s = gt + 1;
     }
-    return false;
+    return found == (first || last);
+}
+
+static bool listing_properties_ok(const char *block, size_t len)
+{
+    char line[64];
+    if (!xml_has_tag(block, len, "resourcetype") ||
+        !xml_extract_tag(block, len, "status", line, sizeof(line)) ||
+        strncmp(line, "HTTP/", 5)) return false;
+    const char *code = strchr(line, ' ');
+    if (!code || strncmp(code, " 200", 4) || (code[4] && code[4] != ' ')) return false;
+
+    /* Servers may put unavailable optional properties in a second 404
+     * propstat. Other failing properties make the inventory unreliable. */
+    const char *end = block + len;
+    while (block < end) {
+        const char *p = memchr(block, '>', (size_t)(end - block));
+        if (!p) break;
+        block = p + 1;
+        if (end - block < 9 || strncmp(block, "HTTP/", 5)) continue;
+        const char *space = memchr(block, ' ', (size_t)(end - block));
+        if (!space || end - space < 4 ||
+            (strncmp(space, " 200", 4) && strncmp(space, " 404", 4))) return false;
+    }
+    return true;
 }
 
 static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
@@ -809,6 +844,8 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
     size_t list_cnt = 0;
     size_t list_cap = 0;
     size_t root_plen = strlen(root_decoded_path);
+    while (root_plen && root_decoded_path[root_plen - 1] == '/') root_plen--;
+    size_t parent_len = strlen(self_rel_dir);
 
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -816,6 +853,7 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
         pbuf_len = 0;
 
         esp_http_client_set_url(cli, dir_url);
+        clear_conditions(cli);
         esp_http_client_set_method(cli, HTTP_METHOD_PROPFIND);
         esp_http_client_set_header(cli, "Depth", "1");
         esp_http_client_set_header(cli, "Content-Type", "application/xml; charset=utf-8");
@@ -828,7 +866,7 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
                 int status = esp_http_client_get_status_code(cli);
                 if (hdr >= 0 && status > 0) {
                     if (out_status) *out_status = status;
-                    if (status < 200 || status >= 300) {
+                    if (status != 207) {
                         ESP_LOGW(TAG, "PROPFIND dir failed for %s: http=%d", dir_url, status);
                         char drain[256];
                         while (esp_http_client_read(cli, drain, sizeof(drain)) > 0) {}
@@ -838,6 +876,8 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
 
                     bool io_ok = true;
                     bool incomplete = false;
+                    bool saw_self = false;
+                    bool first_block = true;
                     while (1) {
                         if (pbuf_len + 2048 >= pbuf_cap) {
                             if (pbuf_cap >= 65536) {
@@ -867,11 +907,23 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
 
                             char href_raw[512] = {0};
                             char href_dec[512] = {0};
-                            if (xml_extract_tag(blk, blen, "href", href_raw, sizeof(href_raw))) {
+                            if (!listing_boundary(pbuf, bs, first_block, false) ||
+                                !listing_properties_ok(blk, blen) ||
+                                !xml_extract_tag(blk, blen, "href", href_raw, sizeof(href_raw)) ||
+                                !href_raw[0]) {
+                                io_ok = false;
+                                break;
+                            }
+                            first_block = false;
+                            {
                                 if (strlen(href_raw) >= sizeof(href_raw) - 1) {
                                     incomplete = true;
                                 }
-                                url_decode(href_raw, href_dec, sizeof(href_dec));
+                                size_t decoded = url_decode(href_raw, href_dec, sizeof(href_dec));
+                                if (decoded != strlen(href_dec)) {
+                                    io_ok = false;
+                                    break;
+                                }
                                 /* Strip scheme+host if server returned absolute URL in <href> */
                                 const char *hp = href_dec;
                                 const char *sc = strstr(hp, "://");
@@ -881,7 +933,12 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
                                 }
                                 /* Strip trailing slash for comparison */
                                 char rel_buf[256] = {0};
-                                if (strncmp(hp, root_decoded_path, root_plen) == 0) {
+                                if (strncmp(hp, root_decoded_path, root_plen) != 0 ||
+                                    (hp[root_plen] && hp[root_plen] != '/')) {
+                                    io_ok = false;
+                                    break;
+                                }
+                                {
                                     const char *sub = hp + root_plen;
                                     while (*sub == '/') sub++;
                                     size_t sub_len = strlen(sub);
@@ -894,16 +951,23 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
                                     }
                                 }
 
-                                /* Skip self directory and disallowed/excluded paths */
-                                if (rel_buf[0] &&
-                                    (!self_rel_dir || strcmp(rel_buf, self_rel_dir) != 0) &&
-                                    rel_path_is_allowed(rel_buf)) {
-                                    bool is_dir = false;
-                                    char rtype[256] = {0};
-                                    if (xml_extract_tag(blk, blen, "resourcetype", rtype, sizeof(rtype))) {
-                                        is_dir = xml_has_tag(rtype, strlen(rtype), "collection");
-                                    }
-
+                                bool is_dir = xml_has_tag(blk, blen, "collection");
+                                bool self = !strcmp(rel_buf, self_rel_dir);
+                                const char *child = rel_buf;
+                                if (self) {
+                                    if (!is_dir || saw_self) { io_ok = false; break; }
+                                    saw_self = true;
+                                } else if (parent_len) {
+                                    if (strncmp(rel_buf, self_rel_dir, parent_len) ||
+                                        rel_buf[parent_len] != '/') { io_ok = false; break; }
+                                    child += parent_len + 1;
+                                }
+                                if (!self && (!*child || strchr(child, '/') || strlen(child) >= 128 ||
+                                              !strcmp(child, ".") || !strcmp(child, ".."))) {
+                                    io_ok = false;
+                                    break;
+                                }
+                                if (!self && rel_path_is_allowed(rel_buf)) {
                                     char etag_raw[128] = {0};
                                     char etag_clean[64] = {0};
                                     if (xml_extract_tag(blk, blen, "getetag", etag_raw, sizeof(etag_raw))) {
@@ -955,8 +1019,8 @@ static esp_err_t nc_propfind_dir(esp_http_client_handle_t cli,
                         }
                         if (!io_ok) break;
                     }
-                    if (io_ok && (!esp_http_client_is_complete_data_received(cli) ||
-                                  !xml_has_closing_tag(pbuf, pbuf_len, "multistatus"))) {
+                    if (io_ok && (!saw_self || incomplete || !esp_http_client_is_complete_data_received(cli) ||
+                                  !listing_boundary(pbuf, pbuf_len, false, true))) {
                         ESP_LOGW(TAG, "PROPFIND response truncated for %s", dir_url);
                         io_ok = false;
                     }
@@ -1012,13 +1076,88 @@ static bool ensure_local_parent_dirs(const char *full_path)
     return true;
 }
 
-/* Crash-safe streaming download from Nextcloud WebDAV -> local SD file, preserving server mtime */
+/* Keep both names representable by the cache and by the Markdown editor. */
+static bool conflict_path(const char *path, char *out, size_t cap)
+{
+    const char *base = strrchr(path, '/');
+    if (!base) return false;
+    base++;
+    const char *ext = strrchr(base, '.');
+    if (!ext || ext == base) ext = base + strlen(base);
+    time_t now = time(NULL);
+    struct tm local;
+    char date[24];
+    if (!localtime_r(&now, &local) ||
+        !strftime(date, sizeof(date), "%Y%m%d-%H%M%S", &local)) return false;
+    for (int i = 0; i < 100; ++i) {
+        char suffix[48];
+        if (i == 0) snprintf(suffix, sizeof(suffix), "_conflict_%s", date);
+        else snprintf(suffix, sizeof(suffix), "_conflict_%s_%d", date, i);
+        size_t dir = (size_t)(base - path);
+        size_t extra = strlen(suffix) + strlen(ext);
+        size_t limit = strlen(G3K_DIR_ROOT) + 1 + 255;
+        if (dir + extra >= limit || extra >= 127) return false;
+        size_t stem = (size_t)(ext - base);
+        if (stem + extra > 127) stem = 127 - extra;
+        if (dir + stem + extra > limit) stem = limit - dir - extra;
+        while (stem && ((unsigned char)base[stem] & 0xc0) == 0x80) stem--;
+        if (!stem || dir + stem + extra >= cap) return false;
+        snprintf(out, cap, "%.*s%s%s", (int)(dir + stem), path, suffix, ext);
+        struct stat st;
+        if (stat(out, &st) != 0) return errno == ENOENT;
+    }
+    return false;
+}
+
+/* No network or streaming I/O under the display lock. Recheck the file at
+ * installation so an intervening Save cannot be replaced by an older download. */
+static bool install_download(const char *path, const char *tmp, char *backup,
+                             const struct stat *before, bool preserve, int64_t mtime,
+                             char *conflict)
+{
+    if (!bsp_display_lock(1000)) return false;
+    bool ok = false;
+    struct stat st;
+    bool exists = stat(path, &st) == 0;
+    if ((!exists && (errno != ENOENT || before)) || (exists && !S_ISREG(st.st_mode))) goto done;
+    bool editing = app_markdown_has_path(path);
+    if (editing && !exists) goto done;
+    preserve = exists && (preserve || editing || !before ||
+                          before->st_size != st.st_size || before->st_mtime != st.st_mtime);
+    if (exists) {
+        if (preserve) {
+            if (!conflict_path(path, backup, NC_PATH_MAX)) goto done;
+        } else if (unlink(backup) && errno != ENOENT) goto done;
+        if (rename(path, backup)) goto done;
+    }
+    if (rename(tmp, path)) {
+        if (exists && rename(backup, path)) ESP_LOGE(TAG, "Restore failed, saved as %s", backup);
+        goto done;
+    }
+    if (preserve) {
+        snprintf(conflict, NC_PATH_MAX, "%s", backup);
+        app_markdown_retarget(path, backup);
+        ui_shell_toast("Sync conflict. Local copy kept");
+    } else if (exists) {
+        unlink(backup);
+    }
+    if (mtime > 0) {
+        struct utimbuf ut = { .actime = (time_t)mtime, .modtime = (time_t)mtime };
+        utime(path, &ut);
+    }
+    ok = true;
+done:
+    bsp_display_unlock();
+    return ok;
+}
+
 static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
                                            const g3k_nextcloud_state_t *nc,
                                            const char *rel_path,
                                            const char *local_path,
-                                           int64_t remote_mtime,
-                                           int *out_http)
+                                           int64_t remote_mtime, const char *etag,
+                                           const struct stat *before, bool preserve,
+                                           char *conflict, int *out_http)
 {
     if (out_http) *out_http = 0;
     if (!cli || !rel_path || !local_path) return ESP_ERR_INVALID_ARG;
@@ -1042,6 +1181,8 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
 
     for (int attempt = 0; attempt < 2; attempt++) {
         esp_http_client_set_url(cli, url);
+        clear_conditions(cli);
+        if (strong_etag(etag) && !set_write_condition(cli, etag)) { err = ESP_FAIL; break; }
         esp_http_client_set_method(cli, HTTP_METHOD_GET);
         esp_http_client_delete_header(cli, "Depth");
         esp_http_client_delete_header(cli, "Content-Type");
@@ -1080,6 +1221,7 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
                     }
                     got_total += (size_t)r;
                 }
+                if (!esp_http_client_is_complete_data_received(cli)) io_ok = false;
                 if (io_ok && (ferror(f) != 0 || fflush(f) != 0 || fsync(fileno(f)) != 0)) {
                     io_ok = false;
                 }
@@ -1092,32 +1234,11 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
                     continue;
                 }
 
-                /* Atomic swap with backup rollback */
-                struct stat st;
-                bool had_orig = (stat(local_path, &st) == 0);
-                if (had_orig) {
-                    unlink(bak_path);
-                    if (rename(local_path, bak_path) != 0) {
-                        unlink(tmp_path);
-                        err = ESP_FAIL;
-                        break;
-                    }
-                }
-                if (rename(tmp_path, local_path) != 0) {
-                    if (had_orig) rename(bak_path, local_path);
+                if (!install_download(local_path, tmp_path, bak_path, before, preserve,
+                                      remote_mtime, conflict)) {
                     unlink(tmp_path);
                     err = ESP_FAIL;
                     break;
-                }
-                if (had_orig) unlink(bak_path);
-
-                /* Preserve server modification time so future newer-wins comparisons match */
-                if (remote_mtime > 0) {
-                    struct utimbuf ut = {
-                        .actime  = (time_t)remote_mtime,
-                        .modtime = (time_t)remote_mtime,
-                    };
-                    utime(local_path, &ut);
                 }
 
                 ESP_LOGI(TAG, "Downloaded %s (%u B) <- HTTP 200", rel_path, (unsigned)got_total);
@@ -1141,7 +1262,7 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
                                        nc_http_ctx_t *hctx,
                                        const g3k_nextcloud_state_t *nc,
                                        const char *local_path, const char *rel_path,
-                                       char *out_etag, size_t out_etag_sz,
+                                       const char *expected, char *out_etag, size_t out_etag_sz,
                                        int *out_http)
 {
     if (out_http) *out_http = 0;
@@ -1174,6 +1295,7 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
         if (hctx) hctx->last_etag[0] = '\0';
         esp_http_client_set_url(cli, url);
         esp_http_client_set_method(cli, HTTP_METHOD_PUT);
+        if (!set_write_condition(cli, expected)) { err = ESP_FAIL; break; }
         esp_http_client_delete_header(cli, "Depth");
         esp_http_client_delete_header(cli, "Content-Type");
         if (st.st_mtime > 0) {
@@ -1244,6 +1366,7 @@ typedef struct {
     size_t            dir_count;
     char              root_etag[64];
     char              root_dec_path[512];
+    unsigned          conflicts;
     bool              remote_incomplete; /* True if any remote dir/entry could not be fully enumerated */
     bool              local_io_err;      /* True if any SD read/mount error occurred during sync (#33) */
 } nc_sync_ctx_t;
@@ -1272,10 +1395,14 @@ static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
     if (!dest_url || !dest_url[0]) return false;
 
     FILE *f = fopen(NC_SYNC_STATE_FILE, "rb");
-    if (!f) return false;
+    if (!f) {
+        if (errno != ENOENT) ctx->local_io_err = true;
+        return false;
+    }
 
     char *line = nc_alloc(NC_URL_MAX + 64);
     if (!line) {
+        ctx->local_io_err = true;
         fclose(f);
         return false;
     }
@@ -1291,6 +1418,7 @@ static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
         }
     }
     if (!dest_ok) {
+        if (ferror(f)) ctx->local_io_err = true;
         ESP_LOGI(TAG, "Sync cache destination changed; rebuilding index");
         free(line);
         fclose(f);
@@ -1319,7 +1447,10 @@ static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
         const char *etag_s = t2;
         const char *rel_s  = t3;
         if (!rel_s[0]) continue;
-        if (!cache_ensure_cap(ctx, ctx->count + 1)) break;
+        if (!cache_ensure_cap(ctx, ctx->count + 1)) {
+            ctx->local_io_err = true;
+            break;
+        }
 
         nc_cache_entry_t *e = &ctx->items[ctx->count++];
         memset(e, 0, sizeof(*e));
@@ -1328,9 +1459,10 @@ static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
         snprintf(e->etag, sizeof(e->etag), "%s", etag_s);
         snprintf(e->rel,  sizeof(e->rel),  "%s", rel_s);
     }
+    if (ferror(f)) ctx->local_io_err = true;
     free(line);
     fclose(f);
-    return true;
+    return !ctx->local_io_err;
 }
 
 static void cache_save(const nc_sync_ctx_t *ctx, const char *dest_url)
@@ -1408,7 +1540,7 @@ static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64
         e->seen        = true;
         e->remote_seen = remote_seen;
         e->handled     = handled;
-        if (etag && etag[0]) snprintf(e->etag, sizeof(e->etag), "%s", etag);
+        snprintf(e->etag, sizeof(e->etag), "%s", etag ? etag : "");
         return;
     }
     if (cache_ensure_cap(ctx, ctx->count + 1)) {
@@ -1424,22 +1556,42 @@ static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64
     }
 }
 
-static void cache_mark_transient_skip(nc_sync_ctx_t *ctx, const char *rel)
+/* A conflict discovered by a conditional PUT also needs a fresh GET. Keep
+ * the downloaded version at the original path and upload the sibling create-only.
+ * An interrupted sibling upload remains an ordinary unsynced local file. */
+static bool upload_checked(nc_sync_ctx_t *ctx, const g3k_nextcloud_state_t *nc,
+                           const char *path, const char *rel, const struct stat *st,
+                           const char *expected, int *http)
 {
-    nc_cache_entry_t *e = cache_find(ctx, rel);
-    if (e) {
-        e->skip_upload = true;
-        return;
+    char tag[64] = {0};
+    if (nc_upload_file_to_rel(ctx->cli, ctx->hctx, nc, path, rel, expected,
+                              tag, sizeof(tag), http) == ESP_OK) {
+        cache_update(ctx, rel, st->st_size, st->st_mtime, tag, true, true);
+        return true;
     }
-    if (cache_ensure_cap(ctx, ctx->count + 1)) {
-        e = &ctx->items[ctx->count++];
-        memset(e, 0, sizeof(*e));
-        /* Leave seen=false so cache_prune_unseen() drops this placeholder before cache_save() */
-        e->seen        = false;
-        e->remote_seen = true;
-        e->skip_upload = true;
-        snprintf(e->rel, sizeof(e->rel), "%s", rel);
+    if (*http != 412 || strncmp(path, G3K_DIR_ROOT "/", strlen(G3K_DIR_ROOT) + 1)) return false;
+    char *copy = nc_alloc(NC_PATH_MAX);
+    if (!copy) return false;
+    bool ok = false;
+    ctx->hctx->last_etag[0] = '\0';
+    if (nc_download_file_from_rel(ctx->cli, nc, rel, path, 0, NULL,
+                                  st, true, copy, http) == ESP_OK && copy[0]) {
+        ctx->conflicts++;
+        struct stat current;
+        if (stat(path, &current) == 0) {
+            cache_update(ctx, rel, current.st_size, current.st_mtime,
+                         ctx->hctx->last_etag, true, true);
+        }
+        const char *copy_rel = copy + strlen(G3K_DIR_ROOT) + 1;
+        if (stat(copy, &current) == 0 &&
+            nc_upload_file_to_rel(ctx->cli, ctx->hctx, nc, copy, copy_rel, NULL,
+                                  tag, sizeof(tag), http) == ESP_OK) {
+            cache_update(ctx, copy_rel, current.st_size, current.st_mtime, tag, true, true);
+            ok = true;
+        }
     }
+    free(copy);
+    return ok;
 }
 
 static bool cache_has_unseen(const nc_sync_ctx_t *ctx)
@@ -1452,13 +1604,13 @@ static bool cache_has_unseen(const nc_sync_ctx_t *ctx)
 
 static esp_err_t nc_delete_remote_rel(esp_http_client_handle_t cli,
                                       const g3k_nextcloud_state_t *nc,
-                                      const char *rel, int *out_http)
+                                      const char *rel, const char *etag, int *out_http)
 {
     char *url = nc_alloc(NC_URL_MAX);
     if (!url) return ESP_ERR_NO_MEM;
     build_dav_url(url, NC_URL_MAX, nc, rel, false);
     int st = 0;
-    esp_err_t err = nc_http_simple(cli, url, HTTP_METHOD_DELETE, &st);
+    esp_err_t err = nc_http_simple(cli, url, HTTP_METHOD_DELETE, etag, &st);
     free(url);
     if (out_http) *out_http = st;
     /* 200/204 = deleted, 404 = already absent */
@@ -1513,7 +1665,7 @@ static bool ensure_remote_dir(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ct
         if (!known) {
             build_dav_url(url, NC_URL_MAX, nc, part, true);
             int st = 0;
-            esp_err_t err = nc_http_simple(ctx->cli, url, HTTP_METHOD_MKCOL, &st);
+            esp_err_t err = nc_http_simple(ctx->cli, url, HTTP_METHOD_MKCOL, NULL, &st);
             if (err == ESP_OK && (st == 201 || st == 405 || st == 200 || st == 204 || st == 301)) {
                 if (ctx->dir_count < NC_DIR_CACHE_MAX) {
                     snprintf(ctx->dirs[ctx->dir_count++], 256, "%s", part);
@@ -1551,8 +1703,7 @@ static bool scan_local_changes(nc_sync_ctx_t *ctx,
                                const char *local_dir, const char *rel_dir, int depth,
                                bool *out_io_err)
 {
-    if (depth > NC_MAX_DEPTH) return false;
-    if (!hal_sdcard_is_mounted()) {
+    if (depth > NC_MAX_DEPTH || !hal_sdcard_is_mounted()) {
         if (out_io_err) *out_io_err = true;
         return false;
     }
@@ -1580,9 +1731,12 @@ static bool scan_local_changes(nc_sync_ctx_t *ctx,
                 break;
             }
             if (should_skip_name(ent->d_name)) continue;
-            snprintf(full, NC_PATH_MAX, "%.360s/%.127s", local_dir, ent->d_name);
-            if (rel_dir && rel_dir[0]) snprintf(rel, 256, "%.120s/%.127s", rel_dir, ent->d_name);
-            else                       snprintf(rel, 256, "%.250s", ent->d_name);
+            if (strlen(ent->d_name) >= 128 ||
+                snprintf(full, NC_PATH_MAX, "%s/%s", local_dir, ent->d_name) >= NC_PATH_MAX ||
+                snprintf(rel, 256, "%s%s%s", rel_dir, *rel_dir ? "/" : "", ent->d_name) >= 256) {
+                if (out_io_err) *out_io_err = true;
+                break;
+            }
 
             struct stat st;
             errno = 0;
@@ -1607,13 +1761,14 @@ static bool scan_local_changes(nc_sync_ctx_t *ctx,
 
 /* Pass A: Walk remote_dir recursively.
  * - Pulls new or newer server files (newer overwrites local)
- * - Propagates local deletions to server via WebDAV DELETE when server ETag is unchanged */
+ * - Stages local deletions for conditional DELETE after both walks succeed */
 static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ctx,
                                       const char *rel_dir, int depth,
                                       int *downloaded, int *deleted_remote,
                                       int *skipped, int *failed, int *last_http)
 {
     if (depth > NC_MAX_DEPTH) {
+        (*failed)++;
         ctx->remote_incomplete = true;
         return;
     }
@@ -1631,7 +1786,10 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
     free(dir_url);
 
     if (dir_incomplete) {
+        free(entries);
         ctx->remote_incomplete = true;
+        (*failed)++;
+        return;
     }
 
     if (err != ESP_OK) {
@@ -1649,7 +1807,7 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
         return;
     }
 
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < count && !*failed && !ctx->remote_incomplete; i++) {
         const nc_remote_entry_t *re = &entries[i];
         if (re->is_dir) {
             if (ctx->dir_count < NC_DIR_CACHE_MAX) {
@@ -1673,54 +1831,25 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
         nc_cache_entry_t *c = cache_find(ctx, re->rel);
         if (c) c->remote_seen = true;
 
-        /* Fail closed on any SD I/O error or unexpected stat error: never delete or overwrite (#33) */
-        if (stat_rc != 0 && stat_err != ENOENT) {
-            ESP_LOGW(TAG, "SD stat error for '%s' (errno=%d) — skipping to protect remote",
-                     re->rel, stat_err);
-            if (c) {
-                c->seen        = true;
-                c->skip_upload = true;
-            } else {
-                cache_mark_transient_skip(ctx, re->rel);
-            }
+        if ((stat_rc != 0 && stat_err != ENOENT) || (stat_rc == 0 && !has_local)) {
+            ctx->local_io_err = true;
             (*failed)++;
-            continue;
-        }
-        if (stat_rc == 0 && !S_ISREG(st.st_mode)) {
-            /* Path is a directory/non-regular node locally — do not delete remote */
-            if (c) {
-                c->seen        = true;
-                c->skip_upload = true;
-            }
-            (*failed)++;
-            continue;
+            break;
         }
 
+        /* Old caches stripped quotes. Upgrade only against the same current strong token. */
+        if (c && c->etag[0] && !strong_etag(c->etag) && strong_etag(re->etag) &&
+            strlen(c->etag) + 2 == strlen(re->etag) &&
+            !strncmp(c->etag, re->etag + 1, strlen(c->etag))) {
+            snprintf(c->etag, sizeof(c->etag), "%s", re->etag);
+        }
         bool remote_changed = (!c || !c->etag[0] || !re->etag[0] || strcmp(re->etag, c->etag) != 0);
 
         bool should_download = false;
+        bool preserve = false;
         if (!has_local) {
             if (c && !remote_changed) {
-                /* Verify SD is still mounted and workspace index is readable before DELETE (#33) */
-                if (!nc_sd_healthy_for_remote_delete()) {
-                    ESP_LOGW(TAG, "SD card unavailable during sync — refusing remote DELETE for '%s'",
-                             re->rel);
-                    c->seen        = true;
-                    c->skip_upload = true;
-                    (*failed)++;
-                    continue;
-                }
-                /* Previously synced, confirmed deleted locally, and unchanged on server -> delete remote */
-                int dhttp = 0;
-                if (nc_delete_remote_rel(ctx->cli, nc, re->rel, &dhttp) == ESP_OK) {
-                    /* Leave c->seen = false so cache_prune_unseen() removes the entry */
-                    (*deleted_remote)++;
-                } else {
-                    /* Keep in cache so next sync retries the delete rather than re-downloading */
-                    c->seen = true;
-                    if (dhttp > 0) *last_http = dhttp;
-                    (*failed)++;
-                }
+                c->delete_remote = true;
                 continue;
             }
             /* New server file (!c) or server updated after local delete (remote_changed) -> pull */
@@ -1738,10 +1867,14 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
             } else if (!local_changed && remote_changed) {
                 /* Only server changed -> pull */
                 should_download = true;
-            } else if (local_changed && !remote_changed) {
-                /* Only local changed -> leave for Pass B upload */
+            } else if (local_changed && !remote_changed && strong_etag(c->etag)) {
+                /* Only local changed and the server supports conditional replacement. */
+            } else if (c) {
+                /* Both changed, or the server supplied no usable write validator. */
+                preserve = true;
+                should_download = true;
             } else {
-                /* Both changed or first sync -> newer overwrites local (2s FAT32 tolerance) */
+                /* First sync has no shared baseline. Keep existing FAT time tolerance. */
                 if (re->mtime > lmt + 2) {
                     should_download = true;
                 } else if (lmt > re->mtime + 2) {
@@ -1758,25 +1891,20 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
 
         if (should_download) {
             int dhttp = 0;
-            if (nc_download_file_from_rel(ctx->cli, nc, re->rel, local_path,
-                                          re->mtime, &dhttp) == ESP_OK) {
-                struct stat nst;
-                if (stat(local_path, &nst) == 0) {
-                    cache_update(ctx, re->rel, (uint32_t)nst.st_size, (int64_t)nst.st_mtime,
-                                 re->etag, true, true);
-                }
+            char *copy = nc_alloc(NC_PATH_MAX);
+            struct stat nst;
+            if (copy && nc_download_file_from_rel(ctx->cli, nc, re->rel, local_path,
+                    re->mtime, re->etag, has_local ? &st : NULL, preserve, copy, &dhttp) == ESP_OK &&
+                    stat(local_path, &nst) == 0) {
+                cache_update(ctx, re->rel, nst.st_size, nst.st_mtime, re->etag, true, true);
+                if (copy[0]) ctx->conflicts++;
                 (*downloaded)++;
             } else {
-                /* Preserve baseline on download failure and block Pass B from overwriting remote */
-                if (c) {
-                    c->seen        = true;
-                    c->skip_upload = true;
-                } else {
-                    cache_mark_transient_skip(ctx, re->rel);
-                }
                 if (dhttp > 0) *last_http = dhttp;
                 (*failed)++;
             }
+            free(copy);
+            if (*failed) break;
         }
     }
 
@@ -1785,7 +1913,7 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
 }
 
 /* Pass B: Walk local /sdcard/Gadget3000 recursively.
- * - Propagates remote deletions to local when Pass A completed cleanly and local file is unchanged
+ * - Stages remote deletions when Pass A completed cleanly and local file is unchanged
  * - Uploads new or locally-modified files */
 static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ctx_t *ctx,
                                      const char *local_dir, const char *rel_dir,
@@ -1793,8 +1921,8 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
                                      int *uploaded, int *deleted_local,
                                      int *skipped, int *failed, int *last_http)
 {
-    if (depth > NC_MAX_DEPTH) return;
-    if (!hal_sdcard_is_mounted()) {
+    if (*failed || ctx->remote_incomplete) return;
+    if (depth > NC_MAX_DEPTH || !hal_sdcard_is_mounted()) {
         ctx->local_io_err = true;
         (*failed)++;
         return;
@@ -1818,9 +1946,8 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
         return;
     }
 
-    int del_here = 0;
     struct dirent *ent;
-    while (1) {
+    while (!*failed) {
         errno = 0;
         ent = readdir(d);
         if (!ent) {
@@ -1832,9 +1959,13 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
         }
         if (should_skip_name(ent->d_name)) continue;
 
-        snprintf(full, NC_PATH_MAX, "%.360s/%.127s", local_dir, ent->d_name);
-        if (rel_dir && rel_dir[0]) snprintf(rel, 256, "%.120s/%.127s", rel_dir, ent->d_name);
-        else                       snprintf(rel, 256, "%.250s", ent->d_name);
+        if (strlen(ent->d_name) >= 128 ||
+            snprintf(full, NC_PATH_MAX, "%s/%s", local_dir, ent->d_name) >= NC_PATH_MAX ||
+            snprintf(rel, 256, "%s%s%s", rel_dir, *rel_dir ? "/" : "", ent->d_name) >= 256) {
+            ctx->local_io_err = true;
+            (*failed)++;
+            break;
+        }
 
         struct stat st;
         errno = 0;
@@ -1847,20 +1978,17 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
         }
 
         if (S_ISDIR(st.st_mode)) {
-            int before_del = *deleted_local;
             sync_local_dir_recursive(nc, ctx, full, rel, remote_walk_complete, depth + 1,
                                      uploaded, deleted_local, skipped, failed, last_http);
-            if (*deleted_local > before_del) {
-                rmdir(full); /* Only removes if now completely empty */
-            }
         } else if (S_ISREG(st.st_mode)) {
             uint32_t fsz = (uint32_t)st.st_size;
             int64_t  fmt = (int64_t)st.st_mtime;
             nc_cache_entry_t *c = cache_find(ctx, rel);
             if (c) {
-                /* Never upload an older local file over a newer remote file whose download failed */
-                if (c->skip_upload) {
-                    continue;
+                if (c->delete_remote) {
+                    /* Reappeared while scanning. Reconcile it on the next sync. */
+                    (*failed)++;
+                    break;
                 }
                 /* Never re-upload what Pass A just downloaded or confirmed identical */
                 if (c->handled) {
@@ -1870,16 +1998,7 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
                 bool local_unchanged = (c->size == fsz && c->mtime == fmt);
                 if (remote_walk_complete && !c->remote_seen) {
                     if (local_unchanged) {
-                        /* Previously synced, deleted on server, unchanged locally -> delete local */
-                        if (unlink(full) == 0) {
-                            ESP_LOGI(TAG, "Deleted local '%s' (removed on server)", rel);
-                            (*deleted_local)++;
-                            del_here++;
-                        } else {
-                            ESP_LOGW(TAG, "Failed to delete local '%s'", full);
-                            c->seen = true;
-                            (*failed)++;
-                        }
+                        c->delete_local = true;
                         continue;
                     }
                     /* Deleted on server but edited locally -> local edit wins, re-upload below */
@@ -1897,14 +2016,13 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
                 }
             }
             int http = 0;
-            char new_etag[64] = {0};
-            if (nc_upload_file_to_rel(ctx->cli, ctx->hctx, nc, full, rel,
-                                      new_etag, sizeof(new_etag), &http) == ESP_OK) {
-                cache_update(ctx, rel, fsz, fmt, new_etag, true, true);
+            const char *expected = (c && (!remote_walk_complete || c->remote_seen)) ? c->etag : NULL;
+            if (upload_checked(ctx, nc, full, rel, &st, expected, &http)) {
                 (*uploaded)++;
             } else {
                 if (http > 0) *last_http = http;
                 (*failed)++;
+                break;
             }
         }
     }
@@ -1912,7 +2030,38 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
     free(rel);
     free(full);
     closedir(d);
-    (void)del_here;
+}
+
+/* Both walks must finish before the first deletion. Never hold the display
+ * lock across a network request. Recheck local state immediately before commit. */
+static bool commit_deletions(nc_sync_ctx_t *ctx, const g3k_nextcloud_state_t *nc,
+                             int *deleted_local, int *deleted_remote, int *last_http)
+{
+    for (size_t i = 0; i < ctx->count; ++i) {
+        nc_cache_entry_t *c = &ctx->items[i];
+        if (!c->delete_local && !c->delete_remote) continue;
+        char path[NC_PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", G3K_DIR_ROOT, c->rel);
+        struct stat st;
+        if (!nc_sd_healthy_for_remote_delete() || !bsp_display_lock(1000)) return false;
+        bool ok = !app_markdown_has_path(path);
+        if (ok && c->delete_local) {
+            ok = stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+                 st.st_size == c->size && st.st_mtime == c->mtime && unlink(path) == 0;
+        } else if (ok) {
+            ok = stat(path, &st) != 0 && errno == ENOENT;
+        }
+        bsp_display_unlock();
+        if (!ok) return false;
+        if (c->delete_local) {
+            (*deleted_local)++;
+        } else {
+            if (nc_delete_remote_rel(ctx->cli, nc, c->rel, c->etag, last_http) != ESP_OK) return false;
+            (*deleted_remote)++;
+        }
+        c->seen = false;
+    }
+    return true;
 }
 
 static void nc_set_status(g3k_nc_status_t st, const char *msg)
@@ -1981,13 +2130,14 @@ static void nc_worker_task(void *arg)
     bool need_local_walk  = (job->mode == 1);
     char live_root_etag[64] = {0};
     bool have_live_etag = false;
+    bool new_collection = false;
 
     if (job->mode == 3 || job->mode == 4) {
         nc_sync_ctx_t pre = {0};
         bool dest_matched = cache_load(&pre, root_url);
 
         if (check_local) {
-            bool local_io_err   = false;
+            bool local_io_err   = pre.local_io_err;
             bool local_modified = scan_local_changes(&pre, G3K_DIR_ROOT, "", 0, &local_io_err);
             if (local_io_err) {
                 ESP_LOGW(TAG, "SD read error during local scan — aborting sync to protect remote");
@@ -2001,6 +2151,12 @@ static void nc_worker_task(void *arg)
             }
             bool local_deleted  = dest_matched && cache_has_unseen(&pre);
             need_local_walk = local_modified || local_deleted;
+            if (local_modified && !need_remote_walk) {
+                /* Reconcile legacy or missing validators before a conditional upload. */
+                for (size_t i = 0; i < pre.count; i++) {
+                    if (!strong_etag(pre.items[i].etag)) { need_remote_walk = true; break; }
+                }
+            }
             if (local_deleted) {
                 /* Must run Pass A to verify remote ETag before propagating local deletions */
                 need_remote_walk = true;
@@ -2015,7 +2171,9 @@ static void nc_worker_task(void *arg)
             if (perr == ESP_OK && pstatus == 404) {
                 ESP_LOGW(TAG, "PROPFIND root %s -> 404; attempting MKCOL", root_url);
                 int mk_st = 0;
-                nc_http_simple(session, root_url, HTTP_METHOD_MKCOL, &mk_st);
+                nc_http_simple(session, root_url, HTTP_METHOD_MKCOL, NULL, &mk_st);
+                new_collection = mk_st == 201;
+                if (new_collection) need_remote_walk = true;
                 ESP_LOGW(TAG, "MKCOL root %s -> HTTP %d", root_url, mk_st);
                 perr = nc_propfind_etag(session, root_url,
                                         live_root_etag, sizeof(live_root_etag), &pstatus);
@@ -2068,7 +2226,8 @@ static void nc_worker_task(void *arg)
         if (err == ESP_OK && status == 404) {
             ESP_LOGW(TAG, "PROPFIND root %s -> 404; attempting MKCOL", root_url);
             int mk_st = 0;
-            nc_http_simple(session, root_url, HTTP_METHOD_MKCOL, &mk_st);
+            nc_http_simple(session, root_url, HTTP_METHOD_MKCOL, NULL, &mk_st);
+            new_collection = mk_st == 201;
             ESP_LOGW(TAG, "MKCOL root %s -> HTTP %d", root_url, mk_st);
             err = nc_propfind_etag(session, root_url,
                                    live_root_etag, sizeof(live_root_etag), &status);
@@ -2103,7 +2262,7 @@ static void nc_worker_task(void *arg)
             .dirs = nc_alloc(256 * NC_DIR_CACHE_MAX),
         };
         if (ctx.dirs) {
-            cache_load(&ctx, root_url);
+            if (!new_collection) cache_load(&ctx, root_url);
             const char *sl = strrchr(rel, '/');
             if (sl && sl > rel) {
                 char rdir[256];
@@ -2114,22 +2273,19 @@ static void nc_worker_task(void *arg)
                 ensure_remote_dir(&nc, &ctx, rdir);
             }
             int http = 0;
-            char new_etag[64] = {0};
-            if (nc_upload_file_to_rel(session, &hctx, &nc, job->path, rel,
-                                      new_etag, sizeof(new_etag), &http) == ESP_OK) {
-                struct stat st;
-                if (stat(job->path, &st) == 0) {
-                    cache_update(&ctx, rel, (uint32_t)st.st_size, (int64_t)st.st_mtime, new_etag, true, true);
-                    int pst = 0;
-                    char post_etag[64] = {0};
-                    if (nc_propfind_etag(session, root_url, post_etag, sizeof(post_etag), &pst) == ESP_OK &&
-                        pst >= 200 && pst < 300 && post_etag[0]) {
-                        snprintf(ctx.root_etag, sizeof(ctx.root_etag), "%s", post_etag);
-                    }
-                    cache_save(&ctx, root_url);
+            struct stat st;
+            nc_cache_entry_t *prior = cache_find(&ctx, rel);
+            if (!ctx.local_io_err && stat(job->path, &st) == 0 &&
+                upload_checked(&ctx, &nc, job->path, rel, &st, prior ? prior->etag : NULL, &http)) {
+                int pst = 0;
+                char post_etag[64] = {0};
+                if (nc_propfind_etag(session, root_url, post_etag, sizeof(post_etag), &pst) == ESP_OK &&
+                    pst >= 200 && pst < 300 && post_etag[0]) {
+                    snprintf(ctx.root_etag, sizeof(ctx.root_etag), "%s", post_etag);
                 }
+                cache_save(&ctx, root_url);
                 s_err_streak = 0;
-                nc_set_status(G3K_NC_SYNCED, "Uploaded");
+                nc_set_status(G3K_NC_SYNCED, ctx.conflicts ? "Kept both copies" : "Uploaded");
             } else {
                 char msg[64];
                 snprintf(msg, sizeof(msg), "Upload failed (%d)", http);
@@ -2154,13 +2310,14 @@ static void nc_worker_task(void *arg)
             goto done;
         }
         extract_decoded_url_path(root_url, ctx.root_dec_path, sizeof(ctx.root_dec_path));
-        bool dest_matched = cache_load(&ctx, root_url);
+        /* A newly created empty collection cannot confirm deletion of old files. */
+        bool dest_matched = !new_collection && cache_load(&ctx, root_url);
 
         int downloaded = 0, uploaded = 0, deleted_remote = 0, deleted_local = 0;
-        int skipped = 0, failed = 0, last_http = 0;
+        int skipped = 0, failed = ctx.local_io_err ? 1 : 0, last_http = 0;
 
-        /* Pass A: Pull new/newer remote files & propagate local deletions to server */
-        if (need_remote_walk) {
+        /* Pass A: Pull changes and stage remote deletions. */
+        if (!failed && need_remote_walk) {
             sync_remote_dir_recursive(&nc, &ctx, "", 0,
                                       &downloaded, &deleted_remote, &skipped, &failed, &last_http);
         }
@@ -2168,13 +2325,19 @@ static void nc_worker_task(void *arg)
         /* Only allow remote-delete -> local-delete when the full remote listing succeeded cleanly */
         bool remote_walk_complete = (need_remote_walk && failed == 0 && !ctx.remote_incomplete);
 
-        /* Pass B: Propagate remote deletions locally & push new/modified local files */
-        if (need_local_walk || need_remote_walk) {
+        /* Pass B: Stage local deletions and push new or modified files. */
+        if (!failed && !ctx.remote_incomplete && (need_local_walk || need_remote_walk)) {
             sync_local_dir_recursive(&nc, &ctx, G3K_DIR_ROOT, "", remote_walk_complete, 0,
                                      &uploaded, &deleted_local, &skipped, &failed, &last_http);
         }
 
-        size_t pruned = (!ctx.local_io_err && (need_local_walk || need_remote_walk))
+        if (remote_walk_complete && !failed && !ctx.local_io_err &&
+            !commit_deletions(&ctx, &nc, &deleted_local, &deleted_remote, &last_http)) {
+            failed++;
+        }
+        /* Unseen entries can represent pending deletes. A local-only pass,
+         * transport failure or partial inventory never proves disappearance. */
+        size_t pruned = remote_walk_complete && !failed && !ctx.local_io_err
                         ? cache_prune_unseen(&ctx) : 0;
 
         /* Pass C: Refresh saved root_etag after our own remote writes/deletes to prevent echo loops */
@@ -2192,7 +2355,7 @@ static void nc_worker_task(void *arg)
         }
 
         if (!ctx.local_io_err &&
-            (downloaded > 0 || uploaded > 0 || deleted_remote > 0 || deleted_local > 0 ||
+            (ctx.conflicts || downloaded > 0 || uploaded > 0 || deleted_remote > 0 || deleted_local > 0 ||
              pruned > 0 || force || !dest_matched || (failed == 0 && ctx.root_etag[0]))) {
             cache_save(&ctx, root_url);
         }
@@ -2203,7 +2366,9 @@ static void nc_worker_task(void *arg)
         int total_del = deleted_remote + deleted_local;
         if (failed == 0) {
             s_err_streak = 0;
-            if (downloaded > 0 && uploaded > 0) {
+            if (ctx.conflicts) {
+                snprintf(msg, sizeof(msg), "Kept both copies (%u conflicts)", ctx.conflicts);
+            } else if (downloaded > 0 && uploaded > 0) {
                 snprintf(msg, sizeof(msg), "Pulled %d, sent %d", downloaded, uploaded);
             } else if (downloaded > 0 && total_del > 0) {
                 snprintf(msg, sizeof(msg), "Pulled %d, del %d", downloaded, total_del);
@@ -2261,10 +2426,12 @@ static esp_err_t spawn_job(int mode, const char *path)
     job->used_caps = true;
     if (path) snprintf(job->path, sizeof(job->path), "%s", path);
     s_busy = true;
-    if (xTaskCreatePinnedToCoreWithCaps(nc_worker_task, "g3k_nc", 12288, job, 3, NULL, 1,
+    /* The deepest supported DAV walk retains nine recursive frames during TLS I/O. */
+    const size_t stack_bytes = 20 * 1024;
+    if (xTaskCreatePinnedToCoreWithCaps(nc_worker_task, "g3k_nc", stack_bytes, job, 3, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
         job->used_caps = false;
-        if (xTaskCreate(nc_worker_task, "g3k_nc", 12288, job, 3, NULL) != pdTRUE) {
+        if (xTaskCreate(nc_worker_task, "g3k_nc", stack_bytes, job, 3, NULL) != pdTRUE) {
             free(job);
             s_busy = false;
             return ESP_ERR_NO_MEM;

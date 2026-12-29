@@ -301,11 +301,16 @@ static void adjust_tz(int delta)
 
 static void cycle_theme(void)
 {
-    g3k_theme_id_t next = (g3k_theme_get() == G3K_THEME_GRAY) ? G3K_THEME_AQUA : G3K_THEME_GRAY;
     g3k_state_lock();
+    g3k_theme_id_t next = g3k_state_get()->settings.theme == G3K_THEME_GRAY ? G3K_THEME_AQUA : G3K_THEME_GRAY;
     g3k_state_get()->settings.theme = (uint8_t)next;
     g3k_state_unlock();
     g3k_state_save_settings();
+    if (ui_shell_current_app() == G3K_APP_MARKDOWN) {
+        ui_shell_toast("Appearance will update when the editor closes");
+        render_panel();
+        return;
+    }
     g3k_theme_set(next);
     ui_shell_refresh_theme();
 }
@@ -318,6 +323,11 @@ static void cycle_font_size(void)
     g3k_state_get()->settings.font_delta = next;
     g3k_state_unlock();
     g3k_state_save_settings();
+    if (ui_shell_current_app() == G3K_APP_MARKDOWN) {
+        ui_shell_toast("Appearance will update when the editor closes");
+        render_panel();
+        return;
+    }
     g3k_fonts_set_delta(next);
     g3k_theme_set(g3k_theme_get());
     ui_shell_refresh_fonts();
@@ -1211,6 +1221,7 @@ static void render_panel(void)
 
     case SET_TAB_DISPLAY: {
         g3k_state_lock();
+        int      theme = g3k_state_get()->settings.theme;
         int      fdelta = g3k_state_get()->settings.font_delta;
         int      bright = g3k_state_get()->settings.brightness;
         bool     touch_en = g3k_state_get()->settings.touch_enabled;
@@ -1225,7 +1236,7 @@ static void render_panel(void)
         fmt_min_opt(slp_m, slp_s, sizeof(slp_s));
         fmt_min_opt(off_m, off_s, sizeof(off_s));
 
-        make_opt_row(s_body, "Theme",          g3k_theme_get() == G3K_THEME_GRAY ? "Gray" : "Aqua", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_opt_row(s_body, "Theme",          theme == G3K_THEME_GRAY ? "Gray" : "Aqua", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         make_opt_row(s_body, "Font Size",      fdelta >= 12 ? "Large" : "Normal",                   foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_opt_row(s_body, "Brightness",     br,                                                  foc && s_idx == 2, on_row_click, (void *)2, NULL);
         make_opt_row(s_body, "Dim After",      dim_s,                                               foc && s_idx == 3, on_row_click, (void *)3, NULL);

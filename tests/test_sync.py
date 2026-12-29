@@ -52,7 +52,7 @@ enum { HTTP_METHOD_GET, HTTP_METHOD_PROPFIND, HTTP_METHOD_DELETE, HTTP_METHOD_PU
 """ + section("#define NC_URL_MAX", "static volatile bool    s_busy") + r"""
 static const char *body, *listing;
 static char mock_url[1024], match[96], none[96], editor[512], sent[128];
-static int mock_method, response, puts_count, gets, deletes;
+static int mock_method, response, puts_count, gets_count, deletes;
 static bool partial, io_error, fail_list, fail_get, fail_put, collision, out_of_memory;
 static nc_http_ctx_t headers;
 
@@ -69,7 +69,7 @@ static int esp_http_client_open(void *c, int bytes) {
         response = fail_list ? 503 : 207;
     } else if (mock_method == HTTP_METHOD_GET) {
         assert(!none[0]);
-        gets++;
+        gets_count++;
         body = "server";
         response = fail_get ? 500 : 200;
         strcpy(headers.last_etag,"\"server\"");
@@ -162,7 +162,7 @@ static void scenario(int id) {
     snprintf(dir,sizeof dir,"test%d",id);
     assert(!mkdir(dir,0700) && !chdir(dir));
     listing=BASE;
-    gets=puts_count=deletes=0;
+    gets_count=puts_count=deletes=0;
     fail_list=fail_get=fail_put=io_error=partial=collision=out_of_memory=false;
     editor[0]=0;
     write_local("note.md","local");
@@ -184,7 +184,7 @@ int main(void) {
     assert(!strong_etag("W/\"rev\"") && !strong_etag("old") && strong_etag("\"rev\""));
     assert(!set_write_condition(NULL,"W/\"rev\""));
     scenario(0);
-    assert(!run() && !deletes && !gets && !puts_count);
+    assert(!run() && !deletes && !gets_count && !puts_count);
     const char *invalid[]={
         START SELF FILE_XML("v1"),
         START "<d:response><d:href>/dav/</d:href><d:status>HTTP/1.1 507 Error</d:status></d:response>" END,
@@ -194,7 +194,7 @@ int main(void) {
     };
     for (size_t i=0;i<sizeof invalid/sizeof *invalid;i++) {
         listing=invalid[i];
-        assert(run() && !deletes && !gets && !puts_count);
+        assert(run() && !deletes && !gets_count && !puts_count);
         check_local("note.md","local");
     }
     listing=BASE;
@@ -206,7 +206,7 @@ int main(void) {
     scenario(1);
     assert(!unlink("note.md"));
     fail_list=true; assert(run() && !deletes);
-    fail_list=false; assert(!run() && deletes==1 && !gets);
+    fail_list=false; assert(!run() && deletes==1 && !gets_count);
     scenario(2);
     listing=START SELF END;
     assert(!run() && access("note.md",F_OK));
@@ -214,7 +214,7 @@ int main(void) {
     assert(!unlink("note.md"));
     collision=true; assert(run() && deletes==1);
     listing=START SELF FILE_XML("v2") END;
-    assert(!run() && deletes==1 && gets==1);
+    assert(!run() && deletes==1 && gets_count==1);
     check_local("note.md","server");
     puts("Confirmed deletes, conditional delete conflict and retry after 503 passed");
     scenario(4);
@@ -232,7 +232,7 @@ int main(void) {
     strcpy(editor,"./note.md");
     write_local("note.md","edited");
     collision=true;
-    assert(!run() && gets==1 && puts_count==2);
+    assert(!run() && gets_count==1 && puts_count==2);
     check_conflict();
     scenario(6);
     strcpy(editor,"./note.md");

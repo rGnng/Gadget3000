@@ -1,13 +1,19 @@
 # MPD Tab5
 
-A Music Player Daemon controller for the M5Stack Tab5 (ESP32-P4 / C6), based on
-[rGnng/iap2tab5](https://github.com/rGnng/iap2tab5) at
-`76c99718d4ed5afa7ff3a3cb9f5cfb4db12dcd91`.
+A Music Player Daemon controller for the M5Stack Tab5 (ESP32-P4 / C6).
 
-It keeps the original LVGL touch interface, Gray/Aqua/Windows 95 themes, album,
+It features an LVGL touch interface with Gray/Aqua/Windows 95 themes, album,
 artist, song and playlist browsers, Up Next, USB input, Ulanzi Bluetooth knob,
 screen/power settings, Wi-Fi configuration, web diagnostics and OTA. Playback
 runs on **your MPD server's audio output**. The Tab5 is a remote control.
+
+## Previews
+
+| Gray Theme | Aqua Theme |
+| :---: | :---: |
+| ![Gray theme contact sheet](docs/previews/ui-gray.png) | ![Aqua theme contact sheet](docs/previews/ui-aqua.png) |
+
+![Navigation and focus diagram](docs/previews/ui-focus.png)
 
 The optional [ColoPlay navigation extension](docs/coloplay-ble.md#navigation-feedback-and-direct-control-scene)
 returns the current view and focused item over BLE, alongside existing playback
@@ -363,8 +369,6 @@ Name/Year/Date Added sorts support both directions. Playback follows each
 view's displayed order, and queue jumps use stable MPD entry IDs. Search and
 general playlist editing are not implemented; starring and unstarring through
 Stared are supported.
-
-Upstream base: `rGnng/iap2tab5@76c99718d4ed5afa7ff3a3cb9f5cfb4db12dcd91`.
 
 For a read-only hardware view snapshot, use
 `/api/library?view=albums&offset=0&limit=128`. Other views are `artists`, `songs`,

@@ -51,6 +51,7 @@ static uint32_t queue_current_id;
 static uint32_t queue_epoch=1;
 static uint8_t hold_bit;
 static TaskHandle_t worker;
+static TaskHandle_t s_art_worker;
 static volatile bool s_stop_req;
 static SemaphoreHandle_t s_worker_done;
 static SemaphoreHandle_t s_art_done;
@@ -451,6 +452,7 @@ static bool song_finish(song_parser_t *p) {
     p->count++; return true;
 }
 static bool song_field(const char *key,const char *value,void *ctx) {
+    if(s_stop_req) return false;
     song_parser_t *p=ctx;
     if(!strcmp(key,"file")) {
         if(!song_finish(p)) return false;
@@ -1221,10 +1223,18 @@ void mpd_client_stop(void) {
         xQueueSend(art_jobs,&sentinel,pdMS_TO_TICKS(50));
     }
     if(worker && s_worker_done) {
-        xSemaphoreTake(s_worker_done,pdMS_TO_TICKS(5000));
+        if(xSemaphoreTake(s_worker_done,pdMS_TO_TICKS(5000)) != pdTRUE && worker) {
+            vTaskDelete(worker);
+            worker = NULL;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
     }
     if(s_art_done && art_jobs) {
-        xSemaphoreTake(s_art_done,pdMS_TO_TICKS(5000));
+        if(xSemaphoreTake(s_art_done,pdMS_TO_TICKS(5000)) != pdTRUE && s_art_worker) {
+            vTaskDelete(s_art_worker);
+            s_art_worker = NULL;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
     }
     if(art_jobs) { vQueueDelete(art_jobs); art_jobs=NULL; }
     if(art_results) { vQueueDelete(art_results); art_results=NULL; }

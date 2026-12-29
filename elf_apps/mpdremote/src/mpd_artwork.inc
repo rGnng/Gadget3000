@@ -197,6 +197,7 @@ static void artwork_task(void *unused)
         if(result.result==1) ESP_LOGI(TAG,"cached album artwork %016llX",(unsigned long long)job->album);
         if(!s_stop_req) xQueueSend(art_results,&result,pdMS_TO_TICKS(100));
     }
+    s_art_worker = NULL;
     if(s_art_done) xSemaphoreGive(s_art_done);
     vTaskDelete(NULL);
 }
@@ -281,5 +282,5 @@ static bool artwork_start(void)
     art_worker_job=malloc(sizeof(*art_worker_job));
     art_worker_pixels=heap_caps_malloc(ART_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     return art_albums && art_jobs && art_results && art_worker_job && art_worker_pixels &&
-        xTaskCreateWithCaps(artwork_task,"mpd-art",24576,NULL,2,NULL,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS;
+        xTaskCreateWithCaps(artwork_task,"mpd-art",24576,NULL,2,&s_art_worker,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS;
 }

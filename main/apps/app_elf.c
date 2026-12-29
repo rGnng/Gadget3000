@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "bsp/esp-bsp.h"
@@ -189,8 +190,8 @@ static const struct esp_elfsym g_g3k_elf_syms[] = {
 
     /* FreeRTOS & ESP-IDF core */
     ESP_ELFSYM_EXPORT(vTaskDelay),
-    ESP_ELFSYM_EXPORT(xTaskCreatePinnedToCore),
-    ESP_ELFSYM_EXPORT(vTaskDelete),
+    { "xTaskCreatePinnedToCore", (void *)&g3k_elf_wrap_xTaskCreatePinnedToCore },
+    { "vTaskDelete", (void *)&g3k_elf_wrap_vTaskDelete },
     ESP_ELFSYM_EXPORT(xTaskGetCurrentTaskHandle),
     ESP_ELFSYM_EXPORT(xTaskGenericNotify),
     ESP_ELFSYM_EXPORT(ulTaskGenericNotifyTake),
@@ -261,6 +262,464 @@ static lv_obj_t         *s_freeze_img    = NULL;
 static g3k_elf_pcm_cb_t  s_saved_pcm_cb  = NULL;
 static void             *s_saved_pcm_ctx = NULL;
 static char              s_elf_path[256];
+
+/* ==================== ELF RESOURCE TRACKER (#41) ==================== */
+#define ELF_MAX_TIMERS     48
+#define ELF_MAX_ANIMS      32
+#define ELF_MAX_DISP_CBS   16
+#define ELF_MAX_INDEV_CBS  16
+#define ELF_MAX_TOP_OBJS   16
+#define ELF_MAX_TASKS      24
+
+typedef struct {
+    void               *var;
+    lv_anim_exec_xcb_t  exec_cb;
+} elf_anim_rec_t;
+
+typedef struct {
+    lv_display_t  *disp;
+    lv_event_cb_t  cb;
+    void          *ud;
+} elf_disp_cb_rec_t;
+
+typedef struct {
+    lv_indev_t    *indev;
+    lv_event_cb_t  cb;
+    void          *ud;
+} elf_indev_cb_rec_t;
+
+typedef struct {
+    TaskHandle_t handle;
+    bool         with_caps;
+} elf_task_rec_t;
+
+typedef struct {
+    lv_async_cb_t cb;
+    void         *user_data;
+    uint32_t      gen;
+} elf_async_wrap_t;
+
+static SemaphoreHandle_t  s_res_mtx = NULL;
+static volatile uint32_t  s_elf_gen = 1;
+static lv_timer_t        *s_elf_timers[ELF_MAX_TIMERS];
+static int                s_elf_timer_cnt = 0;
+static elf_anim_rec_t     s_elf_anims[ELF_MAX_ANIMS];
+static int                s_elf_anim_cnt = 0;
+static elf_disp_cb_rec_t  s_elf_disp_cbs[ELF_MAX_DISP_CBS];
+static int                s_elf_disp_cb_cnt = 0;
+static elf_indev_cb_rec_t s_elf_indev_cbs[ELF_MAX_INDEV_CBS];
+static int                s_elf_indev_cb_cnt = 0;
+static lv_obj_t          *s_elf_top_objs[ELF_MAX_TOP_OBJS];
+static int                s_elf_top_obj_cnt = 0;
+static elf_task_rec_t     s_elf_tasks[ELF_MAX_TASKS];
+static int                s_elf_task_cnt = 0;
+
+static void elf_res_ensure_mtx(void)
+{
+    if (!s_res_mtx) s_res_mtx = xSemaphoreCreateMutex();
+}
+
+static void elf_res_reset(void)
+{
+    elf_res_ensure_mtx();
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    s_elf_gen++;
+    s_elf_timer_cnt    = 0;
+    s_elf_anim_cnt     = 0;
+    s_elf_disp_cb_cnt  = 0;
+    s_elf_indev_cb_cnt = 0;
+    s_elf_top_obj_cnt  = 0;
+    s_elf_task_cnt     = 0;
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+}
+
+lv_timer_t *g3k_elf_wrap_lv_timer_create(lv_timer_cb_t timer_xcb, uint32_t period, void *user_data)
+{
+    lv_timer_t *t = lv_timer_create(timer_xcb, period, user_data);
+    if (t) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_timer_cnt < ELF_MAX_TIMERS) s_elf_timers[s_elf_timer_cnt++] = t;
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+    return t;
+}
+
+void g3k_elf_wrap_lv_timer_delete(lv_timer_t *timer)
+{
+    if (timer) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        for (int i = 0; i < s_elf_timer_cnt; i++) {
+            if (s_elf_timers[i] == timer) {
+                s_elf_timers[i] = s_elf_timers[--s_elf_timer_cnt];
+                break;
+            }
+        }
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+    lv_timer_delete(timer);
+}
+
+static void elf_lv_async_trampoline(void *arg)
+{
+    elf_async_wrap_t *w = (elf_async_wrap_t *)arg;
+    if (!w) return;
+    lv_async_cb_t cb = w->cb;
+    void         *ud = w->user_data;
+    uint32_t     gen = w->gen;
+    free(w);
+    if (gen == s_elf_gen && cb) {
+        cb(ud);
+    }
+}
+
+lv_result_t g3k_elf_wrap_lv_async_call(lv_async_cb_t async_xcb, void *user_data)
+{
+    if (!async_xcb) return LV_RESULT_INVALID;
+    elf_async_wrap_t *w = (elf_async_wrap_t *)malloc(sizeof(elf_async_wrap_t));
+    if (!w) return LV_RESULT_INVALID;
+    w->cb        = async_xcb;
+    w->user_data = user_data;
+    w->gen       = s_elf_gen;
+    lv_result_t r = lv_async_call(elf_lv_async_trampoline, w);
+    if (r != LV_RESULT_OK) free(w);
+    return r;
+}
+
+lv_anim_t *g3k_elf_wrap_lv_anim_start(const lv_anim_t *a)
+{
+    lv_anim_t *res = lv_anim_start(a);
+    if (res && a && a->exec_cb) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        bool exists = false;
+        for (int i = 0; i < s_elf_anim_cnt; i++) {
+            if (s_elf_anims[i].var == a->var && s_elf_anims[i].exec_cb == a->exec_cb) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && s_elf_anim_cnt < ELF_MAX_ANIMS) {
+            s_elf_anims[s_elf_anim_cnt].var     = a->var;
+            s_elf_anims[s_elf_anim_cnt].exec_cb = a->exec_cb;
+            s_elf_anim_cnt++;
+        }
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+    return res;
+}
+
+bool g3k_elf_wrap_lv_anim_delete(void *var, lv_anim_exec_xcb_t exec_cb)
+{
+    elf_res_ensure_mtx();
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_elf_anim_cnt; ) {
+        bool match_var = (var == NULL || s_elf_anims[i].var == var);
+        bool match_cb  = (exec_cb == NULL || s_elf_anims[i].exec_cb == exec_cb);
+        if (match_var && match_cb) {
+            s_elf_anims[i] = s_elf_anims[--s_elf_anim_cnt];
+        } else {
+            i++;
+        }
+    }
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    return lv_anim_delete(var, exec_cb);
+}
+
+void g3k_elf_wrap_lv_display_add_event_cb(lv_display_t *disp, lv_event_cb_t event_cb,
+                                          lv_event_code_t filter, void *user_data)
+{
+    lv_display_add_event_cb(disp, event_cb, filter, user_data);
+    if (disp && event_cb) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_disp_cb_cnt < ELF_MAX_DISP_CBS) {
+            s_elf_disp_cbs[s_elf_disp_cb_cnt].disp = disp;
+            s_elf_disp_cbs[s_elf_disp_cb_cnt].cb   = event_cb;
+            s_elf_disp_cbs[s_elf_disp_cb_cnt].ud   = user_data;
+            s_elf_disp_cb_cnt++;
+        }
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+}
+
+uint32_t g3k_elf_wrap_lv_display_remove_event_cb_with_user_data(lv_display_t *disp,
+                                                                lv_event_cb_t event_cb,
+                                                                void *user_data)
+{
+    elf_res_ensure_mtx();
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_elf_disp_cb_cnt; ) {
+        if (s_elf_disp_cbs[i].disp == disp &&
+            s_elf_disp_cbs[i].cb == event_cb &&
+            s_elf_disp_cbs[i].ud == user_data) {
+            s_elf_disp_cbs[i] = s_elf_disp_cbs[--s_elf_disp_cb_cnt];
+        } else {
+            i++;
+        }
+    }
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    return lv_display_remove_event_cb_with_user_data(disp, event_cb, user_data);
+}
+
+void g3k_elf_wrap_lv_indev_add_event_cb(lv_indev_t *indev, lv_event_cb_t event_cb,
+                                        lv_event_code_t filter, void *user_data)
+{
+    lv_indev_add_event_cb(indev, event_cb, filter, user_data);
+    if (indev && event_cb) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_indev_cb_cnt < ELF_MAX_INDEV_CBS) {
+            s_elf_indev_cbs[s_elf_indev_cb_cnt].indev = indev;
+            s_elf_indev_cbs[s_elf_indev_cb_cnt].cb    = event_cb;
+            s_elf_indev_cbs[s_elf_indev_cb_cnt].ud    = user_data;
+            s_elf_indev_cb_cnt++;
+        }
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+}
+
+uint32_t g3k_elf_wrap_lv_indev_remove_event_cb_with_user_data(lv_indev_t *indev,
+                                                              lv_event_cb_t event_cb,
+                                                              void *user_data)
+{
+    elf_res_ensure_mtx();
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_elf_indev_cb_cnt; ) {
+        if (s_elf_indev_cbs[i].indev == indev &&
+            s_elf_indev_cbs[i].cb == event_cb &&
+            s_elf_indev_cbs[i].ud == user_data) {
+            s_elf_indev_cbs[i] = s_elf_indev_cbs[--s_elf_indev_cb_cnt];
+        } else {
+            i++;
+        }
+    }
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    return lv_indev_remove_event_cb_with_user_data(indev, event_cb, user_data);
+}
+
+lv_obj_t *g3k_elf_wrap_lv_obj_create(lv_obj_t *parent)
+{
+    lv_obj_t *obj = lv_obj_create(parent);
+    if (obj && parent == lv_layer_top()) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_top_obj_cnt < ELF_MAX_TOP_OBJS) s_elf_top_objs[s_elf_top_obj_cnt++] = obj;
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+    return obj;
+}
+
+void g3k_elf_wrap_lv_obj_delete(lv_obj_t *obj)
+{
+    if (obj) {
+        elf_res_ensure_mtx();
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        for (int i = 0; i < s_elf_top_obj_cnt; i++) {
+            if (s_elf_top_objs[i] == obj) {
+                s_elf_top_objs[i] = s_elf_top_objs[--s_elf_top_obj_cnt];
+                break;
+            }
+        }
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    }
+    lv_obj_delete(obj);
+}
+
+BaseType_t g3k_elf_wrap_xTaskCreatePinnedToCore(TaskFunction_t pvTaskCode,
+                                                const char *const pcName,
+                                                const configSTACK_DEPTH_TYPE usStackDepth,
+                                                void *const pvParameters,
+                                                UBaseType_t uxPriority,
+                                                TaskHandle_t *const pvCreatedTask,
+                                                const BaseType_t xCoreID)
+{
+    elf_res_ensure_mtx();
+    TaskHandle_t hdl = NULL;
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    BaseType_t rc = xTaskCreatePinnedToCore(pvTaskCode, pcName, usStackDepth, pvParameters,
+                                            uxPriority, &hdl, xCoreID);
+    if (rc == pdPASS && hdl) {
+        if (pvCreatedTask) *pvCreatedTask = hdl;
+        if (s_elf_task_cnt < ELF_MAX_TASKS) {
+            s_elf_tasks[s_elf_task_cnt].handle    = hdl;
+            s_elf_tasks[s_elf_task_cnt].with_caps = false;
+            s_elf_task_cnt++;
+        }
+    }
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    return rc;
+}
+
+BaseType_t g3k_elf_wrap_xTaskCreatePinnedToCoreWithCaps(TaskFunction_t pvTaskCode,
+                                                        const char *const pcName,
+                                                        const configSTACK_DEPTH_TYPE usStackDepth,
+                                                        void *const pvParameters,
+                                                        UBaseType_t uxPriority,
+                                                        TaskHandle_t *const pvCreatedTask,
+                                                        const BaseType_t xCoreID,
+                                                        UBaseType_t uxMemoryCaps)
+{
+    elf_res_ensure_mtx();
+    TaskHandle_t hdl = NULL;
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    BaseType_t rc = xTaskCreatePinnedToCoreWithCaps(pvTaskCode, pcName, usStackDepth, pvParameters,
+                                                    uxPriority, &hdl, xCoreID, uxMemoryCaps);
+    if (rc == pdPASS && hdl) {
+        if (pvCreatedTask) *pvCreatedTask = hdl;
+        if (s_elf_task_cnt < ELF_MAX_TASKS) {
+            s_elf_tasks[s_elf_task_cnt].handle    = hdl;
+            s_elf_tasks[s_elf_task_cnt].with_caps = true;
+            s_elf_task_cnt++;
+        }
+    }
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    return rc;
+}
+
+void g3k_elf_wrap_vTaskDelete(TaskHandle_t xTaskToDelete)
+{
+    TaskHandle_t target = xTaskToDelete ? xTaskToDelete : xTaskGetCurrentTaskHandle();
+    bool with_caps = false;
+    elf_res_ensure_mtx();
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_elf_task_cnt; i++) {
+        if (s_elf_tasks[i].handle == target) {
+            with_caps = s_elf_tasks[i].with_caps;
+            s_elf_tasks[i] = s_elf_tasks[--s_elf_task_cnt];
+            break;
+        }
+    }
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+    if (with_caps) vTaskDeleteWithCaps(xTaskToDelete);
+    else           vTaskDelete(xTaskToDelete);
+}
+
+static void elf_reap_tracked_tasks(void)
+{
+    elf_res_ensure_mtx();
+    /* Give cooperative ELF worker tasks up to 500ms to finish exiting naturally */
+    for (int waited = 0; waited < 50; waited++) {
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        int rem = s_elf_task_cnt;
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (rem == 0) return;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    /* Force-delete any surviving worker task BEFORE esp_elf_deinit() unmaps ELF code */
+    bool deleted_any = false;
+    while (1) {
+        elf_task_rec_t rec = {0};
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_task_cnt > 0) rec = s_elf_tasks[--s_elf_task_cnt];
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (!rec.handle) break;
+        if (rec.handle == xTaskGetCurrentTaskHandle()) continue;
+        ESP_LOGW(TAG, "Force-deleting leaked ELF worker task %p (caps=%d)",
+                 rec.handle, (int)rec.with_caps);
+        if (rec.with_caps) vTaskDeleteWithCaps(rec.handle);
+        else               vTaskDelete(rec.handle);
+        deleted_any = true;
+    }
+    if (deleted_any) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static void elf_cleanup_lvgl_resources(void)
+{
+    /* Acquire LVGL lock unconditionally (no deadlock because ui_shell defers ELF destroy).
+     * Guarantees no ELF LVGL timer, animation, async call, or display/indev callback can
+     * execute after esp_elf_deinit() unmaps ELF .text! */
+    bsp_display_lock(portMAX_DELAY);
+
+    /* 1. Invalidate all queued elf_lv_async_call callbacks */
+    elf_res_ensure_mtx();
+    if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    s_elf_gen++;
+    if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+
+    /* 2. Delete surviving ELF LVGL timers */
+    while (1) {
+        lv_timer_t *t = NULL;
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_timer_cnt > 0) t = s_elf_timers[--s_elf_timer_cnt];
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (!t) break;
+        ESP_LOGW(TAG, "Deleting leaked ELF lv_timer %p", t);
+        lv_timer_delete(t);
+    }
+
+    /* 3. Delete surviving ELF LVGL animations */
+    while (1) {
+        elf_anim_rec_t rec = {0};
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_anim_cnt > 0) rec = s_elf_anims[--s_elf_anim_cnt];
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (!rec.exec_cb) break;
+        lv_anim_delete(rec.var, rec.exec_cb);
+    }
+
+    /* 4. Remove surviving ELF display & indev event callbacks */
+    while (1) {
+        elf_disp_cb_rec_t rec = {0};
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_disp_cb_cnt > 0) rec = s_elf_disp_cbs[--s_elf_disp_cb_cnt];
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (!rec.disp) break;
+        ESP_LOGW(TAG, "Removing leaked ELF display event cb %p", rec.cb);
+        lv_display_remove_event_cb_with_user_data(rec.disp, rec.cb, rec.ud);
+    }
+    while (1) {
+        elf_indev_cb_rec_t rec = {0};
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_indev_cb_cnt > 0) rec = s_elf_indev_cbs[--s_elf_indev_cb_cnt];
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (!rec.indev) break;
+        ESP_LOGW(TAG, "Removing leaked ELF indev event cb %p", rec.cb);
+        lv_indev_remove_event_cb_with_user_data(rec.indev, rec.cb, rec.ud);
+    }
+
+    /* 5. Delete surviving ELF objects attached to lv_layer_top() */
+    while (1) {
+        lv_obj_t *obj = NULL;
+        if (s_res_mtx) xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+        if (s_elf_top_obj_cnt > 0) obj = s_elf_top_objs[--s_elf_top_obj_cnt];
+        if (s_res_mtx) xSemaphoreGive(s_res_mtx);
+        if (!obj) break;
+        if (lv_obj_is_valid(obj)) {
+            ESP_LOGW(TAG, "Deleting leaked ELF top-layer obj %p", obj);
+            lv_obj_delete(obj);
+        }
+    }
+
+    /* 6. Leave LVGL-hosted ELF screen if app forgot or failed mid-init */
+    if (s_lvgl_hosted) {
+        if (s_host_screen && lv_obj_is_valid(s_host_screen)) {
+            lv_screen_load(s_host_screen);
+        }
+        if (s_elf_screen && lv_obj_is_valid(s_elf_screen)) {
+            lv_obj_delete(s_elf_screen);
+        }
+        s_elf_screen  = NULL;
+        s_host_screen = NULL;
+        s_lvgl_hosted = false;
+        g3k_state_lock();
+        bool te = g3k_state_get()->settings.touch_enabled;
+        g3k_state_unlock();
+        ui_shell_apply_touch_enabled(te);
+    }
+
+    /* 7. Restore LVGL exclusive pause if still set */
+    if (s_lvgl_paused) {
+        s_lvgl_paused = false;
+        ui_shell_set_elf_exclusive(false);
+    }
+
+    bsp_display_unlock();
+}
 
 /* Live keyboard state captured via hal_input_set_raw_hid */
 static portMUX_TYPE  s_kbd_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -910,6 +1369,8 @@ static void elf_runner_task(void *arg)
     (void)arg;
     char err_msg[300] = {0};
     bool ok_ran = false;
+    s_elf_atexit_cnt = 0;
+    elf_res_reset();
 
     if (!s_syms_registered) {
         int rc1 = esp_elf_register_symbol(g_g3k_elf_syms);
@@ -976,20 +1437,20 @@ static void elf_runner_task(void *arg)
     ESP_LOGI(TAG, "ELF relocated at 0x%08lx; launching entry point...",
              (unsigned long)esp_elf_runtime_base(&elf));
 
-    s_elf_atexit_cnt = 0;
     char *argv_arr[2] = { s_elf_path, NULL };
     int ret = esp_elf_request(&elf, 0, 1, argv_arr);
     ESP_LOGI(TAG, "ELF exited (ret=%d)", ret);
     ok_ran = true;
 
-    /* Run isolated ELF atexit handlers and unregister host callbacks BEFORE unloading ELF! */
+    /* Run isolated ELF atexit handlers and scrub ALL host callbacks, LVGL resources,
+     * and worker tasks BEFORE esp_elf_deinit() unmaps ELF executable memory (#41). */
     s_saved_pcm_cb  = NULL;
     s_saved_pcm_ctx = NULL;
     hal_audio_set_pcm_cb(NULL, NULL);
     g3k_cfg_unregister();
     elf_atexit_run_all();
-    if (s_lvgl_hosted) api_lvgl_leave();
-    if (s_active) api_pause_lvgl(false);
+    elf_reap_tracked_tasks();
+    elf_cleanup_lvgl_resources();
     esp_elf_deinit(&elf);
 
 done:
@@ -997,8 +1458,10 @@ done:
     s_saved_pcm_ctx = NULL;
     hal_audio_set_pcm_cb(NULL, NULL);
     g3k_cfg_unregister();
-    if (s_lvgl_hosted) api_lvgl_leave();
-    if (s_active) api_pause_lvgl(false);
+    if (!ok_ran) {
+        elf_reap_tracked_tasks();
+        elf_cleanup_lvgl_resources();
+    }
 
     if (!ok_ran && err_msg[0]) {
         ESP_LOGE(TAG, "%s", err_msg);
@@ -1008,16 +1471,11 @@ done:
     s_elf_task = NULL;
     if (s_done_sem) xSemaphoreGive(s_done_sem);
 
-    /* If app exited normally (not destroyed by shell), return cleanly to Launcher */
-    if (ok_ran && s_active) {
-        if (bsp_display_lock(300)) {
-            if (s_active) {
-                ui_shell_open_app(G3K_APP_LAUNCHER);
-            }
-            bsp_display_unlock();
-        }
-    }
-    vTaskDelete(NULL);
+    /* Notify shell so it returns to Launcher (or executes any deferred app switch) */
+    ui_shell_on_elf_exited(ok_ran);
+
+    /* Free the 64 KiB PSRAM stack allocated by xTaskCreatePinnedToCoreWithCaps (#40) */
+    vTaskDeleteWithCaps(NULL);
 }
 
 /* ==================== APP LIFECYCLE ==================== */
@@ -1094,6 +1552,24 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path)
 bool app_elf_is_running(void)
 {
     return s_active;
+}
+
+bool app_elf_has_live_task(void)
+{
+    return s_elf_task != NULL;
+}
+
+void app_elf_request_stop(void)
+{
+    if (s_in_sys_menu) {
+        s_in_sys_menu = false;
+        ui_shell_set_ctx_close_cb(NULL, NULL);
+        ui_shell_close_ctx();
+        elf_clear_freeze_bg();
+    }
+    s_exit_req  = true;
+    s_pause_req = false;
+    if (s_resume_sem) xSemaphoreGive(s_resume_sem);
 }
 
 bool app_elf_read_meta(const char *elf_path, g3k_elf_meta_t *out)

@@ -156,6 +156,10 @@ static char s_pending_md_path[256];
 static bool s_pending_has_md = false;
 static bool s_pending_refresh_fonts = false;
 static bool s_pending_refresh_theme = false;
+static bool s_elf_defer_pending     = false;
+static g3k_app_id_t s_elf_defer_app = G3K_APP_LAUNCHER;
+static char s_elf_defer_path[256];
+static bool s_elf_defer_has_md      = false;
 static volatile bool s_elf_exclusive = false;
 
 static const char *app_title(g3k_app_id_t id)
@@ -1469,7 +1473,9 @@ static void nav_async_cb(void *arg)
         int  saved_col  = s_ctx_set_col;
         s_is_refreshing = true;
         apply_shell_styles();
-        open_app_now(s_cur_app, NULL);
+        if (!(s_cur_app == G3K_APP_ELF_APPS && app_elf_has_live_task())) {
+            open_app_now(s_cur_app, NULL);
+        }
         s_is_refreshing = false;
         if (ref_f) {
             /* Safe to destroy old TinyTTF instances now that every widget uses new fonts */
@@ -1483,7 +1489,44 @@ static void nav_async_cb(void *arg)
         return;
     }
 
+    /* Never destroy a running ELF synchronously inside LVGL's lock: its own teardown
+     * needs bsp_display_lock() for ui_deinit()/lvgl_leave(). Signal stop and defer switch. */
+    if (s_cur_app == G3K_APP_ELF_APPS && app_elf_has_live_task()) {
+        s_elf_defer_pending = true;
+        s_elf_defer_app     = target;
+        s_elf_defer_has_md  = has_md;
+        if (has_md) snprintf(s_elf_defer_path, sizeof(s_elf_defer_path), "%s", md_copy);
+        else        s_elf_defer_path[0] = '\0';
+        app_elf_request_stop();
+        return;
+    }
+
     open_app_now(target, has_md ? md_copy : NULL);
+}
+
+static void elf_exited_async_cb(void *arg)
+{
+    bool normal_exit = (arg != NULL);
+    if (s_elf_defer_pending) {
+        s_elf_defer_pending = false;
+        g3k_app_id_t target = s_elf_defer_app;
+        bool has_md         = s_elf_defer_has_md;
+        char path_copy[256] = {0};
+        if (has_md) snprintf(path_copy, sizeof(path_copy), "%s", s_elf_defer_path);
+        s_elf_defer_has_md  = false;
+        s_elf_defer_path[0] = '\0';
+        open_app_now(target, has_md ? path_copy : NULL);
+    } else if (normal_exit && s_cur_app == G3K_APP_ELF_APPS) {
+        open_app_now(G3K_APP_LAUNCHER, NULL);
+    }
+}
+
+void ui_shell_on_elf_exited(bool normal_exit)
+{
+    if (bsp_display_lock(1000)) {
+        lv_async_call(elf_exited_async_cb, normal_exit ? (void *)1 : NULL);
+        bsp_display_unlock();
+    }
 }
 
 void ui_shell_open_app(g3k_app_id_t app_id)

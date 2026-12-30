@@ -52,6 +52,25 @@ typedef struct {
 bool g3k_fonts_create_editor_set(g3k_editor_fonts_t *out, int zoom_delta);
 void g3k_fonts_destroy_editor_set(g3k_editor_fonts_t *set);
 
+/* On-demand Japanese CJK font chain (Inter/JBMono -> NotoSansJP -> NotoSansSC -> Montserrat)
+ * backed by a PSRAM-loaded /sdcard/fonts/NotoSansJP-Subset.ttf buffer (zero Flash overhead). */
+typedef struct {
+    uint8_t   *ttf_buf;
+    size_t     ttf_size;
+    lv_font_t *cjk_sm;
+    lv_font_t *cjk_md;
+    lv_font_t *cjk_lg;
+    lv_font_t *ui_sm;
+    lv_font_t *ui_md;
+    lv_font_t *ui_bold_sm;
+    lv_font_t *ui_xl;
+    lv_font_t *mono_sm;
+} g3k_jp_fonts_t;
+
+/* Takes ownership of ttf_buf (freed on failure or in g3k_fonts_destroy_jp_set). */
+bool g3k_fonts_create_jp_set_from_buf(g3k_jp_fonts_t *out, uint8_t *ttf_buf, size_t ttf_size);
+void g3k_fonts_destroy_jp_set(g3k_jp_fonts_t *set);
+
 #ifdef __cplusplus
 }
 #endif

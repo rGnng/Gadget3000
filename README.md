@@ -14,7 +14,7 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
 - **Media Streaming**: Low-latency MJPEG / JPEG / H.264 stream viewer with PPA acceleration, fullscreen, snapshot, and reorderable streams (`Ctrl+[/]`).
 - **ToDo (Nextcloud Tasks)**: CalDAV (`VTODO`) task manager with selectable task list (auto-selects the 1st list if multiple exist), direct home-screen preview, offline SD cache, and CTag delta sync.
 - **Utility**:
-  - **Dictionary**: Offline multi-dictionary lookup (English, Simplified Chinese, Idioms, Thesaurus, Chinese-Japanese / Japanese-Chinese) from `/sdcard/dict/*.g3kdict` using ROM zlib block decompression. The screen opens before SD loading begins and shows progress for each dictionary. You can type a query while the indexes load or press Esc to clear it and Esc again to leave.
+  - **Dictionary**: Offline multi-dictionary lookup (English, Simplified Chinese, Idioms, Thesaurus, Chinese-Japanese / Japanese-Chinese, English-Japanese / Japanese-English) from `/sdcard/dict/*.g3kdict` using ROM zlib block decompression. The screen opens before SD loading begins and shows progress for each dictionary. You can type a query while the indexes load or press Esc to clear it and Esc again to leave.
   - **Calculator**: Scientific expression evaluator (DEG/RAD, trig/log/factorial, memory, history, HEX/BIN16 preview).
   - **Weather**: Open-Meteo current + 24h hourly + 7-day forecast with city search & local cache.
   - **Calendar**: Gregorian month grid with Nextcloud CalDAV (`VEVENT`) agenda.

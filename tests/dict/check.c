@@ -52,6 +52,16 @@ const g3k_fonts_t *g3k_fonts_get(void)
     f.ui_sm = f.ui_md = f.ui_xl = f.ui_bold_sm = f.mono_sm = f.mono_md = (lv_font_t *)LV_FONT_DEFAULT;
     return &f;
 }
+bool g3k_fonts_create_jp_set_from_buf(g3k_jp_fonts_t *out, uint8_t *buf, size_t sz)
+{
+    (void)out; (void)sz;
+    free(buf);
+    return false;
+}
+void g3k_fonts_destroy_jp_set(g3k_jp_fonts_t *set)
+{
+    (void)set;
+}
 
 static void make_book(void)
 {
@@ -116,6 +126,15 @@ int main(void)
     assert(saw_index && saw_blocks && finishes == 1 && s_dict_n == 1);
     search_debounce_cb(NULL);
     assert(s_hit_n == 1 && !strcmp(lv_label_get_text(s_hero_title), "Cat"));
+    /* Clear query -> Ready only on right pane, no left Ready label, no top-right count */
+    dict_key_cb(LV_KEY_ESC, 0, 0, NULL);
+    assert(!s_hit_n && !strcmp(lv_label_get_text(s_hero_phon), "Ready"));
+    assert(!strcmp(lv_label_get_text(s_hero_dict), ""));
+    assert(lv_obj_has_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN));
+    /* Sanitizer maps Wisdom EN-JA/JA-EN tofu symbols to supported glyphs and keeps \x0E/\x0F lang switches */
+    char *san = sanitize_dict_text("\x0E" "ap\xEF\xBD\xA5ple \xC3\xA6\xCC\x81 \x0F\xE3\x80\x96\xE3\x80\x97\xE3\x80\x98\xE3\x80\x99\xE2\x87\xA8\xE2\x95\xB3\xE2\x89\x92\xE3\x80\x9C");
+    assert(san && !strcmp(san, "\x0E" "ap\xC2\xB7ple \xC3\xA6 \x0F[][]\xE2\x86\x92\xC3\x97\xE2\x89\x88~"));
+    free(san);
     leave();
 
     open_dictionary();

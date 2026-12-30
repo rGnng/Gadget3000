@@ -1,5 +1,6 @@
 #include "core/fonts.h"
 #include "app_config.h"
+#include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
 
@@ -385,5 +386,68 @@ void g3k_fonts_destroy_editor_set(g3k_editor_fonts_t *set)
         set->cjk_lg,
     };
     destroy_ttf_unique(all, sizeof(all) / sizeof(all[0]));
+    memset(set, 0, sizeof(*set));
+}
+
+bool g3k_fonts_create_jp_set_from_buf(g3k_jp_fonts_t *out, uint8_t *ttf_buf, size_t ttf_size)
+{
+    if (!out) {
+        free(ttf_buf);
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!ttf_buf || ttf_size == 0) {
+        free(ttf_buf);
+        return false;
+    }
+
+    const emb_font_buf_t ttf_inter_reg  = get_emb_font(_binary_Inter_Regular_ttf_start,         _binary_Inter_Regular_ttf_end);
+    const emb_font_buf_t ttf_inter_semi = get_emb_font(_binary_Inter_SemiBold_ttf_start,        _binary_Inter_SemiBold_ttf_end);
+    const emb_font_buf_t ttf_jb_mono    = get_emb_font(_binary_JetBrainsMono_Regular_ttf_start, _binary_JetBrainsMono_Regular_ttf_end);
+    const emb_font_buf_t ttf_noto_jp    = { ttf_buf, ttf_size };
+    int d = s_delta_px;
+
+    out->ttf_buf  = ttf_buf;
+    out->ttf_size = ttf_size;
+
+    /* JP CJK layer chains to SC CJK layer -> Montserrat for any rare SC fallback */
+    out->cjk_sm = make_ttf_buf(&ttf_noto_jp, 15 + d, 128 * 1024, s_fonts.cjk_sm);
+    out->cjk_md = make_ttf_buf(&ttf_noto_jp, 18 + d, 192 * 1024, s_fonts.cjk_md);
+    out->cjk_lg = make_ttf_buf(&ttf_noto_jp, 22 + d,  96 * 1024, s_fonts.cjk_lg);
+    if (out->cjk_sm == s_fonts.cjk_sm || out->cjk_md == s_fonts.cjk_md || out->cjk_lg == s_fonts.cjk_lg) {
+        g3k_fonts_destroy_jp_set(out);
+        return false;
+    }
+
+    out->ui_sm      = make_ttf_buf(&ttf_inter_reg,  15 + d, 32 * 1024, out->cjk_sm);
+    out->ui_md      = make_ttf_buf(&ttf_inter_reg,  18 + d, 48 * 1024, out->cjk_md);
+    out->ui_bold_sm = make_ttf_buf(&ttf_inter_semi, 15 + d, 32 * 1024, out->cjk_sm);
+    out->ui_xl      = make_ttf_buf(&ttf_inter_semi, 30 + d, 48 * 1024, out->cjk_lg);
+    out->mono_sm    = make_ttf_buf(&ttf_jb_mono,    14 + d, 32 * 1024, out->cjk_sm);
+    ESP_LOGI(TAG, "Loaded SD Japanese font set (%u KB, delta=%+d)", (unsigned)(ttf_size / 1024), d);
+    return true;
+}
+
+void g3k_fonts_destroy_jp_set(g3k_jp_fonts_t *set)
+{
+    if (!set) return;
+    lv_font_t *all[] = {
+        set->ui_sm,
+        set->ui_md,
+        set->ui_bold_sm,
+        set->ui_xl,
+        set->mono_sm,
+        set->cjk_sm,
+        set->cjk_md,
+        set->cjk_lg,
+    };
+    /* Guard against destroying shared SC fallbacks if partial init failed */
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        if (all[i] == s_fonts.cjk_sm || all[i] == s_fonts.cjk_md || all[i] == s_fonts.cjk_lg) {
+            all[i] = NULL;
+        }
+    }
+    destroy_ttf_unique(all, sizeof(all) / sizeof(all[0]));
+    free(set->ttf_buf);
     memset(set, 0, sizeof(*set));
 }

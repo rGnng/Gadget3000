@@ -31,6 +31,12 @@ static const char *TAG = "app_dict";
 #define DICT_DEF_SLOTS    18
 #define DICT_MAX_LINES    180
 #define DICT_QUERY_MAX    96
+#define DICT_SEARCH_COOLDOWN_MS 220
+#define DICT_BLK_FLAG_JA  0x80000000U
+#define DICT_BLK_IDX_MASK 0x7FFFFFFFU
+#define DICT_MARK_JA      '\x0E'
+#define DICT_MARK_ZH      '\x0F'
+#define DICT_JP_FONT_PATH G3K_DIR_FONTS "/NotoSansJP-Subset.ttf"
 
 typedef struct __attribute__((packed)) {
     char     magic[8];
@@ -76,6 +82,7 @@ typedef struct {
     uint32_t block_idx;
     uint32_t text_off;
     uint16_t text_len;
+    bool     is_ja;
     char     title[96];
 } dict_hit_t;
 
@@ -90,17 +97,28 @@ typedef enum {
 typedef struct {
     char            *text;
     dict_line_kind_t kind;
+    bool             start_ja;
 } dict_line_t;
 
+typedef struct {
+    dict_handle_t *dicts;
+    int            count;
+    int            refs;
+} dict_pack_t;
+
+static dict_pack_t   *s_pack     = NULL;
 static dict_handle_t *s_dicts    = NULL;
 static int            s_dict_n   = 0;
 static int            s_scope    = -1; /* -1 = All, 0..s_dict_n-1 = single dict */
 
 /* Accessed only under the display lock. Each app lifetime owns a distinct load. */
 static enum { LOAD_PENDING, LOAD_RUNNING, LOAD_READY } s_load_state;
-static uint32_t       s_load_id;
-static const char    *s_load_error;
-static int            s_skipped;
+static uint32_t          s_load_id;
+static volatile uint32_t s_search_gen;
+static bool              s_search_busy;
+static uint32_t          s_search_due_ms;
+static const char       *s_load_error;
+static int               s_skipped;
 
 static char           s_query[DICT_QUERY_MAX];
 static dict_hit_t     s_hits[DICT_MAX_RESULTS];
@@ -111,9 +129,14 @@ static int            s_list_top = 0;
 /* Parsed definition buffer (PSRAM) */
 static char          *s_def_buf     = NULL;
 static char           s_def_phon[256];
+static bool           s_def_phon_ja = false;
 static dict_line_t    s_lines[DICT_MAX_LINES];
 static int            s_line_n      = 0;
 static int            s_def_top     = 0;
+
+/* Optional on-demand SD Japanese font set (NotoSansJP-Subset.ttf in PSRAM) */
+static g3k_jp_fonts_t s_jp_fonts;
+static bool           s_has_jp_fonts = false;
 
 /* Fixed-slot UI widgets (zero dynamic create/delete on scroll/search) */
 static lv_obj_t   *s_root           = NULL;
@@ -154,6 +177,15 @@ static void free_dicts(dict_handle_t *dicts, int count)
     free(dicts);
 }
 
+static void pack_release_locked(dict_pack_t *pack)
+{
+    if (!pack) return;
+    if (--pack->refs <= 0) {
+        free_dicts(pack->dicts, pack->count);
+        free(pack);
+    }
+}
+
 static int cmp_str(const void *a, const void *b)
 {
     return strcmp((const char *)a, (const char *)b);
@@ -177,6 +209,8 @@ static void load_dicts_task(void *arg)
 {
     uint32_t id = (uint32_t)(uintptr_t)arg;
     dict_handle_t *dicts = NULL;
+    uint8_t *jp_ttf_buf = NULL;
+    size_t   jp_ttf_sz  = 0;
     int n = 0, loaded = 0;
     const char *error = "No dictionary files in " G3K_DIR_DICT "/";
     char names[DICT_MAX_FILES][96];
@@ -258,22 +292,68 @@ static void load_dicts_task(void *arg)
                  hdr.short_name, hdr.full_name, (unsigned long)hdr.entry_count);
     }
 
-finish:
+    if (loaded > 0 && hal_sdcard_is_mounted()) {
+        FILE *jfp = fopen(DICT_JP_FONT_PATH, "rb");
+        if (jfp) {
+            if (fseek(jfp, 0, SEEK_END) == 0) {
+                long fsz = ftell(jfp);
+                if (fsz > 1024 && fsz < 8 * 1024 * 1024 && fseek(jfp, 0, SEEK_SET) == 0) {
+                    uint8_t *tb = ps_alloc((size_t)fsz);
+                    if (tb) {
+                        if (fread(tb, 1, (size_t)fsz, jfp) == (size_t)fsz) {
+                            jp_ttf_buf = tb;
+                            jp_ttf_sz  = (size_t)fsz;
+                        } else {
+                            free(tb);
+                        }
+                    }
+                }
+            }
+            fclose(jfp);
+        }
+    }
+
+finish: ;
     /* Publish a complete set. Leave searches to the normal UI timer. */
+    dict_pack_t *pack = (dicts && loaded > 0) ? calloc(1, sizeof(*pack)) : NULL;
+    if (pack) {
+        pack->dicts = dicts;
+        pack->count = loaded;
+        pack->refs  = 1;
+    }
     bsp_display_lock(0);
     if (id == s_load_id && s_root) {
-        s_dicts = dicts;
-        s_dict_n = loaded;
-        s_skipped = n - loaded;
-        if (s_scope >= loaded) s_scope = -1;
-        s_load_error = loaded ? NULL : error;
+        if (s_has_jp_fonts) {
+            g3k_fonts_destroy_jp_set(&s_jp_fonts);
+            s_has_jp_fonts = false;
+        }
+        if (jp_ttf_buf && jp_ttf_sz > 0) {
+            s_has_jp_fonts = g3k_fonts_create_jp_set_from_buf(&s_jp_fonts, jp_ttf_buf, jp_ttf_sz);
+            jp_ttf_buf = NULL;
+            jp_ttf_sz  = 0;
+        }
+        pack_release_locked(s_pack);
+        s_pack = pack;
+        s_dicts = pack ? pack->dicts : NULL;
+        s_dict_n = pack ? pack->count : 0;
+        s_skipped = n - s_dict_n;
+        if (s_scope >= s_dict_n) s_scope = -1;
+        s_load_error = s_dict_n ? NULL : error;
         s_load_state = LOAD_READY;
         s_search_dirty = true;
+        s_search_due_ms = lv_tick_get();
+        pack = NULL;
         dicts = NULL;
         loaded = 0;
     }
     bsp_display_unlock();
-    free_dicts(dicts, loaded);
+    free(jp_ttf_buf);
+    if (pack) {
+        free_dicts(pack->dicts, pack->count);
+        free(pack);
+    } else {
+        free_dicts(dicts, loaded);
+    }
     vTaskDeleteWithCaps(NULL);
 }
 
@@ -340,6 +420,38 @@ static uint32_t lower_bound_key(FILE *fp, const dict_handle_t *dh, const char *q
         else                     hi = mid;
     }
     return lo;
+}
+
+/* Thread-safe uncached block read for background search pre-loading (never mutates dh->cached_blk) */
+static char *load_definition_text_uncached(const dict_handle_t *dicts, int dict_n, const dict_hit_t *hit)
+{
+    if (!dicts || !hit || hit->dict_idx < 0 || hit->dict_idx >= dict_n) return NULL;
+    const dict_handle_t *dh = &dicts[hit->dict_idx];
+    if (hit->block_idx >= dh->hdr.block_count) return NULL;
+    g3k_dict_blk_t b = dh->blocks[hit->block_idx];
+    if (b.raw_len == 0 || b.raw_len > DICT_BLOCK_MAX || b.comp_len == 0) return NULL;
+    FILE *fp = fopen(dh->path, "rb");
+    if (!fp) return NULL;
+    uint8_t *comp = ps_alloc(b.comp_len);
+    uint8_t *raw  = ps_alloc(b.raw_len);
+    if (!comp || !raw) { free(comp); free(raw); fclose(fp); return NULL; }
+    fseek(fp, (long)b.file_off, SEEK_SET);
+    bool rd_ok = (fread(comp, 1, b.comp_len, fp) == b.comp_len);
+    fclose(fp);
+    if (!rd_ok) { free(comp); free(raw); return NULL; }
+    size_t got = tinfl_decompress_mem_to_mem(raw, b.raw_len, comp, b.comp_len,
+                                             TINFL_FLAG_PARSE_ZLIB_HEADER);
+    free(comp);
+    if (got == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || hit->text_off + hit->text_len > got) {
+        free(raw);
+        return NULL;
+    }
+    char *out = ps_alloc((size_t)hit->text_len + 1);
+    if (!out) { free(raw); return NULL; }
+    memcpy(out, raw + hit->text_off, hit->text_len);
+    out[hit->text_len] = '\0';
+    free(raw);
+    return out;
 }
 
 static char *load_definition_text(const dict_hit_t *hit)
@@ -432,14 +544,36 @@ static char *sanitize_dict_text(const char *src)
             continue;
         }
 
-        if (cp == 0x00AD || cp == 0x035D || cp == 0x035E || cp == 0x0361 ||
+        if (cp == 0x00AD || cp == 0x0300 || cp == 0x0301 ||
+            cp == 0x035D || cp == 0x035E || cp == 0x0361 ||
             cp == 0x0331 || cp == 0x0329 || cp == 0x200B || cp == 0xFEFF) {
-            /* Strip invisible / unsupported combining marks */
+            /* Strip invisible / unsupported combining marks (TinyTTF lacks GPOS positioning) */
         } else if (cp == 0x00A0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x3000) {
             dst[w++] = ' ';
         } else if (cp == 0x25B8) {
             /* Keep a marker ASCII prefix '>\t' so classify_line sees example, then strip on display */
             dst[w++] = '\x1F';
+        } else if (cp == 0xFF65) {
+            /* Halfwidth katakana middle dot (･) -> Inter middle dot (·, U+00B7) */
+            dst[w++] = (char)0xC2; dst[w++] = (char)0xB7;
+        } else if (cp == 0x3016 || cp == 0x3018) {
+            /* White lenticular / tortoise shell left brackets (〖 / 〘) -> [ */
+            dst[w++] = '[';
+        } else if (cp == 0x3017 || cp == 0x3019) {
+            /* White lenticular / tortoise shell right brackets (〗 / 〙) -> ] */
+            dst[w++] = ']';
+        } else if (cp == 0x21E8) {
+            /* Rightwards white arrow (⇨) -> Inter arrow (→, U+2192) */
+            dst[w++] = (char)0xE2; dst[w++] = (char)0x86; dst[w++] = (char)0x92;
+        } else if (cp == 0x2573) {
+            /* Box drawings diagonal cross (╳) -> multiplication sign (×, U+00D7) */
+            dst[w++] = (char)0xC3; dst[w++] = (char)0x97;
+        } else if (cp == 0x2252) {
+            /* Approximately equal (≒) -> Inter approx (≈, U+2248) */
+            dst[w++] = (char)0xE2; dst[w++] = (char)0x89; dst[w++] = (char)0x88;
+        } else if (cp == 0x301C) {
+            /* Wave dash (〜) -> ~ */
+            dst[w++] = '~';
         } else if (cp == 0xFF0E) {
             dst[w++] = '.';
         } else if (cp == 0xFF5F) {
@@ -482,6 +616,7 @@ static char *sanitize_dict_text(const char *src)
 
 static dict_line_kind_t classify_line(const char *s, bool prev_ended_colon)
 {
+    while (*s == DICT_MARK_JA || *s == DICT_MARK_ZH || *s == ' ') s++;
     const unsigned char *u = (const unsigned char *)s;
     /* Meta sections */
     if (starts_with_word(s, "ORIGIN") || starts_with_word(s, "PHRASES") ||
@@ -521,22 +656,50 @@ static dict_line_kind_t classify_line(const char *s, bool prev_ended_colon)
     return LINE_BODY;
 }
 
-static void parse_current_entry(void)
+static void copy_strip_lang_marks(const char *src, char *dst, size_t dst_sz, bool *io_ja)
+{
+    size_t w = 0;
+    bool ja = io_ja ? *io_ja : false;
+    bool saw_text = false;
+    bool first_ja = ja;
+    for (const char *p = src; *p && w + 1 < dst_sz; p++) {
+        if (*p == DICT_MARK_JA) { ja = true; continue; }
+        if (*p == DICT_MARK_ZH) { ja = false; continue; }
+        if (*p == '\x1F') continue;
+        if (!saw_text && *p != ' ' && *p != '\t') {
+            first_ja = ja;
+            saw_text = true;
+        }
+        dst[w++] = *p;
+    }
+    dst[w] = '\0';
+    if (io_ja) *io_ja = saw_text ? first_ja : ja;
+}
+
+static bool advance_lang_state(const char *s, bool cur_ja)
+{
+    for (const char *p = s; *p; p++) {
+        if (*p == DICT_MARK_JA) cur_ja = true;
+        else if (*p == DICT_MARK_ZH) cur_ja = false;
+    }
+    return cur_ja;
+}
+
+static void parse_sanitized_entry(const dict_hit_t *hit, char *sanitized_buf)
 {
     free(s_def_buf);
     s_def_buf     = NULL;
     s_line_n      = 0;
     s_def_top     = 0;
     s_def_phon[0] = '\0';
+    s_def_phon_ja = false;
 
-    if (s_hit_n == 0 || s_sel < 0 || s_sel >= s_hit_n) return;
-    const dict_hit_t *hit = &s_hits[s_sel];
-    char *raw0 = load_definition_text(hit);
-    if (!raw0) return;
-    char *raw = sanitize_dict_text(raw0);
-    free(raw0);
-    if (!raw) return;
-    s_def_buf = raw;
+    if (!hit || !sanitized_buf) {
+        free(sanitized_buf);
+        return;
+    }
+    s_def_buf = sanitized_buf;
+    char *raw = sanitized_buf;
 
     /* Split in-place by '\n' */
     char *raw_lines[DICT_MAX_LINES + 4];
@@ -551,18 +714,31 @@ static void parse_current_entry(void)
         p = nl + 1;
     }
 
+    bool cur_ja = hit->is_ja;
     int start_idx = 0;
     if (rn > 0) {
         /* Line 0 is almost always headword + pronunciation/pinyin/kana */
         const char *l0 = raw_lines[0];
+        bool l0_ja = cur_ja;
+        while (*l0 == DICT_MARK_JA || *l0 == DICT_MARK_ZH || *l0 == ' ') {
+            if (*l0 == DICT_MARK_JA) l0_ja = true;
+            else if (*l0 == DICT_MARK_ZH) l0_ja = false;
+            l0++;
+        }
         size_t tlen = strlen(hit->title);
         if (tlen > 0 && strncasecmp(l0, hit->title, tlen) == 0) {
             const char *rest = l0 + tlen;
             while (*rest == ' ' || *rest == '\t') rest++;
-            snprintf(s_def_phon, sizeof(s_def_phon), "%s", rest);
+            bool phon_ja = l0_ja;
+            copy_strip_lang_marks(rest, s_def_phon, sizeof(s_def_phon), &phon_ja);
+            s_def_phon_ja = phon_ja;
+            cur_ja = advance_lang_state(raw_lines[0], cur_ja);
             start_idx = 1;
         } else if (strstr(l0, "【") || strstr(l0, "|")) {
-            snprintf(s_def_phon, sizeof(s_def_phon), "%s", l0);
+            bool phon_ja = l0_ja;
+            copy_strip_lang_marks(l0, s_def_phon, sizeof(s_def_phon), &phon_ja);
+            s_def_phon_ja = phon_ja;
+            cur_ja = advance_lang_state(raw_lines[0], cur_ja);
             start_idx = 1;
         }
     }
@@ -570,32 +746,71 @@ static void parse_current_entry(void)
     bool prev_colon = false;
     for (int i = start_idx; i < rn && s_line_n < DICT_MAX_LINES; i++) {
         char *ln = raw_lines[i];
+        bool line_start_ja = cur_ja;
         /* Merge orphan circled marker line like "①" with the following line */
-        if (is_circled_num(ln) && ln[3] == '\0' && i + 1 < rn) {
+        const char *ln_vis = ln;
+        while (*ln_vis == DICT_MARK_JA || *ln_vis == DICT_MARK_ZH) ln_vis++;
+        if (is_circled_num(ln_vis) && ln_vis[3] == '\0' && i + 1 < rn) {
             char *nxt = raw_lines[i + 1];
-            if (nxt > ln + 3 && (size_t)(nxt - (ln + 3)) <= 4) {
-                memset(ln + 3, ' ', (size_t)(nxt - (ln + 3)));
+            if (nxt > ln_vis + 3 && (size_t)(nxt - (ln_vis + 3)) <= 4) {
+                memset((char *)(ln_vis + 3), ' ', (size_t)(nxt - (ln_vis + 3)));
                 i++;
             }
         }
         dict_line_kind_t k = classify_line(ln, prev_colon);
-        /* Strip leading \x1F marker (and any stray inline \x1F -> ' ') now that kind is classified */
-        if (ln[0] == '\x1F') {
-            ln++;
-            while (*ln == ' ') ln++;
-        }
+        /* Strip \x1F example markers in-place while preserving \x0E/\x0F lang switches */
+        char *dst_p = ln;
+        bool has_visible = false;
+        bool seen_vis = false;
         for (char *q = ln; *q; q++) {
-            if (*q == '\x1F') *q = ' ';
+            if (*q == '\x1F') {
+                if (seen_vis) *dst_p++ = ' ';
+                continue;
+            }
+            if (*q == DICT_MARK_JA) {
+                cur_ja = true;
+                *dst_p++ = *q;
+                continue;
+            }
+            if (*q == DICT_MARK_ZH) {
+                cur_ja = false;
+                *dst_p++ = *q;
+                continue;
+            }
+            if (!seen_vis && *q == ' ') continue;
+            seen_vis = true;
+            has_visible = true;
+            *dst_p++ = *q;
         }
-        if (!ln[0]) continue;
+        *dst_p = '\0';
+        if (!has_visible) continue;
 
-        s_lines[s_line_n].text = ln;
-        s_lines[s_line_n].kind = k;
+        s_lines[s_line_n].text     = ln;
+        s_lines[s_line_n].kind     = k;
+        s_lines[s_line_n].start_ja = line_start_ja;
         s_line_n++;
 
         size_t ll = strlen(ln);
+        while (ll > 0 && (ln[ll - 1] == DICT_MARK_JA || ln[ll - 1] == DICT_MARK_ZH)) ll--;
         prev_colon = (ll > 0 && ln[ll - 1] == ':');
     }
+}
+
+static void parse_current_entry(void)
+{
+    if (s_hit_n == 0 || s_sel < 0 || s_sel >= s_hit_n) {
+        parse_sanitized_entry(NULL, NULL);
+        return;
+    }
+    const dict_hit_t *hit = &s_hits[s_sel];
+    char *raw0 = load_definition_text(hit);
+    if (!raw0) {
+        parse_sanitized_entry(NULL, NULL);
+        return;
+    }
+    char *raw = sanitize_dict_text(raw0);
+    free(raw0);
+    parse_sanitized_entry(hit, raw);
 }
 
 /* ==================== RENDERING (ZERO DYNAMIC ALLOC) ==================== */
@@ -608,7 +823,7 @@ static void update_query_bar(void)
             lv_label_set_text(s_lbl_query, disp);
             lv_obj_set_style_text_color(s_lbl_query, G3K_COL_TEXT, 0);
         } else {
-            lv_label_set_text(s_lbl_query, "Type to search...");
+            lv_label_set_text(s_lbl_query, "Search...");
             lv_obj_set_style_text_color(s_lbl_query, G3K_COL_TEXT_DIM, 0);
         }
     }
@@ -632,11 +847,16 @@ static void render_list_slots(void)
 
     if (s_hit_n == 0) {
         if (s_lbl_empty) {
-            lv_label_set_text(s_lbl_empty,
+            const char *empty_txt =
                 s_load_state != LOAD_READY ? "Loading dictionaries..." :
                 s_dict_n == 0 ? "No dictionaries loaded" :
-                (s_query[0] ? "No matches" : "Ready"));
-            lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
+                (s_query[0] ? ((s_search_dirty || s_search_busy) ? "" : "No matches") : "");
+            if (empty_txt[0]) {
+                lv_label_set_text(s_lbl_empty, empty_txt);
+                lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
+            }
         }
         for (int i = 0; i < DICT_VIS_ROWS; i++) {
             lv_obj_add_flag(s_row_box[i], LV_OBJ_FLAG_HIDDEN);
@@ -666,7 +886,10 @@ static void render_list_slots(void)
         lv_obj_set_style_bg_opa(s_row_bar[i], foc ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
 
         lv_label_set_text(s_row_title[i], h->title);
-        lv_obj_set_style_text_font(s_row_title[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
+        const lv_font_t *row_font = (s_has_jp_fonts && h->is_ja)
+            ? (foc ? s_jp_fonts.ui_bold_sm : s_jp_fonts.ui_sm)
+            : (foc ? f->ui_bold_sm : f->ui_sm);
+        lv_obj_set_style_text_font(s_row_title[i], row_font, 0);
         lv_obj_set_style_text_color(s_row_title[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
 
         lv_label_set_text(s_row_tag[i], s_dicts[h->dict_idx].hdr.short_name);
@@ -690,12 +913,53 @@ static void render_list_slots(void)
     }
 }
 
+static void set_spangroup_lang_text(lv_obj_t *sg, const char *text, bool start_ja,
+                                    const lv_font_t *sc_font, const lv_font_t *jp_font,
+                                    lv_color_t col)
+{
+    while (lv_spangroup_get_span_count(sg) > 0) {
+        lv_spangroup_delete_span(sg, lv_spangroup_get_child(sg, 0));
+    }
+    const lv_font_t *jf = (s_has_jp_fonts && jp_font) ? jp_font : sc_font;
+    bool cur_ja = start_ja;
+    const char *p = text;
+    while (*p) {
+        if (*p == DICT_MARK_JA) { cur_ja = true; p++; continue; }
+        if (*p == DICT_MARK_ZH) { cur_ja = false; p++; continue; }
+        const char *seg = p;
+        while (*p && *p != DICT_MARK_JA && *p != DICT_MARK_ZH) p++;
+        size_t len = (size_t)(p - seg);
+        if (len == 0) continue;
+
+        lv_span_t *sp = lv_spangroup_add_span(sg);
+        if (!sp) break;
+        char stack_buf[256];
+        char *tmp = (len < sizeof(stack_buf)) ? stack_buf : ps_alloc(len + 1);
+        if (!tmp) break;
+        memcpy(tmp, seg, len);
+        tmp[len] = '\0';
+        lv_spangroup_set_span_text(sg, sp, tmp);
+        if (tmp != stack_buf) free(tmp);
+
+        lv_style_t st;
+        lv_style_init(&st);
+        lv_style_set_text_font(&st, cur_ja ? jf : sc_font);
+        lv_style_set_text_color(&st, col);
+        lv_spangroup_set_span_style(sg, sp, &st);
+        lv_style_reset(&st);
+    }
+    lv_spangroup_refresh(sg);
+}
+
 static void render_def_slots(void)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
     if (!s_hero_title) return;
 
     if (s_dict_n == 0) {
+        lv_obj_set_style_text_font(s_hero_title, f->ui_xl, 0);
+        lv_obj_set_style_text_font(s_hero_dict, f->mono_sm, 0);
+        lv_obj_set_style_text_font(s_hero_phon, f->ui_sm, 0);
         lv_label_set_text(s_hero_title, "Dictionary");
         lv_label_set_text(s_hero_dict, "");
         lv_label_set_text(s_hero_pos, "");
@@ -706,13 +970,13 @@ static void render_def_slots(void)
     }
 
     if (s_hit_n == 0 || s_sel < 0 || s_sel >= s_hit_n) {
+        lv_obj_set_style_text_font(s_hero_title, f->ui_xl, 0);
+        lv_obj_set_style_text_font(s_hero_dict, f->mono_sm, 0);
+        lv_obj_set_style_text_font(s_hero_phon, f->ui_sm, 0);
         lv_label_set_text(s_hero_title, "Dictionary");
-        char cnt[32];
-        if (s_skipped) snprintf(cnt, sizeof(cnt), "%d loaded, %d skipped", s_dict_n, s_skipped);
-        else snprintf(cnt, sizeof(cnt), "%d %s", s_dict_n, s_dict_n == 1 ? "dictionary" : "dictionaries");
-        lv_label_set_text(s_hero_dict, cnt);
+        lv_label_set_text(s_hero_dict, "");
         lv_label_set_text(s_hero_pos, "");
-        lv_label_set_text(s_hero_phon, "Type English, Chinese, or Japanese to look up.");
+        lv_label_set_text(s_hero_phon, "Ready");
         for (int i = 0; i < DICT_DEF_SLOTS; i++) lv_obj_add_flag(s_def_slot[i], LV_OBJ_FLAG_HIDDEN);
         if (s_def_thumb) lv_obj_add_flag(s_def_thumb, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -720,6 +984,9 @@ static void render_def_slots(void)
 
     const dict_hit_t *hit = &s_hits[s_sel];
     const dict_handle_t *dh = &s_dicts[hit->dict_idx];
+    lv_obj_set_style_text_font(s_hero_title, (s_has_jp_fonts && hit->is_ja) ? s_jp_fonts.ui_xl : f->ui_xl, 0);
+    lv_obj_set_style_text_font(s_hero_dict, (s_has_jp_fonts && dh->hdr.reserved[0] != 0) ? s_jp_fonts.mono_sm : f->mono_sm, 0);
+    lv_obj_set_style_text_font(s_hero_phon, (s_has_jp_fonts && (s_def_phon[0] ? s_def_phon_ja : hit->is_ja)) ? s_jp_fonts.ui_sm : f->ui_sm, 0);
     lv_label_set_text(s_hero_title, hit->title);
     lv_label_set_text(s_hero_dict, dh->hdr.full_name);
     lv_label_set_text(s_hero_phon, s_def_phon[0] ? s_def_phon : dh->hdr.short_name);
@@ -737,61 +1004,69 @@ static void render_def_slots(void)
 
     for (int slot = 0; slot < DICT_DEF_SLOTS; slot++) {
         int li = s_def_top + slot;
-        lv_obj_t *lbl = s_def_slot[slot];
+        lv_obj_t *sg = s_def_slot[slot];
         if (li >= s_line_n) {
-            lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(sg, LV_OBJ_FLAG_HIDDEN);
             continue;
         }
-        lv_obj_remove_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(sg, LV_OBJ_FLAG_HIDDEN);
         const dict_line_t *dl = &s_lines[li];
-        lv_label_set_text(lbl, dl->text);
+        const lv_font_t *sc_font = f->ui_md;
+        const lv_font_t *jp_font = s_has_jp_fonts ? s_jp_fonts.ui_md : f->ui_md;
+        lv_color_t col = G3K_COL_TEXT;
 
         switch (dl->kind) {
         case LINE_POS:
-            lv_obj_set_style_text_font(lbl, f->ui_bold_sm, 0);
-            lv_obj_set_style_text_color(lbl, G3K_COL_TEXT, 0);
-            lv_obj_set_style_pad_top(lbl, slot == 0 ? 2 : 12, 0);
-            lv_obj_set_style_pad_bottom(lbl, 4, 0);
-            lv_obj_set_style_pad_left(lbl, 0, 0);
-            lv_obj_set_style_border_side(lbl, LV_BORDER_SIDE_BOTTOM, 0);
-            lv_obj_set_style_border_width(lbl, 1, 0);
-            lv_obj_set_style_border_color(lbl, G3K_COL_BORDER, 0);
+            sc_font = f->ui_bold_sm;
+            jp_font = s_has_jp_fonts ? s_jp_fonts.ui_bold_sm : f->ui_bold_sm;
+            col = G3K_COL_TEXT;
+            lv_obj_set_style_pad_top(sg, slot == 0 ? 2 : 12, 0);
+            lv_obj_set_style_pad_bottom(sg, 4, 0);
+            lv_obj_set_style_pad_left(sg, 0, 0);
+            lv_obj_set_style_border_side(sg, LV_BORDER_SIDE_BOTTOM, 0);
+            lv_obj_set_style_border_width(sg, 1, 0);
+            lv_obj_set_style_border_color(sg, G3K_COL_BORDER, 0);
             break;
         case LINE_SENSE:
-            lv_obj_set_style_text_font(lbl, f->ui_md, 0);
-            lv_obj_set_style_text_color(lbl, G3K_COL_TEXT, 0);
-            lv_obj_set_style_pad_top(lbl, slot == 0 ? 0 : 8, 0);
-            lv_obj_set_style_pad_bottom(lbl, 2, 0);
-            lv_obj_set_style_pad_left(lbl, 0, 0);
-            lv_obj_set_style_border_width(lbl, 0, 0);
+            sc_font = f->ui_md;
+            jp_font = s_has_jp_fonts ? s_jp_fonts.ui_md : f->ui_md;
+            col = G3K_COL_TEXT;
+            lv_obj_set_style_pad_top(sg, slot == 0 ? 0 : 8, 0);
+            lv_obj_set_style_pad_bottom(sg, 2, 0);
+            lv_obj_set_style_pad_left(sg, 0, 0);
+            lv_obj_set_style_border_width(sg, 0, 0);
             break;
         case LINE_EXAMPLE:
-            lv_obj_set_style_text_font(lbl, f->ui_sm, 0);
-            lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
-            lv_obj_set_style_pad_top(lbl, 3, 0);
-            lv_obj_set_style_pad_bottom(lbl, 3, 0);
-            lv_obj_set_style_pad_left(lbl, 12, 0);
-            lv_obj_set_style_border_side(lbl, LV_BORDER_SIDE_LEFT, 0);
-            lv_obj_set_style_border_width(lbl, 2, 0);
-            lv_obj_set_style_border_color(lbl, G3K_COL_BORDER_STRONG, 0);
+            sc_font = f->ui_sm;
+            jp_font = s_has_jp_fonts ? s_jp_fonts.ui_sm : f->ui_sm;
+            col = G3K_COL_TEXT_MUTED;
+            lv_obj_set_style_pad_top(sg, 3, 0);
+            lv_obj_set_style_pad_bottom(sg, 3, 0);
+            lv_obj_set_style_pad_left(sg, 12, 0);
+            lv_obj_set_style_border_side(sg, LV_BORDER_SIDE_LEFT, 0);
+            lv_obj_set_style_border_width(sg, 2, 0);
+            lv_obj_set_style_border_color(sg, G3K_COL_BORDER_STRONG, 0);
             break;
         case LINE_META:
-            lv_obj_set_style_text_font(lbl, f->ui_sm, 0);
-            lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_DIM, 0);
-            lv_obj_set_style_pad_top(lbl, slot == 0 ? 2 : 12, 0);
-            lv_obj_set_style_pad_bottom(lbl, 3, 0);
-            lv_obj_set_style_pad_left(lbl, 0, 0);
-            lv_obj_set_style_border_width(lbl, 0, 0);
+            sc_font = f->ui_sm;
+            jp_font = s_has_jp_fonts ? s_jp_fonts.ui_sm : f->ui_sm;
+            col = G3K_COL_TEXT_DIM;
+            lv_obj_set_style_pad_top(sg, slot == 0 ? 2 : 12, 0);
+            lv_obj_set_style_pad_bottom(sg, 3, 0);
+            lv_obj_set_style_pad_left(sg, 0, 0);
+            lv_obj_set_style_border_width(sg, 0, 0);
             break;
         default:
-            lv_obj_set_style_text_font(lbl, f->ui_md, 0);
-            lv_obj_set_style_text_color(lbl, G3K_COL_TEXT, 0);
-            lv_obj_set_style_pad_top(lbl, 3, 0);
-            lv_obj_set_style_pad_bottom(lbl, 3, 0);
-            lv_obj_set_style_pad_left(lbl, 0, 0);
-            lv_obj_set_style_border_width(lbl, 0, 0);
+            sc_font = f->ui_md;
+            jp_font = s_has_jp_fonts ? s_jp_fonts.ui_md : f->ui_md;
+            col = G3K_COL_TEXT;
+            lv_obj_set_style_pad_top(sg, 3, 0);
+            lv_obj_set_style_pad_bottom(sg, 3, 0);
+            lv_obj_set_style_pad_left(sg, 0, 0);
+            lv_obj_set_style_border_width(sg, 0, 0);
             break;
         }
+        set_spangroup_lang_text(sg, dl->text, dl->start_ja, sc_font, jp_font, col);
     }
 
     /* Hide any slot that would be clipped at the bottom edge of s_def_body */
@@ -845,63 +1120,62 @@ static void select_hit(int idx)
     render_def_slots();
 }
 
-static void run_search(void)
+typedef struct {
+    dict_pack_t *pack;
+    uint32_t     load_id;
+    uint32_t     gen;
+    int          scope;
+    char         q[128];
+    dict_hit_t   hits[DICT_MAX_RESULTS];
+    dict_hit_t   prefix[DICT_MAX_RESULTS];
+    int          hit_n;
+    char        *first_def;
+} dict_search_job_t;
+
+static void execute_search_job(dict_search_job_t *job)
 {
-    if (s_load_state != LOAD_READY) {
-        update_query_bar();
-        return;
-    }
-    s_hit_n    = 0;
-    s_sel      = 0;
-    s_list_top = 0;
+    job->hit_n = 0;
+    job->first_def = NULL;
+    size_t qlen = strlen(job->q);
+    if (!job->pack || job->pack->count <= 0 || qlen == 0) return;
 
-    if (s_dict_n == 0) {
-        select_hit(0);
-        return;
-    }
+    int d_start = (job->scope < 0) ? 0 : job->scope;
+    int d_end   = (job->scope < 0) ? job->pack->count : (job->scope + 1);
+    if (d_end > job->pack->count) d_end = job->pack->count;
+    int per_dict_limit = (job->scope < 0) ? 7 : DICT_MAX_RESULTS;
 
-    char q[128] = "";
-    normalize_query(s_query, q, sizeof(q));
-    size_t qlen = strlen(q);
-    if (qlen == 0) {
-        select_hit(0);
-        return;
-    }
-
-    int d_start = (s_scope < 0) ? 0 : s_scope;
-    int d_end   = (s_scope < 0) ? s_dict_n : (s_scope + 1);
-    int per_dict_limit = (s_scope < 0) ? 7 : DICT_MAX_RESULTS;
-
-    dict_hit_t prefix[DICT_MAX_RESULTS];
     int prefix_n = 0;
 
     for (int d = d_start; d < d_end; d++) {
-        dict_handle_t *dh = &s_dicts[d];
+        if (s_search_gen != job->gen) return; /* Superseded by newer keystroke */
+        dict_handle_t *dh = &job->pack->dicts[d];
         FILE *fp = fopen(dh->path, "rb");
         if (!fp) continue;
-        uint32_t pos = lower_bound_key(fp, dh, q);
+        uint32_t pos = lower_bound_key(fp, dh, job->q);
         char kbuf[256], tbuf[96];
         g3k_dict_rec_hdr_t rh;
         int taken_pre = 0;
         for (uint32_t j = pos; j < dh->hdr.entry_count; j++) {
             if (!read_entry_meta(fp, dh, j, &rh, kbuf, sizeof(kbuf), tbuf, sizeof(tbuf))) break;
-            if (strncmp(kbuf, q, qlen) != 0) break;
-            if (strcmp(kbuf, q) == 0) {
-                if (s_hit_n < DICT_MAX_RESULTS) {
-                    dict_hit_t *h = &s_hits[s_hit_n++];
+            if (strncmp(kbuf, job->q, qlen) != 0) break;
+            if (strcmp(kbuf, job->q) == 0) {
+                if (job->hit_n < DICT_MAX_RESULTS) {
+                    dict_hit_t *h = &job->hits[job->hit_n++];
                     h->dict_idx  = d;
                     h->entry_idx = j;
-                    h->block_idx = rh.block_idx;
+                    h->block_idx = rh.block_idx & DICT_BLK_IDX_MASK;
+                    h->is_ja     = (rh.block_idx & DICT_BLK_FLAG_JA) != 0 || dh->hdr.reserved[0] == 1;
                     h->text_off  = rh.text_off;
                     h->text_len  = rh.text_len;
                     snprintf(h->title, sizeof(h->title), "%s", tbuf);
                 }
             } else {
                 if (taken_pre >= per_dict_limit || prefix_n >= DICT_MAX_RESULTS) break;
-                dict_hit_t *h = &prefix[prefix_n++];
+                dict_hit_t *h = &job->prefix[prefix_n++];
                 h->dict_idx  = d;
                 h->entry_idx = j;
-                h->block_idx = rh.block_idx;
+                h->block_idx = rh.block_idx & DICT_BLK_IDX_MASK;
+                h->is_ja     = (rh.block_idx & DICT_BLK_FLAG_JA) != 0 || dh->hdr.reserved[0] == 1;
                 h->text_off  = rh.text_off;
                 h->text_len  = rh.text_len;
                 snprintf(h->title, sizeof(h->title), "%s", tbuf);
@@ -911,14 +1185,133 @@ static void run_search(void)
         fclose(fp);
     }
 
-    for (int i = 0; i < prefix_n && s_hit_n < DICT_MAX_RESULTS; i++) {
-        s_hits[s_hit_n++] = prefix[i];
+    for (int i = 0; i < prefix_n && job->hit_n < DICT_MAX_RESULTS; i++) {
+        job->hits[job->hit_n++] = job->prefix[i];
     }
 
-    select_hit(0);
+    if (job->hit_n > 0 && s_search_gen == job->gen) {
+        char *raw0 = load_definition_text_uncached(job->pack->dicts, job->pack->count, &job->hits[0]);
+        if (raw0) {
+            job->first_def = sanitize_dict_text(raw0);
+            free(raw0);
+        }
+    }
+}
+
+static void apply_search_job_locked(dict_search_job_t *job)
+{
+    s_search_busy = false;
+    if (job->load_id == s_load_id && job->gen == s_search_gen && s_root) {
+        s_hit_n = job->hit_n;
+        if (s_hit_n > 0) {
+            memcpy(s_hits, job->hits, (size_t)s_hit_n * sizeof(dict_hit_t));
+        }
+        s_sel = 0;
+        s_list_top = 0;
+        if (s_hit_n > 0) {
+            parse_sanitized_entry(&s_hits[0], job->first_def);
+            job->first_def = NULL;
+        } else {
+            parse_sanitized_entry(NULL, NULL);
+        }
+        render_list_slots();
+        render_def_slots();
+    }
+    free(job->first_def);
+    job->first_def = NULL;
+    pack_release_locked(job->pack);
+}
+
+#ifdef ESP_PLATFORM
+static void dict_search_task(void *arg)
+{
+    dict_search_job_t *job = (dict_search_job_t *)arg;
+    execute_search_job(job);
+    bsp_display_lock(0);
+    apply_search_job_locked(job);
+    bsp_display_unlock();
+    free(job);
+    vTaskDeleteWithCaps(NULL);
+}
+#endif
+
+static void run_search(void)
+{
+    if (s_load_state != LOAD_READY) {
+        update_query_bar();
+        return;
+    }
+
+    if (s_dict_n == 0 || !s_pack) {
+        ++s_search_gen;
+        s_hit_n    = 0;
+        s_sel      = 0;
+        s_list_top = 0;
+        select_hit(0);
+        return;
+    }
+
+    char q[128] = "";
+    normalize_query(s_query, q, sizeof(q));
+    if (q[0] == '\0') {
+        ++s_search_gen;
+        s_hit_n    = 0;
+        s_sel      = 0;
+        s_list_top = 0;
+        select_hit(0);
+        return;
+    }
+
+    if (s_search_busy) {
+        /* Keep dirty so the timer immediately launches the newer query once the active job ends */
+        ++s_search_gen;
+        s_search_dirty = true;
+        return;
+    }
+
+    dict_search_job_t *job = ps_alloc(sizeof(*job));
+    if (!job) return;
+    memset(job, 0, sizeof(*job));
+    job->pack    = s_pack;
+    job->pack->refs++;
+    job->load_id = s_load_id;
+    job->gen     = ++s_search_gen;
+    job->scope   = s_scope;
+    snprintf(job->q, sizeof(job->q), "%s", q);
+    s_search_busy = true;
+
+#ifdef ESP_PLATFORM
+    if (xTaskCreatePinnedToCoreWithCaps(dict_search_task, "dict_search", 24576,
+                                        job, 3, NULL, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        /* Fallback to synchronous if worker spawn fails */
+        execute_search_job(job);
+        apply_search_job_locked(job);
+        free(job);
+    }
+#else
+    execute_search_job(job);
+    apply_search_job_locked(job);
+    free(job);
+#endif
 }
 
 /* ==================== INPUT HANDLING ==================== */
+static void schedule_search_cooldown(void)
+{
+    ++s_search_gen; /* Abort any stale in-flight background search early */
+    if (s_query[0] == '\0') {
+        s_search_dirty = false;
+        s_hit_n    = 0;
+        s_sel      = 0;
+        s_list_top = 0;
+        select_hit(0);
+        return;
+    }
+    s_search_dirty  = true;
+    s_search_due_ms = lv_tick_get() + DICT_SEARCH_COOLDOWN_MS;
+}
+
 static void query_backspace(void)
 {
     size_t len = strlen(s_query);
@@ -928,7 +1321,7 @@ static void query_backspace(void)
     while (i > 0 && ((unsigned char)s_query[i] & 0xC0) == 0x80) i--;
     s_query[i] = '\0';
     update_query_bar();
-    s_search_dirty = true;
+    schedule_search_cooldown();
 }
 
 static void query_append(const char *utf8)
@@ -939,7 +1332,7 @@ static void query_append(const char *utf8)
     if (cur + add >= sizeof(s_query)) return;
     memcpy(s_query + cur, utf8, add + 1);
     update_query_bar();
-    s_search_dirty = true;
+    schedule_search_cooldown();
 }
 
 static void cycle_scope(void)
@@ -1026,8 +1419,10 @@ static bool dict_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         return true;
     }
     if (lv_key == LV_KEY_ENTER) {
-        s_search_dirty = false;
-        run_search();
+        if (s_load_state == LOAD_READY) {
+            s_search_dirty = false;
+            run_search();
+        }
         return true;
     }
     if (ctrl && (lv_key == 'u' || lv_key == 'U' || lv_key == 0x15)) {
@@ -1076,7 +1471,10 @@ static void search_debounce_cb(lv_timer_t *t)
         }
         return;
     }
-    if (s_load_state == LOAD_READY && s_search_dirty) {
+    if (s_load_state == LOAD_READY && s_search_dirty && !s_search_busy) {
+        if (t != NULL && (int32_t)(lv_tick_get() - s_search_due_ms) < 0) {
+            return;
+        }
         s_search_dirty = false;
         run_search();
     }
@@ -1099,6 +1497,7 @@ void app_dict_create(lv_obj_t *parent)
     lv_obj_set_size(s_root, LV_PCT(100), LV_PCT(100));
     lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_flex_flow(s_root, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_root, 0, 0);
 
     /* ---------- Left Pane (360px): Terminal Search + 14 Fixed Virtual Rows ---------- */
     lv_obj_t *left = g3k_ui_pane(s_root, G3K_COL_SURFACE);
@@ -1108,10 +1507,12 @@ void app_dict_create(lv_obj_t *parent)
     lv_obj_set_style_border_width(left, 1, 0);
     lv_obj_set_style_border_color(left, G3K_COL_BORDER, 0);
     lv_obj_set_flex_flow(left, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(left, 0, 0);
 
     lv_obj_t *sbar = g3k_ui_pane(left, G3K_COL_PANEL);
-    lv_obj_set_size(sbar, LV_PCT(100), 46);
+    lv_obj_set_size(sbar, LV_PCT(100), 50);
     lv_obj_remove_flag(sbar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_scrollbar_mode(sbar, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_border_side(sbar, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_width(sbar, 1, 0);
     lv_obj_set_style_border_color(sbar, G3K_COL_BORDER, 0);
@@ -1122,24 +1523,28 @@ void app_dict_create(lv_obj_t *parent)
 
     lv_obj_t *prompt = lv_label_create(sbar);
     lv_label_set_text(prompt, ">");
-    lv_obj_set_style_text_font(prompt, f->mono_md, 0);
+    lv_obj_set_style_text_font(prompt, f->mono_sm, 0);
     lv_obj_set_style_text_color(prompt, G3K_COL_TEXT_MUTED, 0);
 
     s_lbl_query = lv_label_create(sbar);
-    lv_label_set_long_mode(s_lbl_query, LV_LABEL_LONG_CLIP);
+    lv_obj_remove_flag(s_lbl_query, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(s_lbl_query, LV_SCROLLBAR_MODE_OFF);
+    lv_label_set_long_mode(s_lbl_query, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(s_lbl_query, lv_font_get_line_height(f->ui_sm) + 2);
     lv_obj_set_flex_grow(s_lbl_query, 1);
-    lv_obj_set_style_text_font(s_lbl_query, f->ui_md, 0);
+    lv_obj_set_style_text_font(s_lbl_query, f->ui_sm, 0);
 
     lv_obj_t *scope_pill = lv_obj_create(sbar);
     lv_obj_remove_flag(scope_pill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(scope_pill, LV_SIZE_CONTENT, 24);
+    lv_obj_set_scrollbar_mode(scope_pill, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_size(scope_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_style_bg_color(scope_pill, G3K_COL_SURFACE_ALT, 0);
     lv_obj_set_style_bg_opa(scope_pill, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(scope_pill, G3K_COL_BORDER_STRONG, 0);
     lv_obj_set_style_border_width(scope_pill, 1, 0);
     lv_obj_set_style_radius(scope_pill, 0, 0);
-    lv_obj_set_style_pad_hor(scope_pill, 7, 0);
-    lv_obj_set_style_pad_ver(scope_pill, 0, 0);
+    lv_obj_set_style_pad_hor(scope_pill, 8, 0);
+    lv_obj_set_style_pad_ver(scope_pill, 3, 0);
     s_lbl_scope = lv_label_create(scope_pill);
     lv_obj_center(s_lbl_scope);
     lv_obj_set_style_text_font(s_lbl_scope, f->mono_sm, 0);
@@ -1210,6 +1615,7 @@ void app_dict_create(lv_obj_t *parent)
     lv_obj_set_height(right, LV_PCT(100));
     lv_obj_remove_flag(right, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_flex_flow(right, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(right, 0, 0);
 
     lv_obj_t *hero = g3k_ui_pane(right, G3K_COL_SURFACE);
     lv_obj_set_size(hero, LV_PCT(100), LV_SIZE_CONTENT);
@@ -1268,12 +1674,13 @@ void app_dict_create(lv_obj_t *parent)
     lv_obj_set_style_pad_row(s_def_body, 2, 0);
 
     for (int i = 0; i < DICT_DEF_SLOTS; i++) {
-        lv_obj_t *lbl = lv_label_create(s_def_body);
-        lv_obj_set_width(lbl, LV_PCT(100));
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_line_space(lbl, 4, 0);
-        lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
-        s_def_slot[i] = lbl;
+        lv_obj_t *sg = lv_spangroup_create(s_def_body);
+        lv_obj_set_width(sg, LV_PCT(100));
+        lv_spangroup_set_mode(sg, LV_SPAN_MODE_BREAK);
+        lv_spangroup_set_overflow(sg, LV_SPAN_OVERFLOW_CLIP);
+        lv_obj_set_style_text_line_space(sg, 4, 0);
+        lv_obj_add_flag(sg, LV_OBJ_FLAG_HIDDEN);
+        s_def_slot[i] = sg;
     }
 
     s_def_thumb = lv_obj_create(def_wrap);
@@ -1296,8 +1703,10 @@ void app_dict_create(lv_obj_t *parent)
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 
     ui_shell_set_custom_input(dict_key_cb, dict_commit_cb, s_root);
-    s_search_dirty = false;
-    s_search_tmr   = lv_timer_create(search_debounce_cb, 80, NULL);
+    s_search_dirty  = false;
+    s_search_busy   = false;
+    s_search_due_ms = 0;
+    s_search_tmr    = lv_timer_create(search_debounce_cb, 40, NULL);
     if (s_search_tmr) {
         lv_timer_pause(s_search_tmr);
         lv_obj_add_event_cb(s_hero_phon, loading_label_drawn, LV_EVENT_DRAW_POST_END, NULL);
@@ -1318,9 +1727,16 @@ void app_dict_destroy(void)
     s_def_buf = NULL;
     s_line_n  = 0;
     ++s_load_id;
-    free_dicts(s_dicts, s_dict_n);
+    ++s_search_gen;
+    s_search_busy = false;
+    pack_release_locked(s_pack);
+    s_pack = NULL;
     s_dicts = NULL;
     s_dict_n = 0;
+    if (s_has_jp_fonts) {
+        g3k_fonts_destroy_jp_set(&s_jp_fonts);
+        s_has_jp_fonts = false;
+    }
     s_root = s_lbl_query = s_lbl_scope = s_lbl_empty = s_list_thumb = NULL;
     s_hero_title = s_hero_dict = s_hero_pos = s_hero_phon = s_def_body = s_def_thumb = NULL;
     memset(s_row_box,   0, sizeof(s_row_box));

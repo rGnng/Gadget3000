@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "bsp/esp-bsp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "miniz.h"
@@ -92,6 +96,12 @@ static dict_handle_t *s_dicts    = NULL;
 static int            s_dict_n   = 0;
 static int            s_scope    = -1; /* -1 = All, 0..s_dict_n-1 = single dict */
 
+/* Accessed only under the display lock. Each app lifetime owns a distinct load. */
+static enum { LOAD_PENDING, LOAD_RUNNING, LOAD_READY } s_load_state;
+static uint32_t       s_load_id;
+static const char    *s_load_error;
+static int            s_skipped;
+
 static char           s_query[DICT_QUERY_MAX];
 static dict_hit_t     s_hits[DICT_MAX_RESULTS];
 static int            s_hit_n    = 0;
@@ -134,17 +144,14 @@ static void *ps_alloc(size_t sz)
     return p;
 }
 
-static void close_all_dicts(void)
+static void free_dicts(dict_handle_t *dicts, int count)
 {
-    if (!s_dicts) return;
-    for (int i = 0; i < s_dict_n; i++) {
-        free(s_dicts[i].offsets);
-        free(s_dicts[i].blocks);
-        free(s_dicts[i].cached_blk);
+    for (int i = 0; i < count; i++) {
+        free(dicts[i].offsets);
+        free(dicts[i].blocks);
+        free(dicts[i].cached_blk);
     }
-    free(s_dicts);
-    s_dicts  = NULL;
-    s_dict_n = 0;
+    free(dicts);
 }
 
 static int cmp_str(const void *a, const void *b)
@@ -152,58 +159,96 @@ static int cmp_str(const void *a, const void *b)
     return strcmp((const char *)a, (const char *)b);
 }
 
-static void open_all_dicts(void)
+/* Only hold the display lock while publishing progress. A closed or rebuilt
+ * Dictionary screen no longer owns this worker, even if it reuses the widgets. */
+static bool show_load_step(uint32_t id, int current, int total, const char *step, const char *name)
 {
-    close_all_dicts();
-    if (!hal_sdcard_is_mounted()) return;
+    bsp_display_lock(0);
+    bool active = id == s_load_id && s_root;
+    if (active) {
+        lv_label_set_text_fmt(s_hero_dict, "%d / %d", current, total);
+        lv_label_set_text_fmt(s_hero_phon, "%s %s...", step, name);
+    }
+    bsp_display_unlock();
+    return active;
+}
 
-    DIR *d = opendir(G3K_DIR_DICT);
-    if (!d) return;
-
+static void load_dicts_task(void *arg)
+{
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    dict_handle_t *dicts = NULL;
+    int n = 0, loaded = 0;
+    const char *error = "No dictionary files in " G3K_DIR_DICT "/";
     char names[DICT_MAX_FILES][96];
-    int n = 0;
+
+    if (!hal_sdcard_is_mounted()) {
+        error = "SD card unavailable";
+        goto finish;
+    }
+    DIR *d = opendir(G3K_DIR_DICT);
+    if (!d) {
+        error = "Cannot open " G3K_DIR_DICT "/";
+        goto finish;
+    }
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && n < DICT_MAX_FILES) {
+    while (n < DICT_MAX_FILES && (ent = readdir(d)) != NULL) {
         size_t l = strlen(ent->d_name);
-        if (l > 8 && strcasecmp(ent->d_name + l - 8, ".g3kdict") == 0) {
-            snprintf(names[n++], sizeof(names[0]), "%s", ent->d_name);
+        if (l > 8 && l < sizeof(names[0]) && strcasecmp(ent->d_name + l - 8, ".g3kdict") == 0) {
+            memcpy(names[n++], ent->d_name, l + 1);
         }
     }
     closedir(d);
-    if (n == 0) return;
+    if (!n) goto finish;
 
     qsort(names, (size_t)n, sizeof(names[0]), cmp_str);
-    s_dicts = calloc((size_t)n, sizeof(dict_handle_t));
-    if (!s_dicts) return;
+    dicts = calloc((size_t)n, sizeof(*dicts));
+    if (!dicts) {
+        error = "Not enough memory to load dictionaries";
+        goto finish;
+    }
 
+    error = "Could not read the dictionary files";
     for (int i = 0; i < n; i++) {
+        if (!show_load_step(id, i + 1, n, "Opening", names[i])) break;
         char path[256];
-        snprintf(path, sizeof(path), "%s/%.200s", G3K_DIR_DICT, names[i]);
+        snprintf(path, sizeof(path), G3K_DIR_DICT "/%.*s", (int)sizeof(names[i]) - 1, names[i]);
         FILE *fp = fopen(path, "rb");
         if (!fp) continue;
         g3k_dict_hdr_t hdr;
         if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
-            memcmp(hdr.magic, "G3KDICT1", 8) != 0 || hdr.entry_count == 0) {
+            memcmp(hdr.magic, "G3KDICT1", 8) != 0 || !hdr.entry_count || !hdr.block_count ||
+            hdr.entry_count > SIZE_MAX / sizeof(uint32_t) ||
+            hdr.block_count > SIZE_MAX / sizeof(g3k_dict_blk_t)) {
             fclose(fp);
             continue;
         }
-        uint32_t *offs = ps_alloc((size_t)hdr.entry_count * sizeof(uint32_t));
-        g3k_dict_blk_t *blks = ps_alloc((size_t)hdr.block_count * sizeof(g3k_dict_blk_t));
+        hdr.short_name[sizeof(hdr.short_name) - 1] = '\0';
+        hdr.full_name[sizeof(hdr.full_name) - 1] = '\0';
+        const char *name = hdr.full_name[0] ? hdr.full_name : names[i];
+        if (!show_load_step(id, i + 1, n, "Loading index for", name)) {
+            fclose(fp);
+            break;
+        }
+        uint32_t *offs = ps_alloc((size_t)hdr.entry_count * sizeof(*offs));
+        g3k_dict_blk_t *blks = ps_alloc((size_t)hdr.block_count * sizeof(*blks));
         if (!offs || !blks) {
+            error = "Not enough memory to load dictionaries";
             free(offs); free(blks); fclose(fp);
             continue;
         }
-        fseek(fp, (long)hdr.offsets_off, SEEK_SET);
-        if (fread(offs, sizeof(uint32_t), hdr.entry_count, fp) != hdr.entry_count) {
-            free(offs); free(blks); fclose(fp); continue;
+        bool ok = fseek(fp, (long)hdr.offsets_off, SEEK_SET) == 0 &&
+                  fread(offs, sizeof(*offs), hdr.entry_count, fp) == hdr.entry_count &&
+                  show_load_step(id, i + 1, n, "Loading block table for", name) &&
+                  fseek(fp, (long)hdr.blocks_tbl_off, SEEK_SET) == 0 &&
+                  fread(blks, sizeof(*blks), hdr.block_count, fp) == hdr.block_count;
+        fclose(fp);
+        if (!ok) {
+            free(offs);
+            free(blks);
+            continue;
         }
-        fseek(fp, (long)hdr.blocks_tbl_off, SEEK_SET);
-        if (fread(blks, sizeof(g3k_dict_blk_t), hdr.block_count, fp) != hdr.block_count) {
-            free(offs); free(blks); fclose(fp); continue;
-        }
-        fclose(fp); /* Keep 0 FATFS FDs open while idle */
 
-        dict_handle_t *dh = &s_dicts[s_dict_n++];
+        dict_handle_t *dh = &dicts[loaded++];
         snprintf(dh->path, sizeof(dh->path), "%s", path);
         dh->hdr          = hdr;
         dh->offsets      = offs;
@@ -212,7 +257,24 @@ static void open_all_dicts(void)
         ESP_LOGI(TAG, "Opened dict '%s' (%s): %lu entries",
                  hdr.short_name, hdr.full_name, (unsigned long)hdr.entry_count);
     }
-    if (s_scope >= s_dict_n) s_scope = -1;
+
+finish:
+    /* Publish a complete set. Leave searches to the normal UI timer. */
+    bsp_display_lock(0);
+    if (id == s_load_id && s_root) {
+        s_dicts = dicts;
+        s_dict_n = loaded;
+        s_skipped = n - loaded;
+        if (s_scope >= loaded) s_scope = -1;
+        s_load_error = loaded ? NULL : error;
+        s_load_state = LOAD_READY;
+        s_search_dirty = true;
+        dicts = NULL;
+        loaded = 0;
+    }
+    bsp_display_unlock();
+    free_dicts(dicts, loaded);
+    vTaskDeleteWithCaps(NULL);
 }
 
 /* Normalize query to match sorted search keys */
@@ -551,7 +613,9 @@ static void update_query_bar(void)
         }
     }
     if (s_lbl_scope) {
-        if (s_scope < 0) {
+        if (s_load_state != LOAD_READY) {
+            lv_label_set_text(s_lbl_scope, "...");
+        } else if (s_scope < 0) {
             char b[24];
             snprintf(b, sizeof(b), "ALL %d", s_dict_n);
             lv_label_set_text(s_lbl_scope, b);
@@ -569,7 +633,8 @@ static void render_list_slots(void)
     if (s_hit_n == 0) {
         if (s_lbl_empty) {
             lv_label_set_text(s_lbl_empty,
-                s_dict_n == 0 ? "No dictionaries in /sdcard/dict" :
+                s_load_state != LOAD_READY ? "Loading dictionaries..." :
+                s_dict_n == 0 ? "No dictionaries loaded" :
                 (s_query[0] ? "No matches" : "Ready"));
             lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
         }
@@ -634,7 +699,7 @@ static void render_def_slots(void)
         lv_label_set_text(s_hero_title, "Dictionary");
         lv_label_set_text(s_hero_dict, "");
         lv_label_set_text(s_hero_pos, "");
-        lv_label_set_text(s_hero_phon, "No dictionary files in /sdcard/dict/");
+        lv_label_set_text(s_hero_phon, s_load_error ? s_load_error : "Scanning " G3K_DIR_DICT "/...");
         for (int i = 0; i < DICT_DEF_SLOTS; i++) lv_obj_add_flag(s_def_slot[i], LV_OBJ_FLAG_HIDDEN);
         if (s_def_thumb) lv_obj_add_flag(s_def_thumb, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -643,7 +708,8 @@ static void render_def_slots(void)
     if (s_hit_n == 0 || s_sel < 0 || s_sel >= s_hit_n) {
         lv_label_set_text(s_hero_title, "Dictionary");
         char cnt[32];
-        snprintf(cnt, sizeof(cnt), "%d dictionaries", s_dict_n);
+        if (s_skipped) snprintf(cnt, sizeof(cnt), "%d loaded, %d skipped", s_dict_n, s_skipped);
+        else snprintf(cnt, sizeof(cnt), "%d %s", s_dict_n, s_dict_n == 1 ? "dictionary" : "dictionaries");
         lv_label_set_text(s_hero_dict, cnt);
         lv_label_set_text(s_hero_pos, "");
         lv_label_set_text(s_hero_phon, "Type English, Chinese, or Japanese to look up.");
@@ -781,6 +847,10 @@ static void select_hit(int idx)
 
 static void run_search(void)
 {
+    if (s_load_state != LOAD_READY) {
+        update_query_bar();
+        return;
+    }
     s_hit_n    = 0;
     s_sel      = 0;
     s_list_top = 0;
@@ -984,10 +1054,29 @@ static void dict_commit_cb(const char *utf8, void *ctx)
     query_append(utf8);
 }
 
+/* Keep SD work behind the first draw even when the display is busy. */
+static void loading_label_drawn(lv_event_t *event)
+{
+    (void)event;
+    if (s_load_state == LOAD_PENDING && s_search_tmr) lv_timer_resume(s_search_tmr);
+}
+
 static void search_debounce_cb(lv_timer_t *t)
 {
     (void)t;
-    if (s_search_dirty) {
+    if (s_load_state == LOAD_PENDING) {
+        s_load_state = LOAD_RUNNING;
+        if (xTaskCreatePinnedToCoreWithCaps(load_dicts_task, "dict_load", 12288,
+                                           (void *)(uintptr_t)s_load_id, 2, NULL, 1,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            s_load_error = "Could not start dictionary loader";
+            s_load_state = LOAD_READY;
+            s_scope = -1;
+            select_hit(0);
+        }
+        return;
+    }
+    if (s_load_state == LOAD_READY && s_search_dirty) {
         s_search_dirty = false;
         run_search();
     }
@@ -997,7 +1086,9 @@ static void search_debounce_cb(lv_timer_t *t)
 void app_dict_create(lv_obj_t *parent)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
-    open_all_dicts();
+    s_load_state = LOAD_PENDING;
+    s_load_error = NULL;
+    s_skipped = 0;
 
     s_query[0] = '\0';
     s_hit_n = 0;
@@ -1207,6 +1298,14 @@ void app_dict_create(lv_obj_t *parent)
     ui_shell_set_custom_input(dict_key_cb, dict_commit_cb, s_root);
     s_search_dirty = false;
     s_search_tmr   = lv_timer_create(search_debounce_cb, 80, NULL);
+    if (s_search_tmr) {
+        lv_timer_pause(s_search_tmr);
+        lv_obj_add_event_cb(s_hero_phon, loading_label_drawn, LV_EVENT_DRAW_POST_END, NULL);
+    } else {
+        s_load_state = LOAD_READY;
+        s_scope = -1;
+        s_load_error = "Could not start dictionary loader";
+    }
 
     select_hit(0);
 }
@@ -1218,7 +1317,10 @@ void app_dict_destroy(void)
     free(s_def_buf);
     s_def_buf = NULL;
     s_line_n  = 0;
-    close_all_dicts();
+    ++s_load_id;
+    free_dicts(s_dicts, s_dict_n);
+    s_dicts = NULL;
+    s_dict_n = 0;
     s_root = s_lbl_query = s_lbl_scope = s_lbl_empty = s_list_thumb = NULL;
     s_hero_title = s_hero_dict = s_hero_pos = s_hero_phon = s_def_body = s_def_thumb = NULL;
     memset(s_row_box,   0, sizeof(s_row_box));

@@ -58,6 +58,7 @@ static void print_help(void)
     printf("  osd on | off | rssi on|off | tz <h>  OSD, RSSI, timezone\n");
     printf("  led on | off                   Toggle status LED\n");
     printf("  ntp <server>                   Set NTP server & reboot\n");
+    printf("  poweroff | off                 Power off (cut battery hold / deep sleep)\n");
     printf("  reboot                         Restart device\n");
     printf("  factory                        Erase all saved config & reboot\n");
     printf("  help                           Show this help\n\n");
@@ -323,6 +324,11 @@ static void handle_line(char *line)
         printf("NTP server set to '%s'. Rebooting...\n", cfg.ntp_server);
         vTaskDelay(pdMS_TO_TICKS(300));
         esp_restart();
+    } else if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "off") == 0) {
+        printf("Powering off...\n");
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        app_board_power_off();
     } else if (strcmp(cmd, "reboot") == 0) {
         printf("Rebooting...\n");
         vTaskDelay(pdMS_TO_TICKS(200));

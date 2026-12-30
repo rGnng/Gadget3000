@@ -1,17 +1,24 @@
 #include "app_camera.h"
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_camera.h"
 #include "esp_log.h"
 #include "esp_psram.h"
+#include "esp_sleep.h"
+#include "esp_wifi.h"
 
 #define TAG "app_cam"
 
 static bool s_cam_ready = false;
+static volatile bool s_shutting_down = false;
 static char s_sensor_name[24] = "none";
 
 void app_board_init(void)
 {
+    gpio_hold_dis(BOARD_PIN_BAT_HOLD);
+
     /* Latch battery power on M5Stack Timer Camera F */
     gpio_config_t hold = {
         .pin_bit_mask = (1ULL << BOARD_PIN_BAT_HOLD) | (1ULL << BOARD_PIN_LED),
@@ -28,6 +35,34 @@ void app_board_init(void)
 void app_board_set_led(bool on)
 {
     gpio_set_level(BOARD_PIN_LED, on ? 1 : 0);
+}
+
+bool app_board_is_shutting_down(void)
+{
+    return s_shutting_down;
+}
+
+void app_board_power_off(void)
+{
+    if (s_shutting_down) return;
+    s_shutting_down = true;
+    ESP_LOGW(TAG, "Powering off (dropping BAT_HOLD GPIO%d)...", BOARD_PIN_BAT_HOLD);
+
+    /* Rapid 3-blink confirmation on status LED */
+    for (int i = 0; i < 3; i++) {
+        gpio_set_level(BOARD_PIN_LED, 1);
+        vTaskDelay(pdMS_TO_TICKS(60));
+        gpio_set_level(BOARD_PIN_LED, 0);
+        vTaskDelay(pdMS_TO_TICKS(60));
+    }
+
+    esp_wifi_stop();
+    gpio_set_level(BOARD_PIN_LED, 0);
+
+    /* Cut battery power latch and enter deep sleep */
+    gpio_set_level(BOARD_PIN_BAT_HOLD, 0);
+    gpio_hold_en(BOARD_PIN_BAT_HOLD);
+    esp_deep_sleep_start();
 }
 
 esp_err_t app_camera_apply_cfg(const app_cfg_t *cfg)

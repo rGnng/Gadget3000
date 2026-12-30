@@ -17,6 +17,10 @@ static void led_status_task(void *arg)
 {
     (void)arg;
     while (1) {
+        if (app_board_is_shutting_down()) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
         app_cfg_t cfg;
         app_cfg_get(&cfg);
         if (!cfg.led_enable) {

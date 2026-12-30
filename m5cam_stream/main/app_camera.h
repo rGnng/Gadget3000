@@ -31,6 +31,8 @@ extern "C" {
 
 void      app_board_init(void);
 void      app_board_set_led(bool on);
+bool      app_board_is_shutting_down(void);
+void      app_board_power_off(void);
 esp_err_t app_camera_init(const app_cfg_t *cfg);
 esp_err_t app_camera_apply_cfg(const app_cfg_t *cfg);
 bool      app_camera_is_ready(void);

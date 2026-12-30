@@ -1,5 +1,6 @@
 #include "hal/hal_power.h"
 #include "hal/hal_wifi.h"
+#include "apps/app_elf.h"
 #include "core/sys_state.h"
 #include "core/nc_push.h"
 #include "app_config.h"
@@ -295,6 +296,7 @@ static void battery_monitor_task(void *arg)
     bool pack_present = false;
     bool need_probe   = true;
     int  no_pack_wait = 0;
+    int  elf_bat_div  = 0;
     s_last_act_us     = esp_timer_get_time();
 
     while (1) {
@@ -338,14 +340,18 @@ static void battery_monitor_task(void *arg)
         }
 
         if (pack_present) {
-            hal_power_update_battery();
-            g3k_state_lock();
-            float v = g3k_state_get()->battery.voltage_v;
-            g3k_state_unlock();
+            /* Throttle INA226 + IOExp1 I2C reads to every 5 s during ELF apps */
+            if (!app_elf_is_running() || (++elf_bat_div >= 5)) {
+                elf_bat_div = 0;
+                hal_power_update_battery();
+                g3k_state_lock();
+                float v = g3k_state_get()->battery.voltage_v;
+                g3k_state_unlock();
 
-            /* Only re-probe if bus voltage leaves valid 2S NP-F550 range */
-            if (v < (TAB5_MIN_PACK_MV / 1000.0f) || v > (TAB5_MAX_PACK_MV / 1000.0f)) {
-                need_probe = true;
+                /* Only re-probe if bus voltage leaves valid 2S NP-F550 range */
+                if (v < (TAB5_MIN_PACK_MV / 1000.0f) || v > (TAB5_MAX_PACK_MV / 1000.0f)) {
+                    need_probe = true;
+                }
             }
         } else {
             if (--no_pack_wait <= 0) {

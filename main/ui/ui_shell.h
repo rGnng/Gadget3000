@@ -76,7 +76,16 @@ void         ui_shell_set_elf_exclusive(bool active);
 void         ui_shell_apply_touch_enabled(bool enabled);
 
 /* Centered square Alt+Z modal (Dual-Tab App/Settings, Settings-only, or Picker) */
+typedef struct {
+    bool (*create)(lv_obj_t *parent, void *ctx);
+    void (*destroy)(void *ctx);
+    bool (*handle_key)(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx);
+    bool (*has_modal)(void *ctx);
+    void *ctx;
+} g3k_ctx_custom_t;
+
 void         ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t count);
+void         ui_shell_open_ctx_custom(const char *title, const g3k_ctx_custom_t *custom);
 void         ui_shell_open_settings(void);
 void         ui_shell_open_picker(const char *title, const g3k_ctx_item_t *items, size_t count);
 void         ui_shell_close_ctx(void);

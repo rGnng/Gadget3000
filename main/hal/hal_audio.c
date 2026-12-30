@@ -1,4 +1,5 @@
 #include "hal/hal_audio.h"
+#include "apps/app_elf.h"
 #include "core/sys_state.h"
 
 #include <math.h>
@@ -19,7 +20,8 @@ static const char *TAG = "hal_audio";
 #define AUDIO_SR              48000
 #define AUDIO_BLOCK_FRAMES    256     /* 5.3 ms DMA-aligned blocks (1024 B stereo 16-bit) */
 #define HEADPHONE_DETECT_PIN  IO_EXPANDER_PIN_NUM_7
-#define JACK_POLL_US          30000   /* 30 ms */
+#define JACK_POLL_MS          50      /* 50 ms offloaded jack poll (never blocks audio_task) */
+#define JACK_POLL_ELF_MS      200     /* Relaxed I2C poll cadence while an ELF app streams PCM */
 #define SPEAKER_DEBOUNCE_US   100000
 #define SPEAKER_IDLE_SLEEP_US 3000000 /* Auto-mute Class-D amp 3.0 s after last click -> 0 hiss */
 #define AMP_WAKE_SPK_US       45000   /* NS4150B Class-D amp hardware depop/wake-up time */
@@ -43,9 +45,37 @@ static QueueHandle_t s_sfx_q = NULL;
 static volatile bool s_enabled = true;
 static volatile int  s_volume  = 40;
 static volatile bool s_hp_plugged = false;
+static volatile int  s_jack_state = -1; /* -1=unknown, 0=unplugged, 1=plugged */
+static esp_io_expander_handle_t s_exp0 = NULL;
 static SemaphoreHandle_t  s_pcm_mtx = NULL;
 static hal_audio_pcm_cb_t s_pcm_cb  = NULL;
 static void              *s_pcm_ctx = NULL;
+
+/* Offload shared-I2C0 headphone-jack polling to a low-priority task on Core 1 so
+ * audio_task (prio 19, Core 0) never blocks on I2C contention with battery/touch. */
+static void jack_monitor_task(void *arg)
+{
+    (void)arg;
+    int last = -1;
+    while (1) {
+        if (s_exp0) {
+            uint32_t pins = 0;
+            if (esp_io_expander_get_level(s_exp0, HEADPHONE_DETECT_PIN, &pins) == ESP_OK) {
+                int jstate = ((pins & HEADPHONE_DETECT_PIN) != 0) ? 1 : 0;
+                s_hp_plugged = (jstate != 0);
+                s_jack_state = jstate;
+                if (jstate != last) {
+                    last = jstate;
+                    if (s_sfx_q) {
+                        hal_sfx_t dummy = HAL_SFX_COUNT;
+                        xQueueSend(s_sfx_q, &dummy, 0);
+                    }
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS((s_pcm_cb || app_elf_is_running()) ? JACK_POLL_ELF_MS : JACK_POLL_MS));
+    }
+}
 
 /* Map 0..100 UI volume cleanly to ES8388 hardware volume (low noise floor at modest levels) */
 static int map_es8388_vol(int pct)
@@ -231,13 +261,20 @@ static void audio_task(void *arg)
     if (exp0) {
         esp_io_expander_set_dir(exp0, HEADPHONE_DETECT_PIN, IO_EXPANDER_INPUT);
         esp_io_expander_set_pullupdown(exp0, HEADPHONE_DETECT_PIN, IO_EXPANDER_PULL_NONE);
+        uint32_t pins = 0;
+        if (esp_io_expander_get_level(exp0, HEADPHONE_DETECT_PIN, &pins) == ESP_OK) {
+            int jstate = ((pins & HEADPHONE_DETECT_PIN) != 0) ? 1 : 0;
+            s_hp_plugged = (jstate != 0);
+            s_jack_state = jstate;
+        }
+        s_exp0 = exp0;
+        xTaskCreatePinnedToCore(jack_monitor_task, "g3k_jack", 3072, NULL, 2, NULL, 1);
     }
 
     int applied_vol = -1;
     bool codec_muted = false;
     int speaker_on = 0; /* 0 = off, 1 = on */
     int last_jack = -1;
-    int64_t next_jack_poll = 0;
     int64_t unplugged_since = 0;
     int64_t jack_mute_until = 0;
     int64_t last_active_us  = 0;
@@ -256,36 +293,29 @@ static void audio_task(void *arg)
         esp_codec_dev_write(codec, out, sizeof(out));
     }
 
-    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz stereo, low-latency + amp-wake guard)");
+    ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz stereo, prio 19 + offloaded jack poll)");
 
     while (1) {
         int64_t now = esp_timer_get_time();
 
-        /* 1. Poll 3.5 mm headphone jack (IO Expander 0 PIN 7) */
-        if (exp0 && now >= next_jack_poll) {
-            next_jack_poll = now + JACK_POLL_US;
-            uint32_t pins = 0;
-            if (esp_io_expander_get_level(exp0, HEADPHONE_DETECT_PIN, &pins) == ESP_OK) {
-                bool plugged = (pins & HEADPHONE_DETECT_PIN) != 0;
-                s_hp_plugged = plugged;
-                int jstate = plugged ? 1 : 0;
-                if (jstate != last_jack) {
-                    last_jack = jstate;
-                    ESP_LOGI(TAG, "3.5mm jack %s", plugged ? "plugged in" : "unplugged");
-                    if (plugged) {
-                        unplugged_since = 0;
-                        /* Cut speaker amp BEFORE muting DAC to avoid pop */
-                        if (speaker_on) {
-                            esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
-                            speaker_on = 0;
-                            esp_codec_dev_set_out_mute(codec, true);
-                            codec_muted = true;
-                            jack_mute_until = now + SPEAKER_DEBOUNCE_US;
-                        }
-                    } else {
-                        unplugged_since = now;
-                    }
+        /* 1. React to 3.5 mm headphone jack state changes (polled off-thread via g3k_jack) */
+        int jstate = s_jack_state;
+        if (jstate >= 0 && jstate != last_jack) {
+            last_jack = jstate;
+            bool plugged = (jstate != 0);
+            ESP_LOGI(TAG, "3.5mm jack %s", plugged ? "plugged in" : "unplugged");
+            if (plugged) {
+                unplugged_since = 0;
+                /* Cut speaker amp BEFORE muting DAC to avoid pop */
+                if (exp0 && speaker_on) {
+                    esp_io_expander_set_level(exp0, BSP_SPEAKER_EN, 0);
+                    speaker_on = 0;
+                    esp_codec_dev_set_out_mute(codec, true);
+                    codec_muted = true;
+                    jack_mute_until = now + SPEAKER_DEBOUNCE_US;
                 }
+            } else {
+                unplugged_since = now;
             }
         }
 
@@ -442,7 +472,9 @@ esp_err_t hal_audio_init(void)
     s_sfx_q = xQueueCreate(16, sizeof(hal_sfx_t));
     if (!s_sfx_q) return ESP_ERR_NO_MEM;
 
-    if (xTaskCreatePinnedToCore(audio_task, "g3k_audio", 6144, NULL, 6, NULL, 0) != pdPASS) {
+    /* Priority 19 on Core 0: above lwIP (18), TinyUSB (10), kbd (6), ELF (5), bat (3)
+     * so 30 ms low-latency I2S DMA never underruns during ELF game audio streaming. */
+    if (xTaskCreatePinnedToCore(audio_task, "g3k_audio", 6144, NULL, 19, NULL, 0) != pdPASS) {
         return ESP_FAIL;
     }
     return ESP_OK;

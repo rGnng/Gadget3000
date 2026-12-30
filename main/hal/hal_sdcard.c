@@ -1,5 +1,6 @@
 #include "hal/hal_sdcard.h"
 #include "hal/hal_power.h"
+#include "apps/app_elf.h"
 #include "core/sys_state.h"
 #include "core/ssh_key.h"
 #include "core/fonts.h"
@@ -399,6 +400,9 @@ static void sdcard_monitor_task(void *arg)
         ensure_mtx();
 
         if (s_mounted) {
+            if (app_elf_is_running()) {
+                continue;
+            }
             int perr = 0;
             if (sd_probe_vfs_ok(&perr)) {
                 miss_cnt = 0;

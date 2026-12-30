@@ -125,6 +125,7 @@ static int        s_ctx_idx         = 0;
 static void     (*s_ctx_close_cb)(void *) = NULL;
 static void      *s_ctx_close_ctx         = NULL;
 static bool       s_ctx_suppress_close_cb = false;
+static g3k_ctx_custom_t s_ctx_custom      = {0};
 
 /* Saved bottom keybar hints while Alt+Z panel is open */
 #define MAX_SAVED_HINTS 8
@@ -496,6 +497,10 @@ static void on_ctx_scrim_click(lv_event_t *e)
 static void on_ctx_tab_click(lv_event_t *e)
 {
     bool to_set = ((intptr_t)lv_event_get_user_data(e) != 0);
+    if (to_set && !s_ctx_on_settings && s_ctx_custom.has_modal &&
+        s_ctx_custom.has_modal(s_ctx_custom.ctx)) {
+        return;
+    }
     if (to_set != s_ctx_on_settings) {
         hal_audio_play(HAL_SFX_NAV);
         switch_ctx_tab(to_set);
@@ -664,23 +669,34 @@ static void update_ctx_hints(void)
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (!s_ctx_on_settings) {
-        bool has_adj = (s_ctx_idx >= 0 && (size_t)s_ctx_idx < s_ctx_count && s_ctx_adjs[s_ctx_idx] != NULL);
-        if (has_adj) {
+        if (s_ctx_custom.create != NULL) {
             const g3k_hint_t h[] = {
-                { "Up/Down", "Select" },
-                { "[/]",     "Adjust" },
-                { "Tab",     "Settings" },
-                { "Esc",     "Close" },
+                { "Up/Down",    "Select" },
+                { "Left/Right", "Adjust" },
+                { "Enter",      "Confirm" },
+                { "Tab",        "Settings" },
+                { "Esc",        "Close" },
             };
             ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
         } else {
-            const g3k_hint_t h[] = {
-                { "Up/Down", "Select" },
-                { "Enter",   "Confirm" },
-                { "Tab",     "Settings" },
-                { "Esc",     "Close" },
-            };
-            ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+            bool has_adj = (s_ctx_idx >= 0 && (size_t)s_ctx_idx < s_ctx_count && s_ctx_adjs[s_ctx_idx] != NULL);
+            if (has_adj) {
+                const g3k_hint_t h[] = {
+                    { "Up/Down", "Select" },
+                    { "[/]",     "Adjust" },
+                    { "Tab",     "Settings" },
+                    { "Esc",     "Close" },
+                };
+                ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+            } else {
+                const g3k_hint_t h[] = {
+                    { "Up/Down", "Select" },
+                    { "Enter",   "Confirm" },
+                    { "Tab",     "Settings" },
+                    { "Esc",     "Close" },
+                };
+                ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+            }
         }
     } else if (s_ctx_set_col == 0) {
         if (s_ctx_mode == CTX_MODE_DUAL) {
@@ -763,16 +779,20 @@ static lv_obj_t *make_ctx_tab_btn(lv_obj_t *parent, const char *label, bool to_s
     return btn;
 }
 
-static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_item_t *items, size_t count)
+static void open_ctx_internal(ctx_mode_t mode, const char *title,
+                              const g3k_ctx_item_t *items, size_t count,
+                              const g3k_ctx_custom_t *custom)
 {
     ui_shell_close_ctx();
-    if (mode != CTX_MODE_SETTINGS && (!items || count == 0)) return;
+    if (mode != CTX_MODE_SETTINGS && !custom && (!items || count == 0)) return;
 
     ui_shell_blur_input();
     hal_audio_play(HAL_SFX_MENU);
 
     s_ctx_mode        = mode;
     s_ctx_on_settings = (mode == CTX_MODE_SETTINGS);
+    memset(&s_ctx_custom, 0, sizeof(s_ctx_custom));
+    if (custom) s_ctx_custom = *custom;
     snprintf(s_ctx_title, sizeof(s_ctx_title), "%s", title ? title : "MENU");
 
     if (items && count > 0) {
@@ -868,7 +888,12 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
         lv_obj_set_style_pad_all(s_ctx_app_pane, 0, 0);
         lv_obj_set_flex_flow(s_ctx_app_pane, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(s_ctx_app_pane, 0, 0);
-        s_ctx_list = s_ctx_app_pane;
+        if (s_ctx_custom.create) {
+            lv_obj_remove_flag(s_ctx_app_pane, LV_OBJ_FLAG_SCROLLABLE);
+            s_ctx_list = NULL;
+        } else {
+            s_ctx_list = s_ctx_app_pane;
+        }
     } else {
         g3k_ui_pane_hdr(box, "SETTINGS", "", NULL);
     }
@@ -902,7 +927,16 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
     lv_obj_set_style_pad_row(s_ctx_set_body, 0, 0);
 
     app_settings_embed_create(s_ctx_set_body, on_ctx_settings_focus, on_ctx_settings_leave);
-    if (s_ctx_list) build_ctx_rows();
+    if (s_ctx_custom.create && s_ctx_app_pane) {
+        if (!s_ctx_custom.create(s_ctx_app_pane, s_ctx_custom.ctx)) {
+            s_ctx_suppress_close_cb = true;
+            ui_shell_close_ctx();
+            s_ctx_suppress_close_cb = false;
+            return;
+        }
+    } else if (s_ctx_list) {
+        build_ctx_rows();
+    }
     build_ctx_set_cats();
     switch_ctx_tab(mode == CTX_MODE_SETTINGS);
 }
@@ -910,22 +944,37 @@ static void open_ctx_internal(ctx_mode_t mode, const char *title, const g3k_ctx_
 void ui_shell_open_ctx(const char *title, const g3k_ctx_item_t *items, size_t count)
 {
     s_ctx_set_col = 0;
-    open_ctx_internal(CTX_MODE_DUAL, title, items, count);
+    open_ctx_internal(CTX_MODE_DUAL, title, items, count, NULL);
+}
+
+void ui_shell_open_ctx_custom(const char *title, const g3k_ctx_custom_t *custom)
+{
+    if (!custom || !custom->create) return;
+    s_ctx_set_col = 0;
+    open_ctx_internal(CTX_MODE_DUAL, title, NULL, 0, custom);
 }
 
 void ui_shell_open_settings(void)
 {
-    open_ctx_internal(CTX_MODE_SETTINGS, NULL, NULL, 0);
+    open_ctx_internal(CTX_MODE_SETTINGS, NULL, NULL, 0, NULL);
 }
 
 void ui_shell_open_picker(const char *title, const g3k_ctx_item_t *items, size_t count)
 {
-    open_ctx_internal(CTX_MODE_PICKER, title, items, count);
+    open_ctx_internal(CTX_MODE_PICKER, title, items, count, NULL);
 }
 
 void ui_shell_close_ctx(void)
 {
     if (s_ctx_scrim) {
+        if (s_ctx_custom.destroy) {
+            void (*destroy_fn)(void *) = s_ctx_custom.destroy;
+            void *custom_ctx = s_ctx_custom.ctx;
+            memset(&s_ctx_custom, 0, sizeof(s_ctx_custom));
+            destroy_fn(custom_ctx);
+        } else {
+            memset(&s_ctx_custom, 0, sizeof(s_ctx_custom));
+        }
         if (s_ctx_mode != CTX_MODE_PICKER) {
             app_settings_embed_destroy();
         }
@@ -1151,8 +1200,10 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         }
     }
 
-    /* 1. Modal Alt+Z panel intercepts keys when open (yields to Settings text-edit modal when open) */
-    if (s_ctx_scrim && !app_settings_embed_has_modal()) {
+    /* 1. Modal Alt+Z panel intercepts keys when open (yields to Settings or custom text-edit modal) */
+    bool custom_modal = (!s_ctx_on_settings && s_ctx_custom.has_modal &&
+                         s_ctx_custom.has_modal(s_ctx_custom.ctx));
+    if (s_ctx_scrim && !app_settings_embed_has_modal() && !custom_modal) {
         if (HAL_IS_MENU_KEY(lv_key, mod, hid)) {
             hal_audio_play(HAL_SFX_BACK);
             ui_shell_close_ctx();
@@ -1220,7 +1271,10 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
             return true;
         }
 
-        /* App tab or Picker list */
+        /* App tab (custom embedded view or standard list) / Picker list */
+        if (s_ctx_custom.handle_key) {
+            return s_ctx_custom.handle_key(lv_key, mod, hid, s_ctx_custom.ctx);
+        }
         if (lv_key == LV_KEY_ESC) {
             hal_audio_play(HAL_SFX_BACK);
             ui_shell_close_ctx();

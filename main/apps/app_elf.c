@@ -864,27 +864,64 @@ static void elf_exit_from_menu(void *ud)
     if (s_resume_sem) xSemaphoreGive(s_resume_sem);
 }
 
-static void elf_show_menu_items(void);
-
-static void elf_open_config(void *ud)
+static void elf_cfg_resume_cb(void)
 {
-    (void)ud;
-    ui_shell_set_ctx_close_cb(NULL, NULL);
-    if (!ui_elf_config_open(elf_show_menu_items)) elf_show_menu_items();
+    ui_shell_close_ctx();
 }
 
-/* Returning from App Config must not pause again or recapture the overlay. */
+static void elf_cfg_exit_cb(void)
+{
+    ui_shell_set_ctx_close_cb(NULL, NULL);
+    ui_shell_close_ctx();
+    elf_exit_from_menu(NULL);
+}
+
+static bool elf_cfg_embed_create(lv_obj_t *parent, void *ctx)
+{
+    (void)ctx;
+    return ui_elf_config_embed_open(parent, elf_cfg_resume_cb, elf_cfg_exit_cb);
+}
+
+static void elf_cfg_embed_destroy(void *ctx)
+{
+    (void)ctx;
+    ui_elf_config_close();
+}
+
+static bool elf_cfg_embed_key(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
+{
+    (void)ctx;
+    return ui_elf_config_key(lv_key, mod, hid);
+}
+
+static bool elf_cfg_embed_has_modal(void *ctx)
+{
+    (void)ctx;
+    return ui_elf_config_has_modal();
+}
+
 static void elf_show_menu_items(void)
 {
     if (!s_in_sys_menu || s_exit_req) return;
-    g3k_ctx_item_t items[3];
-    size_t count = 0;
-    items[count++] = (g3k_ctx_item_t){ "Resume", "Esc", elf_resume_from_menu, NULL, NULL };
     if (g3k_cfg_has_active()) {
-        items[count++] = (g3k_ctx_item_t){ "App Config", "Enter", elf_open_config, NULL, NULL };
+        const g3k_ctx_custom_t custom = {
+            .create     = elf_cfg_embed_create,
+            .destroy    = elf_cfg_embed_destroy,
+            .handle_key = elf_cfg_embed_key,
+            .has_modal  = elf_cfg_embed_has_modal,
+            .ctx        = NULL,
+        };
+        ui_shell_open_ctx_custom("ELF APP", &custom);
+        if (ui_shell_is_ctx_open()) {
+            ui_shell_set_ctx_close_cb(elf_resume_from_menu, NULL);
+            return;
+        }
     }
-    items[count++] = (g3k_ctx_item_t){ "Exit App", "Alt+Q", elf_exit_from_menu, NULL, NULL };
-    ui_shell_open_ctx("ELF APP", items, count);
+    const g3k_ctx_item_t items[] = {
+        { "Resume",   "Esc",   elf_resume_from_menu, NULL, NULL },
+        { "Exit App", "Alt+Q", elf_exit_from_menu,   NULL, NULL },
+    };
+    ui_shell_open_ctx("ELF APP", items, sizeof(items) / sizeof(items[0]));
     ui_shell_set_ctx_close_cb(elf_resume_from_menu, NULL);
 }
 
@@ -965,7 +1002,7 @@ static bool elf_raw_mouse_cb(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel
 static bool elf_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
     (void)ctx;
-    if (s_in_sys_menu && ui_elf_config_key(lv_key, mod, hid)) return true;
+    if (s_in_sys_menu && ui_elf_config_has_modal() && ui_elf_config_key(lv_key, mod, hid)) return true;
     if (HAL_IS_MENU_KEY(lv_key, mod, hid) && s_elf_task && !s_in_sys_menu) {
         elf_open_system_menu();
         return true;

@@ -20,7 +20,7 @@ typedef int *SemaphoreHandle_t;
 #define ESP_LOGI(...)
 #include "core/httpd_cfg.c"
 
-static int backs, actions, writes;
+static int backs, exits, actions, writes;
 static hal_key_intercept_cb_t key_handler;
 void ui_shell_focus_input(lv_obj_t *input) { lv_group_focus_obj(input); }
 void ui_shell_set_custom_input(hal_key_intercept_cb_t key, g3k_text_commit_cb_t commit, void *ctx)
@@ -46,6 +46,11 @@ static void back(void)
 {
     assert(!locked);
     backs++;
+}
+static void on_exit(void)
+{
+    assert(!locked);
+    exits++;
 }
 static char values[5][128] = {"50", "0", "false", "myhost", ""};
 static bool get(const char *key, char *buf, size_t sz, void *ctx)
@@ -179,5 +184,44 @@ int main(void)
     key(LV_KEY_ENTER);
     ui_elf_config_close();
     assert(!menu.root && !key_handler && !locked);
+
+    /* Embedded inline ELF APP menu: Resume + Exit App + divider + App Config items */
+    lv_obj_t *pane = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(pane, 900, 480);
+    lv_obj_set_flex_flow(pane, LV_FLEX_FLOW_COLUMN);
+    assert(ui_elf_config_embed_open(pane, back, on_exit) && !locked);
+    lv_obj_update_layout(lv_layer_top());
+    assert(menu.index == 0 && !ui_elf_config_has_modal());
+    /* Row 0 = Resume, Row 1 = Exit App, child 2 = section header, child 3 = Volume */
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(row_obj(2), 1)), "75%"));
+
+    /* Down to Exit App, then Down to first config item (Volume), adjust right */
+    key(LV_KEY_DOWN);
+    assert(menu.index == 1);
+    key(LV_KEY_DOWN);
+    assert(menu.index == 2);
+    key(LV_KEY_RIGHT);
+    assert(!strcmp(values[0], "80"));
+    /* Edit string sets has_modal(), Esc cancels without closing embedded pane */
+    key(LV_KEY_DOWN); /* Color */
+    key(LV_KEY_DOWN); /* Enabled */
+    key(LV_KEY_DOWN); /* Server */
+    key(LV_KEY_ENTER);
+    assert(ui_elf_config_has_modal() && menu.input != NULL);
+    key(LV_KEY_ESC);
+    assert(!ui_elf_config_has_modal() && menu.root != NULL);
+
+    /* Click Resume row -> triggers back() */
+    click(row_obj(0));
+    assert(backs == 3 && !menu.root);
+
+    /* Reopen embedded and trigger Exit App via Up/Down + Enter */
+    assert(ui_elf_config_embed_open(pane, back, on_exit));
+    lv_obj_update_layout(lv_layer_top());
+    key(LV_KEY_DOWN);
+    key(LV_KEY_ENTER);
+    assert(exits == 1 && !menu.root);
+    lv_obj_delete(pane);
+
     puts("LVGL configuration test passed");
 }

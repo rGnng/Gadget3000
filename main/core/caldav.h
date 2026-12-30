@@ -72,9 +72,19 @@ bool   g3k_caldav_is_syncing(void);
 void   g3k_caldav_get_status(char *out, size_t out_sz);
 uint32_t g3k_caldav_generation(void);
 
+typedef struct {
+    char   account[160];
+    char   list_href[160];
+    char   list_name[48];
+    bool   matches_requested;
+    size_t count;
+} g3k_caldav_task_snap_info_t;
+
 size_t g3k_caldav_get_vtodo_lists(g3k_caldav_list_t *out, size_t max_cnt);
 size_t g3k_caldav_get_task_count(void);
 size_t g3k_caldav_get_tasks(g3k_caldav_task_t *out, size_t max_cnt);
+size_t g3k_caldav_get_tasks_snapshot(g3k_caldav_task_t *out, size_t max_cnt,
+                                     g3k_caldav_task_snap_info_t *info);
 bool   g3k_caldav_is_task_pending(const char *uid);
 size_t g3k_caldav_get_events(g3k_caldav_event_t *out, size_t max_cnt, int *out_year, int *out_month);
 

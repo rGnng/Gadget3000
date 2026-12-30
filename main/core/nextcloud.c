@@ -2277,12 +2277,9 @@ static void nc_worker_task(void *arg)
             nc_cache_entry_t *prior = cache_find(&ctx, rel);
             if (!ctx.local_io_err && stat(job->path, &st) == 0 &&
                 upload_checked(&ctx, &nc, job->path, rel, &st, prior ? prior->etag : NULL, &http)) {
-                int pst = 0;
-                char post_etag[64] = {0};
-                if (nc_propfind_etag(session, root_url, post_etag, sizeof(post_etag), &pst) == ESP_OK &&
-                    pst >= 200 && pst < 300 && post_etag[0]) {
-                    snprintf(ctx.root_etag, sizeof(ctx.root_etag), "%s", post_etag);
-                }
+                /* Do not pair a single upload with a fresh folder ETag without walking the folder;
+                 * invalidating root_etag ensures the next auto-sync catches concurrent remote edits. */
+                ctx.root_etag[0] = '\0';
                 cache_save(&ctx, root_url);
                 s_err_streak = 0;
                 nc_set_status(G3K_NC_SYNCED, ctx.conflicts ? "Kept both copies" : "Uploaded");
@@ -2340,15 +2337,12 @@ static void nc_worker_task(void *arg)
         size_t pruned = remote_walk_complete && !failed && !ctx.local_io_err
                         ? cache_prune_unseen(&ctx) : 0;
 
-        /* Pass C: Refresh saved root_etag after our own remote writes/deletes to prevent echo loops */
+        /* Pass C: Only adopt live_root_etag when no remote writes occurred during this pass.
+         * After local uploads or remote deletes, invalidate root_etag so the next automatic pass
+         * performs a verification walk and catches any concurrent edits from other clients. */
         if (failed == 0 && !ctx.local_io_err) {
             if (uploaded > 0 || deleted_remote > 0) {
-                int pst = 0;
-                char post_etag[64] = {0};
-                if (nc_propfind_etag(session, root_url, post_etag, sizeof(post_etag), &pst) == ESP_OK &&
-                    pst >= 200 && pst < 300 && post_etag[0]) {
-                    snprintf(ctx.root_etag, sizeof(ctx.root_etag), "%s", post_etag);
-                }
+                ctx.root_etag[0] = '\0';
             } else if (have_live_etag && live_root_etag[0]) {
                 snprintf(ctx.root_etag, sizeof(ctx.root_etag), "%s", live_root_etag);
             }

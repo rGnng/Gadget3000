@@ -223,6 +223,7 @@ bool g3k_state_wifi_forget(const char *ssid);
 
 /* Persistence: all config on SD (/sdcard/Gadget3000/config.json); Wi-Fi also mirrored in NVS */
 esp_err_t g3k_state_load_sd(void);
+bool      g3k_state_is_sd_loaded(void);
 esp_err_t g3k_state_save_settings(void);
 esp_err_t g3k_state_save_wifi(void);
 esp_err_t g3k_state_save_nextcloud(void);

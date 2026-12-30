@@ -19,11 +19,12 @@
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
 #include "jpeg_decoder.h"
+#include "miniz.h"
 
 #define FM_MAX_ENTRIES   256
 #define FM_PEEK_MAX      48
 #define FM_PATH_MAX      512
-#define FM_NAME_MAX      128
+#define FM_NAME_MAX      256
 #define FM_MEM_SLOTS     24
 #define FM_PREVIEW_BYTES 4096
 #define FM_MAX_DEL_DEPTH 12
@@ -33,6 +34,7 @@ typedef struct {
     char   name[FM_NAME_MAX];
     bool   is_dir;
     bool   is_up;
+    bool   name_truncated;
     size_t size;
 } fm_entry_t;
 
@@ -130,18 +132,43 @@ static void get_parent_dir(const char *path, char *out, size_t sz)
     if (strlen(out) < strlen(root)) snprintf(out, sz, "%s", root);
 }
 
-static void path_join(char *out, size_t sz, const char *dir, const char *name)
+static bool path_join(char *out, size_t sz, const char *dir, const char *name)
 {
-    if (!dir || !name) { if (sz) out[0] = '\0'; return; }
+    if (!out || sz == 0) return false;
+    out[0] = '\0';
+    if (!dir || !name || !name[0]) return false;
     size_t dlen = strlen(dir);
-    if (dlen > 0 && dir[dlen - 1] == '/') {
-        snprintf(out, sz, "%.*s%.*s", (int)(sz / 2), dir, (int)(sz - sz / 2 - 1), name);
-    } else {
-        size_t max_d = sz > 2 ? (sz - 2) : 0;
-        if (dlen > max_d) dlen = max_d;
-        size_t rem = (sz > dlen + 2) ? (sz - dlen - 2) : 0;
-        snprintf(out, sz, "%.*s/%.*s", (int)dlen, dir, (int)rem, name);
+    size_t nlen = strlen(name);
+    bool has_slash = (dlen > 0 && dir[dlen - 1] == '/');
+    size_t need = dlen + (has_slash ? 0 : 1) + nlen;
+    if (need >= sz) return false;
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (!has_slash) out[pos++] = '/';
+    memcpy(out + pos, name, nlen);
+    out[pos + nlen] = '\0';
+    return true;
+}
+
+static void fmt_display_name(const char *src, char *out, size_t sz)
+{
+    if (!out || sz == 0) return;
+    if (!src) { out[0] = '\0'; return; }
+    size_t slen = strlen(src);
+    if (slen < sz) {
+        memcpy(out, src, slen + 1);
+        return;
     }
+    if (sz <= 4) {
+        out[0] = '\0';
+        return;
+    }
+    size_t cut = sz - 4; /* room for "..." + NUL */
+    while (cut > 0 && (((unsigned char)src[cut] & 0xC0) == 0x80)) {
+        cut--;
+    }
+    memcpy(out, src, cut);
+    memcpy(out + cut, "...", 4);
 }
 
 static const char *path_basename(const char *path)
@@ -190,14 +217,15 @@ static void fmt_display_path(const char *full, char *out, size_t sz)
     }
 }
 
-static void selected_full_path(char *out, size_t sz)
+static bool selected_full_path(char *out, size_t sz)
 {
+    if (!out || sz == 0) return false;
+    out[0] = '\0';
     if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count ||
-        s_entries[s_selected].is_up) {
-        if (sz) out[0] = '\0';
-        return;
+        s_entries[s_selected].is_up || s_entries[s_selected].name_truncated) {
+        return false;
     }
-    path_join(out, sz, s_cwd, s_entries[s_selected].name);
+    return path_join(out, sz, s_cwd, s_entries[s_selected].name);
 }
 
 /* ==================== CURSOR MEMORY ==================== */
@@ -298,14 +326,22 @@ static void do_open_selected(void)
     }
     if (ent->is_dir) {
         char next[FM_PATH_MAX];
-        path_join(next, sizeof(next), s_cwd, ent->name);
+        if (!selected_full_path(next, sizeof(next))) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return;
+        }
         navigate_to(next, NULL);
         return;
     }
     if (is_editable_ext(ent->name)) {
         char full[FM_PATH_MAX];
-        selected_full_path(full, sizeof(full));
-        if (full[0]) ui_shell_open_markdown_file(full);
+        if (!selected_full_path(full, sizeof(full))) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return;
+        }
+        ui_shell_open_markdown_file(full);
     }
 }
 
@@ -328,8 +364,8 @@ static int delete_recursive(const char *path, int depth)
     int rc = 0;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        path_join(child, FM_PATH_MAX, path, ent->d_name);
-        if (delete_recursive(child, depth + 1) != 0) {
+        if (!path_join(child, FM_PATH_MAX, path, ent->d_name) ||
+            delete_recursive(child, depth + 1) != 0) {
             rc = -1;
             break;
         }
@@ -365,15 +401,19 @@ static bool valid_entry_name(const char *s)
 static void confirm_text_modal(void)
 {
     if (!s_modal_ta) { close_modal(); return; }
-    char name[FM_NAME_MAX] = {0};
-    snprintf(name, sizeof(name), "%s", lv_textarea_get_text(s_modal_ta));
-
-    /* Trim leading/trailing spaces */
-    char *p = name;
-    while (*p == ' ') p++;
-    if (p != name) memmove(name, p, strlen(p) + 1);
-    size_t n = strlen(name);
-    while (n > 0 && name[n - 1] == ' ') name[--n] = '\0';
+    const char *raw = lv_textarea_get_text(s_modal_ta);
+    if (!raw) raw = "";
+    while (*raw == ' ') raw++;
+    size_t rlen = strlen(raw);
+    while (rlen > 0 && raw[rlen - 1] == ' ') rlen--;
+    if (rlen >= FM_NAME_MAX) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Name too long");
+        return;
+    }
+    char name[FM_NAME_MAX];
+    memcpy(name, raw, rlen);
+    name[rlen] = '\0';
 
     if (!valid_entry_name(name)) {
         hal_audio_play(HAL_SFX_ERROR);
@@ -386,7 +426,11 @@ static void confirm_text_modal(void)
 
     if (kind == FM_MODAL_MKDIR) {
         char full[FM_PATH_MAX];
-        path_join(full, sizeof(full), s_cwd, name);
+        if (!path_join(full, sizeof(full), s_cwd, name)) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return;
+        }
         if (mkdir(full, 0775) == 0) {
             hal_audio_play(HAL_SFX_CONFIRM);
             if (is_inside_g3k(full)) g3k_nextcloud_notify_dirty();
@@ -400,8 +444,12 @@ static void confirm_text_modal(void)
         if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count ||
             s_entries[s_selected].is_up) return;
         char oldp[FM_PATH_MAX], newp[FM_PATH_MAX];
-        selected_full_path(oldp, sizeof(oldp));
-        path_join(newp, sizeof(newp), s_cwd, name);
+        if (!selected_full_path(oldp, sizeof(oldp)) ||
+            !path_join(newp, sizeof(newp), s_cwd, name)) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return;
+        }
         if (strcmp(oldp, newp) == 0) return;
         if (rename(oldp, newp) == 0) {
             hal_audio_play(HAL_SFX_CONFIRM);
@@ -429,11 +477,16 @@ static void confirm_delete_modal(void)
     }
 
     char full[FM_PATH_MAX];
-    selected_full_path(full, sizeof(full));
+    bool path_ok = selected_full_path(full, sizeof(full));
     bool is_dir = s_entries[s_selected].is_dir;
     close_modal();
 
-    if (!full[0] || strcmp(full, G3K_SD_MOUNT) == 0 || strcmp(full, G3K_DIR_ROOT) == 0) {
+    if (!path_ok) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Path too long");
+        return;
+    }
+    if (strcmp(full, G3K_SD_MOUNT) == 0 || strcmp(full, G3K_DIR_ROOT) == 0) {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Protected folder");
         return;
@@ -581,6 +634,12 @@ static void open_text_modal(fm_modal_kind_t kind)
     if (kind == FM_MODAL_RENAME) {
         if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count ||
             s_entries[s_selected].is_up) return;
+        char check[FM_PATH_MAX];
+        if (!selected_full_path(check, sizeof(check))) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return;
+        }
         init  = s_entries[s_selected].name;
         title = "RENAME";
         ph    = "New name";
@@ -635,7 +694,11 @@ static void open_delete_modal(void)
         s_entries[s_selected].is_up) return;
 
     char full[FM_PATH_MAX];
-    selected_full_path(full, sizeof(full));
+    if (!selected_full_path(full, sizeof(full))) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Path too long");
+        return;
+    }
     if (strcmp(full, G3K_SD_MOUNT) == 0 || strcmp(full, G3K_DIR_ROOT) == 0) {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Protected folder");
@@ -764,7 +827,7 @@ static void render_pathbar(void)
                 part[len] = '\0';
 
                 char next_acc[FM_PATH_MAX];
-                path_join(next_acc, sizeof(next_acc), acc, part);
+                if (!path_join(next_acc, sizeof(next_acc), acc, part)) break;
                 snprintf(acc, sizeof(acc), "%s", next_acc);
 
                 if (s_root_mode || strlen(acc) >= strlen(G3K_DIR_ROOT)) {
@@ -902,13 +965,14 @@ static void render_dir_peek(const char *dir_path)
         if (n >= FM_PEEK_MAX) { truncated = true; break; }
 
         fm_entry_t *it = &kids[n++];
+        size_t nlen = strlen(ent->d_name);
+        it->name_truncated = (nlen >= sizeof(it->name));
         snprintf(it->name, sizeof(it->name), "%.*s", (int)sizeof(it->name) - 1, ent->d_name);
         it->is_up = false;
         if (ent->d_type == DT_DIR) {
             it->is_dir = true;
             it->size   = 0;
-        } else if (child) {
-            path_join(child, FM_PATH_MAX, dir_path, ent->d_name);
+        } else if (child && !it->name_truncated && path_join(child, FM_PATH_MAX, dir_path, ent->d_name)) {
             struct stat st;
             if (stat(child, &st) == 0) {
                 it->is_dir = S_ISDIR(st.st_mode);
@@ -1070,6 +1134,171 @@ static void render_image_preview(const char *full, size_t file_sz)
     free(jpg);
 }
 
+static uint32_t png_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint8_t png_paeth(int a, int b, int c)
+{
+    int p = a + b - c;
+    int pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    return (pb <= pc) ? (uint8_t)b : (uint8_t)c;
+}
+
+static void render_png_preview(const char *full, size_t file_sz)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    if (file_sz < 33 || file_sz > 2 * 1024 * 1024) {
+        make_preview_msg(s_preview, "PNG too large to preview", G3K_COL_TEXT_MUTED);
+        return;
+    }
+
+    FILE *fp = fopen(full, "rb");
+    if (!fp) return;
+    uint8_t *buf = fm_alloc(file_sz);
+    if (!buf) { fclose(fp); return; }
+    size_t rd = fread(buf, 1, file_sz, fp);
+    fclose(fp);
+
+    static const uint8_t k_sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (rd < 33 || memcmp(buf, k_sig, 8) != 0) {
+        free(buf);
+        make_preview_msg(s_preview, "Invalid PNG", G3K_COL_TEXT_MUTED);
+        return;
+    }
+
+    uint32_t orig_w = 0, orig_h = 0;
+    uint8_t bpp = 0, ctype = 0, interlace = 0;
+    uint8_t *idat = fm_alloc(rd);
+    size_t idat_len = 0;
+    if (!idat) { free(buf); return; }
+
+    size_t pos = 8;
+    while (pos + 12 <= rd) {
+        uint32_t clen = png_be32(buf + pos);
+        const uint8_t *tag = buf + pos + 4;
+        if (pos + 12 + (size_t)clen > rd) break;
+        const uint8_t *cdata = buf + pos + 8;
+        if (memcmp(tag, "IHDR", 4) == 0 && clen >= 13) {
+            orig_w    = png_be32(cdata);
+            orig_h    = png_be32(cdata + 4);
+            bpp       = cdata[8];
+            ctype     = cdata[9];
+            interlace = cdata[12];
+        } else if (memcmp(tag, "IDAT", 4) == 0) {
+            if (idat_len + clen <= rd) {
+                memcpy(idat + idat_len, cdata, clen);
+                idat_len += clen;
+            }
+        } else if (memcmp(tag, "IEND", 4) == 0) {
+            break;
+        }
+        pos += 12 + (size_t)clen;
+    }
+    free(buf);
+
+    int chans = (ctype == 2) ? 3 : ((ctype == 6) ? 4 : 0);
+    if (orig_w == 0 || orig_h == 0 || orig_w > 1920 || orig_h > 1920 ||
+        bpp != 8 || chans == 0 || interlace != 0 || idat_len == 0) {
+        free(idat);
+        make_preview_msg(s_preview, "Unsupported PNG format", G3K_COL_TEXT_MUTED);
+        return;
+    }
+
+    size_t raw_len = 0;
+    uint8_t *raw = (uint8_t *)tinfl_decompress_mem_to_heap(
+        idat, idat_len, &raw_len, TINFL_FLAG_PARSE_ZLIB_HEADER);
+    free(idat);
+
+    size_t stride = (size_t)orig_w * (size_t)chans;
+    size_t need_raw = (size_t)orig_h * (1 + stride);
+    if (!raw || raw_len < need_raw) {
+        free(raw);
+        make_preview_msg(s_preview, "PNG decode failed", G3K_COL_TEXT_MUTED);
+        return;
+    }
+
+    /* Unfilter PNG scanlines in-place (filters 0..4) */
+    for (uint32_t y = 0; y < orig_h; y++) {
+        uint8_t *row  = raw + (size_t)y * (1 + stride);
+        uint8_t  filt = row[0];
+        uint8_t *cur  = row + 1;
+        uint8_t *prev = (y > 0) ? (raw + (size_t)(y - 1) * (1 + stride) + 1) : NULL;
+        if (filt == 1) {
+            for (size_t x = (size_t)chans; x < stride; x++) cur[x] = (uint8_t)(cur[x] + cur[x - chans]);
+        } else if (filt == 2 && prev) {
+            for (size_t x = 0; x < stride; x++) cur[x] = (uint8_t)(cur[x] + prev[x]);
+        } else if (filt == 3) {
+            for (size_t x = 0; x < stride; x++) {
+                int a = (x >= (size_t)chans) ? cur[x - chans] : 0;
+                int b = prev ? prev[x] : 0;
+                cur[x] = (uint8_t)(cur[x] + ((a + b) >> 1));
+            }
+        } else if (filt == 4) {
+            for (size_t x = 0; x < stride; x++) {
+                int a = (x >= (size_t)chans) ? cur[x - chans] : 0;
+                int b = prev ? prev[x] : 0;
+                int c = (prev && x >= (size_t)chans) ? prev[x - chans] : 0;
+                cur[x] = (uint8_t)(cur[x] + png_paeth(a, b, c));
+            }
+        }
+    }
+
+    uint32_t scale = (orig_w > 1480 || orig_h > 1080) ? 4 :
+                     ((orig_w > 740 || orig_h > 540) ? 2 : 1);
+    uint32_t dw = orig_w / scale;
+    uint32_t dh = orig_h / scale;
+    if (dw == 0 || dh == 0) { free(raw); return; }
+
+    s_img_buf = fm_alloc((size_t)dw * (size_t)dh * 2);
+    if (!s_img_buf) { free(raw); return; }
+
+    uint16_t *dst = (uint16_t *)s_img_buf;
+    for (uint32_t y = 0; y < dh; y++) {
+        const uint8_t *src_row = raw + (size_t)(y * scale) * (1 + stride) + 1;
+        for (uint32_t x = 0; x < dw; x++) {
+            const uint8_t *px = src_row + (size_t)(x * scale) * (size_t)chans;
+            dst[(size_t)y * dw + x] = (uint16_t)(((px[0] & 0xF8u) << 8) |
+                                                 ((px[1] & 0xFCu) << 3) |
+                                                 (px[2] >> 3));
+        }
+    }
+    free(raw);
+
+    memset(&s_img_dsc, 0, sizeof(s_img_dsc));
+    s_img_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+    s_img_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+    s_img_dsc.header.w      = dw;
+    s_img_dsc.header.h      = dh;
+    s_img_dsc.header.stride = dw * 2;
+    s_img_dsc.data_size     = dw * dh * 2;
+    s_img_dsc.data          = s_img_buf;
+
+    lv_obj_t *box = lv_obj_create(s_preview);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(box, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_grow(box, 1);
+    lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 16, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(box, 12, 0);
+
+    lv_obj_t *im = lv_image_create(box);
+    lv_image_set_src(im, &s_img_dsc);
+
+    char cap[64], szs[24];
+    fmt_size(file_sz, szs, sizeof(szs));
+    snprintf(cap, sizeof(cap), "%u x %u  %s", (unsigned)orig_w, (unsigned)orig_h, szs);
+    lv_obj_t *cl = lv_label_create(box);
+    lv_label_set_text(cl, cap);
+    lv_obj_set_style_text_font(cl, f->mono_sm, 0);
+    lv_obj_set_style_text_color(cl, G3K_COL_TEXT_MUTED, 0);
+}
+
 static void render_file_preview(const fm_entry_t *ent, const char *full)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
@@ -1079,6 +1308,10 @@ static void render_file_preview(const fm_entry_t *ent, const char *full)
     }
     if (has_ext(ent->name, ".jpg") || has_ext(ent->name, ".jpeg")) {
         render_image_preview(full, ent->size);
+        return;
+    }
+    if (has_ext(ent->name, ".png")) {
+        render_png_preview(full, ent->size);
         return;
     }
 
@@ -1212,7 +1445,10 @@ static void render_preview(void)
     }
 
     char full[FM_PATH_MAX];
-    selected_full_path(full, sizeof(full));
+    if (!selected_full_path(full, sizeof(full))) {
+        make_preview_msg(s_preview, "Path too long", G3K_COL_TEXT_DIM);
+        return;
+    }
     if (ent->is_dir) {
         render_dir_peek(full);
     } else {
@@ -1325,14 +1561,19 @@ static void refresh_dir(const char *focus_name)
             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
 
             fm_entry_t *it = &s_entries[s_entry_count++];
-            snprintf(it->name, sizeof(it->name), "%.*s", (int)sizeof(it->name) - 1, ent->d_name);
+            size_t nlen = strlen(ent->d_name);
+            it->name_truncated = (nlen >= sizeof(it->name));
+            if (it->name_truncated) {
+                fmt_display_name(ent->d_name, it->name, sizeof(it->name));
+            } else {
+                memcpy(it->name, ent->d_name, nlen + 1);
+            }
             it->is_up = false;
 
             if (ent->d_type == DT_DIR) {
                 it->is_dir = true;
                 it->size   = 0;
-            } else if (full) {
-                path_join(full, FM_PATH_MAX, s_cwd, ent->d_name);
+            } else if (full && !it->name_truncated && path_join(full, FM_PATH_MAX, s_cwd, ent->d_name)) {
                 struct stat st;
                 if (stat(full, &st) == 0) {
                     it->is_dir = S_ISDIR(st.st_mode);
@@ -1341,6 +1582,9 @@ static void refresh_dir(const char *focus_name)
                     it->is_dir = false;
                     it->size   = 0;
                 }
+            } else {
+                it->is_dir = false;
+                it->size   = 0;
             }
         }
         free(full);
@@ -1371,15 +1615,17 @@ static void refresh_dir(const char *focus_name)
 
     for (size_t i = 0; i < s_entry_count; i++) {
         bool foc = ((int)i == s_selected);
-        char name[144], sz[24];
+        char disp[80], name[88], sz[24];
         if (s_entries[i].is_up) {
             snprintf(name, sizeof(name), "^ ..");
             snprintf(sz, sizeof(sz), "UP");
         } else if (s_entries[i].is_dir) {
-            snprintf(name, sizeof(name), "/ %s", s_entries[i].name);
+            fmt_display_name(s_entries[i].name, disp, sizeof(disp));
+            snprintf(name, sizeof(name), "/ %s", disp);
             snprintf(sz, sizeof(sz), "DIR");
         } else {
-            snprintf(name, sizeof(name), "%s", s_entries[i].name);
+            fmt_display_name(s_entries[i].name, disp, sizeof(disp));
+            snprintf(name, sizeof(name), "%s", disp);
             fmt_size(s_entries[i].size, sz, sizeof(sz));
         }
         lv_obj_t *row = g3k_ui_menu_row(s_list, name, sz, foc, false, 44,

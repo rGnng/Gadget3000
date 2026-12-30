@@ -87,6 +87,7 @@ uint32_t hal_input_hid_to_lvkey(uint8_t mod, uint8_t code)
     case 0x2A: return LV_KEY_BACKSPACE;
     case 0x2B: return shift ? LV_KEY_PREV : LV_KEY_NEXT;
     case 0x4A: return LV_KEY_HOME;
+    case 0x46: return HAL_KEY_PRINTSCREEN;
     case 0x4B: return HAL_KEY_PGUP;
     case 0x4C: return LV_KEY_DEL;
     case 0x4D: return LV_KEY_END;

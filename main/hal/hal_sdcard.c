@@ -7,9 +7,13 @@
 #include "ui/ui_shell.h"
 #include "app_config.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -27,7 +31,6 @@
 static const char               *TAG           = "hal_sdcard";
 static volatile bool             s_mounted     = false;
 static bool                      s_mon_started = false;
-static bool                      s_ever_loaded = false;
 static bool                      s_spi_inited  = false;
 static bool                      s_shutdown_reg = false;
 static sdmmc_card_t             *s_card        = NULL;
@@ -221,11 +224,7 @@ static esp_err_t mount_internal(bool quiet_fail)
 
 esp_err_t hal_sdcard_mount(void)
 {
-    esp_err_t err = mount_internal(false);
-    if (err == ESP_OK) {
-        s_ever_loaded = true;
-    }
-    return err;
+    return mount_internal(false);
 }
 
 esp_err_t hal_sdcard_unmount(void)
@@ -246,6 +245,69 @@ esp_err_t hal_sdcard_unmount(void)
 bool hal_sdcard_is_mounted(void)
 {
     return s_mounted;
+}
+
+bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
+                               const void *data, size_t len,
+                               char *out_fname, size_t fname_sz)
+{
+    if (out_fname && fname_sz > 0) out_fname[0] = '\0';
+    if (!hal_sdcard_is_mounted() || !prefix || !prefix[0] || !ext || !ext[0] || !data || len == 0) {
+        return false;
+    }
+
+    hal_sdcard_ensure_default_dirs();
+    time_t now = 0;
+    struct tm tm_now = {0};
+    time(&now);
+    localtime_r(&now, &tm_now);
+
+    char fname[64], full[160];
+    FILE *f = NULL;
+    for (int seq = 0; seq < 100; seq++) {
+        if (seq == 0) {
+            snprintf(fname, sizeof(fname), "%s_%04d%02d%02d_%02d%02d%02d.%s",
+                     prefix,
+                     tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                     tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, ext);
+        } else {
+            snprintf(fname, sizeof(fname), "%s_%04d%02d%02d_%02d%02d%02d_%d.%s",
+                     prefix,
+                     tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                     tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, seq, ext);
+        }
+        snprintf(full, sizeof(full), "%s/%s", G3K_DIR_DCIM, fname);
+
+        int fd = open(full, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) {
+            f = fdopen(fd, "wb");
+            if (!f) {
+                close(fd);
+                unlink(full);
+                return false;
+            }
+            break;
+        }
+        if (errno != EEXIST) {
+            return false;
+        }
+    }
+    if (!f) return false;
+
+    bool ok = (fwrite(data, 1, len, f) == len) && (ferror(f) == 0);
+    if (ok && fflush(f) != 0) ok = false;
+    if (ok && fsync(fileno(f)) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+
+    if (!ok) {
+        unlink(full);
+        return false;
+    }
+
+    if (out_fname && fname_sz > 0) {
+        snprintf(out_fname, fname_sz, "%s", fname);
+    }
+    return true;
 }
 
 /* Background health monitor: detects card removal/dropout and automatically remounts */
@@ -277,9 +339,7 @@ static void sdcard_monitor_task(void *arg)
         } else {
             if (mount_internal(true) == ESP_OK) {
                 miss_cnt = 0;
-                if (!s_ever_loaded) {
-                    s_ever_loaded = true;
-                    g3k_state_load_sd();
+                if (!g3k_state_is_sd_loaded() && g3k_state_load_sd() == ESP_OK) {
                     g3k_state_lock();
                     int saved_br = g3k_state_get()->settings.brightness;
                     g3k_state_unlock();

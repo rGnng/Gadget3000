@@ -96,14 +96,105 @@ static void trim_inplace(char *s)
     while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
 }
 
-static bool is_separator_row(const char *line)
+static bool valid_utf8_cell(const char *s)
+{
+    if (!s) return false;
+    size_t len = strlen(s);
+    if (len >= MAX_CELL_LEN) return false;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p == '\r' || *p == '\n') return false;
+        if (*p < 0x80) {
+            p++;
+        } else if ((*p & 0xE0) == 0xC0) {
+            if ((p[1] & 0xC0) != 0x80 || *p < 0xC2) return false;
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return false;
+            if (*p == 0xE0 && p[1] < 0xA0) return false;
+            if (*p == 0xED && p[1] >= 0xA0) return false;
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return false;
+            if (*p == 0xF0 && p[1] < 0x90) return false;
+            if (*p == 0xF4 && p[1] >= 0x90) return false;
+            if (*p > 0xF4) return false;
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_separator_row_span(const char *ls, size_t llen)
 {
     bool has_dash = false;
-    for (const char *p = line; *p; p++) {
-        if (*p == '-') has_dash = true;
-        else if (*p != '|' && *p != ':' && !isspace((unsigned char)*p)) return false;
+    for (size_t i = 0; i < llen; i++) {
+        unsigned char ch = (unsigned char)ls[i];
+        if (ch == '-') has_dash = true;
+        else if (ch != '|' && ch != ':' && !isspace(ch)) return false;
     }
     return has_dash;
+}
+
+/* Shared table row parser used by detection and parsing.
+ * Recognizes escaped pipes (\|) and escaped backslashes (\\) inside cells. */
+static bool parse_table_row_span(const char *ls, size_t llen,
+                                 char out_cells[][MAX_CELL_LEN], uint16_t max_cols,
+                                 uint16_t *out_ncols)
+{
+    if (!ls || llen == 0 || ls[0] != '|') return false;
+    const char *p = ls + 1;
+    const char *end = ls + llen;
+    uint16_t c = 0;
+
+    while (p < end) {
+        const char *q = p;
+        while (q < end) {
+            if (*q == '\\' && q + 1 < end && (q[1] == '|' || q[1] == '\\')) {
+                q += 2;
+                continue;
+            }
+            if (*q == '|') break;
+            q++;
+        }
+        if (q == end) {
+            /* Trailing non-whitespace after final pipe -> not a pure table row */
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p != end) return false;
+            break;
+        }
+
+        const char *cs = p;
+        const char *ce = q;
+        while (cs < ce && isspace((unsigned char)*cs)) cs++;
+        while (ce > cs && isspace((unsigned char)ce[-1])) ce--;
+
+        char tmp[MAX_CELL_LEN];
+        size_t w = 0;
+        for (const char *s = cs; s < ce; ) {
+            char ch;
+            if (*s == '\\' && s + 1 < ce && (s[1] == '|' || s[1] == '\\')) {
+                ch = s[1];
+                s += 2;
+            } else {
+                ch = *s++;
+            }
+            if (w + 1 >= MAX_CELL_LEN) return false;
+            tmp[w++] = ch;
+        }
+        tmp[w] = '\0';
+        if (!valid_utf8_cell(tmp)) return false;
+        if (c >= max_cols) return false;
+        if (out_cells) memcpy(out_cells[c], tmp, w + 1);
+        c++;
+        p = q + 1;
+    }
+
+    if (c == 0) return false;
+    if (out_ncols) *out_ncols = c;
+    return true;
 }
 
 static bool doc_ensure_cap(size_t need_bytes)
@@ -152,37 +243,16 @@ static bool is_pure_markdown_table(const char *md)
         }
         /* Any non-pipe line or a second table block -> mixed Markdown document */
         if (ls[0] != '|' || seen_blank_after_table) return false;
-        if (llen >= 512) return false;
-
-        char line[512];
-        memcpy(line, ls, llen);
-        line[llen] = '\0';
         seen_table = true;
+
         /* Only the single delimiter row immediately following the header row is a separator */
-        if (data_rows == 1 && !seen_sep && is_separator_row(line)) {
+        if (data_rows == 1 && !seen_sep && is_separator_row_span(ls, llen)) {
             seen_sep = true;
             continue;
         }
 
-        /* Verify cell count & cell lengths fit losslessly */
         uint16_t c = 0;
-        char *cur = line + 1;
-        while (*cur) {
-            char *bar = strchr(cur, '|');
-            if (!bar) {
-                /* Trailing non-whitespace after last pipe -> malformed/mixed line */
-                trim_inplace(cur);
-                if (cur[0] != '\0') return false;
-                break;
-            }
-            *bar = '\0';
-            trim_inplace(cur);
-            if (strlen(cur) >= MAX_CELL_LEN) return false;
-            c++;
-            if (c > MAX_TBL_COLS) return false;
-            cur = bar + 1;
-        }
-        if (c == 0) return false;
+        if (!parse_table_row_span(ls, llen, NULL, MAX_TBL_COLS, &c)) return false;
         data_rows++;
         if (data_rows > MAX_TBL_ROWS) return false;
     }
@@ -200,32 +270,22 @@ static void parse_markdown_to_table(const char *md)
     while (*p && r < MAX_TBL_ROWS) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        char line[512];
-        if (len >= sizeof(line)) len = sizeof(line) - 1;
-        memcpy(line, p, len);
-        line[len] = '\0';
+        const char *ls = p;
+        size_t llen = len;
+        if (llen > 0 && ls[llen - 1] == '\r') llen--;
+        while (llen > 0 && isspace((unsigned char)*ls)) { ls++; llen--; }
+        while (llen > 0 && isspace((unsigned char)ls[llen - 1])) llen--;
         p = nl ? (nl + 1) : (p + len);
 
-        trim_inplace(line);
-        if (line[0] != '|') continue;
+        if (llen == 0 || ls[0] != '|') continue;
         /* Only skip the single header delimiter row; preserve dash-only data rows */
-        if (r == 1 && !seen_sep && is_separator_row(line)) {
+        if (r == 1 && !seen_sep && is_separator_row_span(ls, llen)) {
             seen_sep = true;
             continue;
         }
 
         uint16_t c = 0;
-        char *cur = line + 1;
-        while (*cur && c < MAX_TBL_COLS) {
-            char *bar = strchr(cur, '|');
-            if (!bar) break;
-            *bar = '\0';
-            trim_inplace(cur);
-            snprintf(s_cells[r][c], MAX_CELL_LEN, "%.*s", MAX_CELL_LEN - 1, cur);
-            c++;
-            cur = bar + 1;
-        }
-        if (c > 0) {
+        if (parse_table_row_span(ls, llen, s_cells[r], MAX_TBL_COLS, &c) && c > 0) {
             if (c > max_c) max_c = c;
             r++;
         }
@@ -255,6 +315,19 @@ static bool doc_append(size_t *pos, const char *s, size_t n)
     return true;
 }
 
+static bool doc_append_escaped_cell(size_t *pos, const char *cell)
+{
+    for (const char *p = cell; *p; p++) {
+        if (*p == '|' || *p == '\\') {
+            char esc[2] = { '\\', *p };
+            if (!doc_append(pos, esc, 2)) return false;
+        } else {
+            if (!doc_append(pos, p, 1)) return false;
+        }
+    }
+    return true;
+}
+
 static bool serialize_table_to_markdown(void)
 {
     if (!s_cells || !doc_ensure_cap(256)) return false;
@@ -266,7 +339,7 @@ static bool serialize_table_to_markdown(void)
         for (uint16_t c = 0; c < s_cols; c++) {
             const char *cell = s_cells[r][c];
             if (!doc_append(&pos, " ", 1) ||
-                !doc_append(&pos, cell, strlen(cell)) ||
+                !doc_append_escaped_cell(&pos, cell) ||
                 !doc_append(&pos, " |", 2)) {
                 return false;
             }
@@ -293,8 +366,10 @@ static bool sync_doc_from_active_view(void)
         return true;
     } else if (s_mode == MD_MODE_TABLE) {
         if (s_cells && s_cell_ta && s_sel_r < s_rows && s_sel_c < s_cols) {
-            strncpy(s_cells[s_sel_r][s_sel_c], lv_textarea_get_text(s_cell_ta), MAX_CELL_LEN - 1);
-            s_cells[s_sel_r][s_sel_c][MAX_CELL_LEN - 1] = '\0';
+            const char *txt = lv_textarea_get_text(s_cell_ta);
+            if (!valid_utf8_cell(txt)) return false;
+            size_t len = strlen(txt);
+            memcpy(s_cells[s_sel_r][s_sel_c], txt, len + 1);
             if (s_table) lv_table_set_cell_value(s_table, s_sel_r, s_sel_c, s_cells[s_sel_r][s_sel_c]);
         }
         return serialize_table_to_markdown();
@@ -409,9 +484,14 @@ static void on_cell_commit(lv_event_t *e)
     lv_event_code_t code = lv_event_get_code(e);
     if (!s_cells || !s_cell_ta || !s_table) return;
     const char *txt = lv_textarea_get_text(s_cell_ta);
+    if (!valid_utf8_cell(txt)) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Cell max 63 bytes");
+        return;
+    }
     if (strcmp(txt, s_cells[s_sel_r][s_sel_c]) != 0) {
-        strncpy(s_cells[s_sel_r][s_sel_c], txt, MAX_CELL_LEN - 1);
-        s_cells[s_sel_r][s_sel_c][MAX_CELL_LEN - 1] = '\0';
+        size_t len = strlen(txt);
+        memcpy(s_cells[s_sel_r][s_sel_c], txt, len + 1);
         lv_table_set_cell_value(s_table, s_sel_r, s_sel_c, s_cells[s_sel_r][s_sel_c]);
         mark_dirty();
     }
@@ -802,7 +882,7 @@ static bool write_document(const char *name)
     }
     if (s_mode == MD_MODE_TABLE && !sync_doc_from_active_view()) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Out of memory");
+        ui_shell_toast("Cell max 63 bytes");
         return false;
     }
     if (!hal_sdcard_is_mounted()) {

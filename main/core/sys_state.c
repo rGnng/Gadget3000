@@ -230,18 +230,33 @@ static esp_err_t save_wifi_nvs(void)
     return run_nvs_on_internal_stack(save_wifi_nvs_impl, NULL);
 }
 
+static bool s_sd_loaded = false;
+
+bool g3k_state_is_sd_loaded(void)
+{
+    return s_sd_loaded;
+}
+
+static esp_err_t save_sd_if_ready(void)
+{
+    if (!s_sd_loaded) return ESP_ERR_INVALID_STATE;
+    return g3k_sd_config_save();
+}
+
 esp_err_t g3k_state_load_sd(void)
 {
     esp_err_t err = g3k_sd_config_load();
     if (err == ESP_OK) {
+        s_sd_loaded = true;
         /* Keep essential Wi-Fi credentials synced to NVS (only writes if changed) */
         save_wifi_nvs();
         return ESP_OK;
     }
     if (err == ESP_ERR_NOT_FOUND) {
-        /* First run on this SD card: materialize default config.json */
+        /* Confirmed first run on this SD card (ENOENT): materialize default config.json */
         esp_err_t serr = g3k_sd_config_save();
         if (serr == ESP_OK) {
+            s_sd_loaded = true;
             save_wifi_nvs();
         }
         return serr;
@@ -251,7 +266,7 @@ esp_err_t g3k_state_load_sd(void)
 
 esp_err_t g3k_state_save_settings(void)
 {
-    return g3k_sd_config_save();
+    return save_sd_if_ready();
 }
 
 void g3k_state_wifi_remember(const char *ssid, const char *password)
@@ -343,26 +358,26 @@ bool g3k_state_wifi_forget(const char *ssid)
 esp_err_t g3k_state_save_wifi(void)
 {
     esp_err_t err = save_wifi_nvs();
-    g3k_sd_config_save();
+    save_sd_if_ready();
     return err;
 }
 
 esp_err_t g3k_state_save_nextcloud(void)
 {
-    return g3k_sd_config_save();
+    return save_sd_if_ready();
 }
 
 esp_err_t g3k_state_save_ssh(void)
 {
-    return g3k_sd_config_save();
+    return save_sd_if_ready();
 }
 
 esp_err_t g3k_state_save_telnet(void)
 {
-    return g3k_sd_config_save();
+    return save_sd_if_ready();
 }
 
 esp_err_t g3k_state_save_streams(void)
 {
-    return g3k_sd_config_save();
+    return save_sd_if_ready();
 }

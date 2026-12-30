@@ -9,7 +9,8 @@ Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP3
 - **Secure Shell (SSH)**: VT100/dumb/xterm client with password & SD-card SSH key auth, Line & Live modes, reorderable host list (`Ctrl+[/]`).
 - **Telnet**: Standalone RFC 854/1073/1091 Telnet client with VT100/dumb/xterm terminal, `ECHO`/`SGA`/`TTYPE`/`NAWS` negotiation, Line & Live modes, and reorderable host list (`Ctrl+[/]`).
 - **UVC Capture**: USB Video Class camera viewer with fullscreen and JPEG snapshot capture to `/sdcard/Gadget3000/dcim`.
-- **File Manager**: 2-column browser defaulting to `/sdcard/Gadget3000` (with `/` toggle to SD root), text/image preview, file ops.
+- **File Manager**: 2-column browser defaulting to `/sdcard/Gadget3000` (with `/` toggle to SD root), text/JPEG/PNG image preview, file ops.
+- **Global Screenshot**: Press `Alt+P` or `PrintScreen` anywhere (including modals, KVM, and ELF apps) to save a lossless 1280×720 PNG to `/sdcard/Gadget3000/dcim/` (auto-synced to Nextcloud).
 - **Media Streaming**: Low-latency MJPEG / JPEG / H.264 stream viewer with PPA acceleration, fullscreen, snapshot, and reorderable streams (`Ctrl+[/]`).
 - **ToDo (Nextcloud Tasks)**: CalDAV (`VTODO`) task manager with selectable task list (auto-selects the 1st list if multiple exist), direct home-screen preview, offline SD cache, and CTag delta sync.
 - **Utility**:
@@ -51,6 +52,12 @@ python3 tools/convert_apple_dict.py
 
 ## Roadmap / Planned Features
 
+- [ ] **Serial Console Enhancements**
+  - Hex TX/RX view, saved command macros (AT / router / Linux quick-send presets), and XMODEM/YMODEM file transfer for embedded recovery.
+- [ ] **USB Serial Scanner Input**
+  - Barcode / QR code scanner support over USB Serial (CDC-ACM / VCP), routing scanned payloads into focused inputs, Markdown/Sheet cells, or search fields.
+- [ ] **Morse Code Straight Key & Iambic Key Support**
+  - Straight key and dual-paddle iambic keyer (Mode A / Mode B) input with adjustable WPM, audio sidetone, and live Morse decoding / text entry.
 - [ ] **KeePass Manager** (`.kdbx` Password Vault)
   - Offline KeePass KDBX 3.1 / 4.x vault reader & manager on SD card (Nextcloud WebDAV sync compatible), Argon2d/id + AES-256 / ChaCha20 decryption, TOTP (`otpauth://`) live code generator, auto-lock on sleep/idle, and optional USB HID / NanoKVM-USB auto-type.
 

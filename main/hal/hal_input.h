@@ -27,12 +27,18 @@ extern "C" {
 #define HAL_IS_QUIT_KEY(lv_key, mod, hid) \
     (((mod) & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0 && ((hid) == 0x14 || (lv_key) == 'q' || (lv_key) == 'Q'))
 
+/* Global screenshot chord: Alt + P or PrintScreen */
+#define HAL_IS_SCREENSHOT_KEY(lv_key, mod, hid) \
+    ((hid) == 0x46 || (lv_key) == HAL_KEY_PRINTSCREEN || \
+     (((mod) & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0 && ((hid) == 0x13 || (lv_key) == 'p' || (lv_key) == 'P')))
+
 /* Extended non-ASCII navigation & media passthrough keys */
-#define HAL_KEY_PGUP     0xE001
-#define HAL_KEY_PGDN     0xE002
-#define HAL_KEY_VOL_UP   0xE003
-#define HAL_KEY_VOL_DOWN 0xE004
-#define HAL_KEY_MUTE     0xE005
+#define HAL_KEY_PGUP        0xE001
+#define HAL_KEY_PGDN        0xE002
+#define HAL_KEY_VOL_UP      0xE003
+#define HAL_KEY_VOL_DOWN    0xE004
+#define HAL_KEY_MUTE        0xE005
+#define HAL_KEY_PRINTSCREEN 0xE006
 
 /* Active UI input source for bottom tooltip rendering (defaults to keyboard) */
 typedef enum {

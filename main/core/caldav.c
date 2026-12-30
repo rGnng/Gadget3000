@@ -45,7 +45,12 @@ static int64_t           s_tasks_next_retry_us = 0;
 static int64_t           s_events_next_retry_us = 0;
 static uint8_t           s_tasks_fail_cnt      = 0;
 static uint8_t           s_events_fail_cnt     = 0;
-static char              s_tasks_synced_ctag[96] = "";
+static char              s_tasks_synced_ctag[96]  = "";
+static char              s_tasks_snap_account[160] = "";
+static char              s_tasks_snap_href[160]    = "";
+static char              s_tasks_snap_name[48]     = "";
+static uint32_t          s_tasks_req_seq           = 0;
+static bool              s_tasks_list_persist_pending = false;
 static char              s_status[96] = "Not synced";
 
 static g3k_caldav_list_t  *s_lists    = NULL;
@@ -97,6 +102,22 @@ static void set_status(const char *msg)
     snprintf(s_status, sizeof(s_status), "%s", msg ? msg : "");
     s_gen++;
     xSemaphoreGive(s_mtx);
+}
+
+static bool caldav_strong_etag(const char *etag)
+{
+    if (!etag) return false;
+    size_t len = strlen(etag);
+    if (len < 2 || etag[0] != '"' || etag[len - 1] != '"' || len >= 95) return false;
+    return memchr(etag + 1, '"', len - 2) == NULL;
+}
+
+static bool tasks_snapshot_matches_locked(const char *req_account, const char *req_href)
+{
+    if (!req_href || !req_href[0] || !s_tasks_snap_href[0]) return false;
+    if (strcmp(s_tasks_snap_href, req_href) != 0) return false;
+    if (req_account && req_account[0] && strcmp(s_tasks_snap_account, req_account) != 0) return false;
+    return true;
 }
 
 /* ==================== URL & HTTP HELPERS ==================== */
@@ -677,7 +698,10 @@ static void save_todo_cache(void)
     if (!root) return;
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    cJSON_AddStringToObject(root, "tasks_ctag", s_tasks_synced_ctag);
+    cJSON_AddStringToObject(root, "tasks_ctag",   s_tasks_synced_ctag);
+    cJSON_AddStringToObject(root, "snap_account", s_tasks_snap_account);
+    cJSON_AddStringToObject(root, "snap_href",    s_tasks_snap_href);
+    cJSON_AddStringToObject(root, "snap_name",    s_tasks_snap_name);
     cJSON *jl = cJSON_AddArrayToObject(root, "lists");
     for (size_t i = 0; i < s_list_n; i++) {
         cJSON *it = cJSON_CreateObject();
@@ -782,6 +806,19 @@ void g3k_caldav_load_cache(void)
                     xSemaphoreTake(s_mtx, portMAX_DELAY);
                     const cJSON *jct = cJSON_GetObjectItemCaseSensitive(root, "tasks_ctag");
                     if (cJSON_IsString(jct)) snprintf(s_tasks_synced_ctag, sizeof(s_tasks_synced_ctag), "%s", jct->valuestring);
+                    const cJSON *jsa = cJSON_GetObjectItemCaseSensitive(root, "snap_account");
+                    const cJSON *jsh = cJSON_GetObjectItemCaseSensitive(root, "snap_href");
+                    const cJSON *jsn = cJSON_GetObjectItemCaseSensitive(root, "snap_name");
+                    if (cJSON_IsString(jsa)) snprintf(s_tasks_snap_account, sizeof(s_tasks_snap_account), "%s", jsa->valuestring);
+                    if (cJSON_IsString(jsh)) snprintf(s_tasks_snap_href, sizeof(s_tasks_snap_href), "%s", jsh->valuestring);
+                    if (cJSON_IsString(jsn)) snprintf(s_tasks_snap_name, sizeof(s_tasks_snap_name), "%s", jsn->valuestring);
+                    if (!s_tasks_snap_href[0]) {
+                        g3k_state_lock();
+                        snprintf(s_tasks_snap_account, sizeof(s_tasks_snap_account), "%s", g3k_state_get()->nextcloud.url);
+                        snprintf(s_tasks_snap_href, sizeof(s_tasks_snap_href), "%s", g3k_state_get()->settings.todo_cal_href);
+                        snprintf(s_tasks_snap_name, sizeof(s_tasks_snap_name), "%s", g3k_state_get()->settings.todo_cal_name);
+                        g3k_state_unlock();
+                    }
                     const cJSON *jl = cJSON_GetObjectItemCaseSensitive(root, "lists");
                     if (cJSON_IsArray(jl)) {
                         s_list_n = 0;
@@ -1049,7 +1086,9 @@ static bool report_finished(const char **cursor, const char *end)
 
 static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc, bool force)
 {
-    char href[160] = "", cname[48] = "", cur_ctag[96] = "";
+    char href[160] = "", cname[48] = "", cur_ctag[96] = "", account[160] = "";
+    snprintf(account, sizeof(account), "%s", nc ? nc->url : "");
+
     g3k_state_lock();
     snprintf(href, sizeof(href), "%s", g3k_state_get()->settings.todo_cal_href);
     snprintf(cname, sizeof(cname), "%s", g3k_state_get()->settings.todo_cal_name);
@@ -1060,9 +1099,11 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
         return false;
     }
 
-    /* CTag check: skip full REPORT download when remote list has not changed */
+    /* CTag check: skip full REPORT download only when snapshot already matches this account+list */
     bool ctag_unchanged = false;
+    uint32_t req_seq = 0;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
+    req_seq = s_tasks_req_seq;
     for (size_t i = 0; i < s_list_n; i++) {
         if (strcmp(s_lists[i].href, href) == 0) {
             snprintf(cur_ctag, sizeof(cur_ctag), "%s", s_lists[i].ctag);
@@ -1070,7 +1111,8 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
         }
     }
     if (!force && cur_ctag[0] && s_tasks_synced_ctag[0] &&
-        strcmp(cur_ctag, s_tasks_synced_ctag) == 0 && s_task_n > 0) {
+        strcmp(cur_ctag, s_tasks_synced_ctag) == 0 && s_task_n > 0 &&
+        tasks_snapshot_matches_locked(account, href)) {
         ctag_unchanged = true;
         snprintf(s_status, sizeof(s_status), "%s (%u)", cname[0] ? cname : "Tasks", (unsigned)s_task_n);
         s_gen++;
@@ -1149,11 +1191,26 @@ static bool fetch_tasks_sync(esp_http_client_handle_t cli, const g3k_nextcloud_s
 
     if (cnt > 1) qsort(tmp, cnt, sizeof(g3k_caldav_task_t), cmp_task);
 
+    /* Reject stale completion if requested list changed while REPORT was in flight */
+    char cur_href[160] = "";
+    g3k_state_lock();
+    snprintf(cur_href, sizeof(cur_href), "%s", g3k_state_get()->settings.todo_cal_href);
+    g3k_state_unlock();
+
     xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_tasks_req_seq != req_seq || strcmp(cur_href, href) != 0) {
+        xSemaphoreGive(s_mtx);
+        free(tmp);
+        ESP_LOGW(TAG, "Discarding stale VTODO report for '%s' (now requesting '%s')", href, cur_href);
+        return false;
+    }
     g3k_caldav_task_t *old = s_tasks;
     s_tasks = tmp;
     s_task_cap = tmp_cap;
     s_task_n = cnt;
+    snprintf(s_tasks_snap_account, sizeof(s_tasks_snap_account), "%s", account);
+    snprintf(s_tasks_snap_href, sizeof(s_tasks_snap_href), "%s", href);
+    snprintf(s_tasks_snap_name, sizeof(s_tasks_snap_name), "%s", cname);
     snprintf(s_tasks_synced_ctag, sizeof(s_tasks_synced_ctag), "%s", cur_ctag);
     snprintf(s_status, sizeof(s_status), "%s (%u)", cname[0] ? cname : "Tasks", (unsigned)s_task_n);
     s_gen++;
@@ -1481,6 +1538,14 @@ static bool toggle_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
     if (out_new_etag && etag_sz) out_new_etag[0] = '\0';
     if (out_conflict) *out_conflict = false;
 
+    /* Require a strong cached validator for the version being toggled.
+     * Without one we cannot prove another client did not edit this task first. */
+    if (!caldav_strong_etag(t->etag)) {
+        ESP_LOGW(TAG, "Refusing toggle on %s without strong cached ETag ('%s')", t->uid, t->etag);
+        if (out_conflict) *out_conflict = true;
+        return false;
+    }
+
     char url[400];
     build_full_url(url, sizeof(url), nc->url, t->href);
 
@@ -1495,9 +1560,9 @@ static bool toggle_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
         return false;
     }
 
-    /* Detect concurrent modification since last sync before uploading */
-    if (t->etag[0] && get_etag[0] && strcmp(t->etag, get_etag) != 0) {
-        ESP_LOGW(TAG, "ETag conflict on %s (cached=%s remote=%s) — aborting overwrite",
+    /* Require a matching strong validator from GET before issuing conditional PUT */
+    if (!caldav_strong_etag(get_etag) || strcmp(t->etag, get_etag) != 0) {
+        ESP_LOGW(TAG, "ETag validation failed on %s (cached=%s remote=%s) — aborting overwrite",
                  t->uid, t->etag, get_etag);
         free(orig);
         if (out_conflict) *out_conflict = true;
@@ -1521,13 +1586,12 @@ static bool toggle_vtodo_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
         return false;
     }
 
-    const char *if_match = t->etag[0] ? t->etag : (get_etag[0] ? get_etag : NULL);
     int pst = caldav_http_req_ex(cli, url, HTTP_METHOD_PUT, NULL,
-                                 "text/calendar; charset=utf-8", if_match, patched,
+                                 "text/calendar; charset=utf-8", t->etag, patched,
                                  NULL, NULL, out_new_etag, etag_sz);
     free(patched);
     ESP_LOGI(TAG, "PATCH+PUT VTODO %s (If-Match=%s) -> HTTP %d",
-             t->uid, if_match ? if_match : "none", pst);
+             t->uid, t->etag, pst);
     if (pst == 412 && out_conflict) *out_conflict = true;
     return (pst >= 200 && pst < 300);
 }
@@ -1650,6 +1714,10 @@ static void caldav_worker_task(void *pv)
         if (ok) {
             s_tasks_fail_cnt = 0;
             s_tasks_next_retry_us = 0;
+            if (s_tasks_list_persist_pending) {
+                s_tasks_list_persist_pending = false;
+                g3k_state_save_settings();
+            }
         } else {
             static const uint32_t k_backoff_s[5] = { 30, 60, 120, 300, 600 };
             uint8_t idx = s_tasks_fail_cnt < 5 ? s_tasks_fail_cnt : 4;
@@ -1661,16 +1729,22 @@ static void caldav_worker_task(void *pv)
     } else if (job->kind == JOB_TOGGLE_TASK) {
         g3k_caldav_task_t t = {0};
         bool found = false;
+        char req_href[160] = "";
+        g3k_state_lock();
+        snprintf(req_href, sizeof(req_href), "%s", g3k_state_get()->settings.todo_cal_href);
+        g3k_state_unlock();
         xSemaphoreTake(s_mtx, portMAX_DELAY);
-        for (size_t i = 0; i < s_task_n; i++) {
-            if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
-                /* Mark pending (rendered gray in UI) WITHOUT flipping completed until server confirms */
-                s_tasks[i].pending = true;
-                t = s_tasks[i];
-                t.completed = !s_tasks[i].completed;
-                found = true;
-                s_gen++;
-                break;
+        if (tasks_snapshot_matches_locked(nc.url, req_href)) {
+            for (size_t i = 0; i < s_task_n; i++) {
+                if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
+                    /* Mark pending (rendered gray in UI) WITHOUT flipping completed until server confirms */
+                    s_tasks[i].pending = true;
+                    t = s_tasks[i];
+                    t.completed = !s_tasks[i].completed;
+                    found = true;
+                    s_gen++;
+                    break;
+                }
             }
         }
         xSemaphoreGive(s_mtx);
@@ -1751,23 +1825,32 @@ static void caldav_worker_task(void *pv)
     } else if (job->kind == JOB_DELETE_TASK) {
         char href[224] = "";
         char etag[96]  = "";
+        char req_href[160] = "";
+        g3k_state_lock();
+        snprintf(req_href, sizeof(req_href), "%s", g3k_state_get()->settings.todo_cal_href);
+        g3k_state_unlock();
+        bool snap_ok = false;
         xSemaphoreTake(s_mtx, portMAX_DELAY);
-        for (size_t i = 0; i < s_task_n; i++) {
-            if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
-                snprintf(href, sizeof(href), "%s", s_tasks[i].href);
-                snprintf(etag, sizeof(etag), "%s", s_tasks[i].etag);
-                size_t len = strlen(etag);
-                if (len < 2 || etag[0] != '"' || etag[len - 1] != '"' ||
-                    len == sizeof(etag) - 1 || memchr(etag + 1, '"', len - 2)) {
-                    etag[0] = '\0';
+        snap_ok = tasks_snapshot_matches_locked(nc.url, req_href);
+        if (snap_ok) {
+            for (size_t i = 0; i < s_task_n; i++) {
+                if (strcmp(s_tasks[i].uid, job->arg1) == 0) {
+                    snprintf(href, sizeof(href), "%s", s_tasks[i].href);
+                    snprintf(etag, sizeof(etag), "%s", s_tasks[i].etag);
+                    if (!caldav_strong_etag(etag)) {
+                        etag[0] = '\0';
+                    }
+                    s_tasks[i].pending = href[0] && etag[0];
+                    s_gen++;
+                    break;
                 }
-                s_tasks[i].pending = href[0] && etag[0];
-                s_gen++;
-                break;
             }
         }
         xSemaphoreGive(s_mtx);
-        if (!href[0] || !etag[0]) {
+        if (!snap_ok) {
+            ok = false;
+            set_status("Task list changed - refresh required");
+        } else if (!href[0] || !etag[0]) {
             /* A fresh tag may describe someone else's edit. Require a new user action. */
             ok = false;
             if (fetch_tasks_sync(session, &nc, true)) set_status("Refreshed. Review before deleting");
@@ -1888,9 +1971,24 @@ esp_err_t g3k_caldav_sync_tasks_if_stale_async(void)
     return spawn_job(j);
 }
 
+static bool current_tasks_snapshot_matches(void)
+{
+    char req_account[160] = "", req_href[160] = "";
+    g3k_state_lock();
+    snprintf(req_account, sizeof(req_account), "%s", g3k_state_get()->nextcloud.url);
+    snprintf(req_href, sizeof(req_href), "%s", g3k_state_get()->settings.todo_cal_href);
+    g3k_state_unlock();
+    ensure_init();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool match = tasks_snapshot_matches_locked(req_account, req_href);
+    xSemaphoreGive(s_mtx);
+    return match;
+}
+
 esp_err_t g3k_caldav_toggle_task_async(const char *uid)
 {
     if (!uid || !uid[0]) return ESP_ERR_INVALID_ARG;
+    if (!current_tasks_snapshot_matches()) return ESP_ERR_INVALID_STATE;
     caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
     if (!j) return ESP_ERR_NO_MEM;
     j->kind = JOB_TOGGLE_TASK;
@@ -1901,6 +1999,7 @@ esp_err_t g3k_caldav_toggle_task_async(const char *uid)
 esp_err_t g3k_caldav_create_task_async(const char *summary, const char *due_ymd)
 {
     if (!summary || !summary[0]) return ESP_ERR_INVALID_ARG;
+    if (!current_tasks_snapshot_matches()) return ESP_ERR_INVALID_STATE;
     caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
     if (!j) return ESP_ERR_NO_MEM;
     j->kind = JOB_CREATE_TASK;
@@ -1912,6 +2011,7 @@ esp_err_t g3k_caldav_create_task_async(const char *summary, const char *due_ymd)
 esp_err_t g3k_caldav_delete_task_async(const char *uid)
 {
     if (!uid || !uid[0]) return ESP_ERR_INVALID_ARG;
+    if (!current_tasks_snapshot_matches()) return ESP_ERR_INVALID_STATE;
     caldav_job_t *j = calloc(1, sizeof(caldav_job_t));
     if (!j) return ESP_ERR_NO_MEM;
     j->kind = JOB_DELETE_TASK;
@@ -1961,6 +2061,8 @@ esp_err_t g3k_caldav_sync_events_if_stale_async(int year, int month)
 esp_err_t g3k_caldav_select_task_list(size_t vtodo_idx)
 {
     ensure_init();
+    if (s_busy) return ESP_ERR_INVALID_STATE;
+
     g3k_caldav_list_t chosen = {0};
     bool ok = false;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -1974,20 +2076,42 @@ esp_err_t g3k_caldav_select_task_list(size_t vtodo_idx)
         }
         vi++;
     }
-    if (ok) {
-        s_tasks_synced_ctag[0] = '\0';
-        s_last_tasks_sync_us = 0;
-    }
     xSemaphoreGive(s_mtx);
     if (!ok) return ESP_ERR_NOT_FOUND;
 
+    char prev_href[160] = "", prev_name[48] = "";
     g3k_state_lock();
+    snprintf(prev_href, sizeof(prev_href), "%s", g3k_state_get()->settings.todo_cal_href);
+    snprintf(prev_name, sizeof(prev_name), "%s", g3k_state_get()->settings.todo_cal_name);
     snprintf(g3k_state_get()->settings.todo_cal_href, sizeof(g3k_state_get()->settings.todo_cal_href), "%s", chosen.href);
     snprintf(g3k_state_get()->settings.todo_cal_name, sizeof(g3k_state_get()->settings.todo_cal_name), "%s", chosen.name);
     g3k_state_unlock();
-    g3k_state_save_settings();
 
-    g3k_caldav_sync_tasks_async();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    char prev_ctag[96];
+    snprintf(prev_ctag, sizeof(prev_ctag), "%s", s_tasks_synced_ctag);
+    int64_t prev_sync_us = s_last_tasks_sync_us;
+    s_tasks_synced_ctag[0] = '\0';
+    s_last_tasks_sync_us = 0;
+    s_tasks_req_seq++;
+    s_tasks_list_persist_pending = true;
+    s_gen++;
+    xSemaphoreGive(s_mtx);
+
+    esp_err_t err = g3k_caldav_sync_tasks_async();
+    if (err != ESP_OK) {
+        g3k_state_lock();
+        snprintf(g3k_state_get()->settings.todo_cal_href, sizeof(g3k_state_get()->settings.todo_cal_href), "%s", prev_href);
+        snprintf(g3k_state_get()->settings.todo_cal_name, sizeof(g3k_state_get()->settings.todo_cal_name), "%s", prev_name);
+        g3k_state_unlock();
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        snprintf(s_tasks_synced_ctag, sizeof(s_tasks_synced_ctag), "%s", prev_ctag);
+        s_last_tasks_sync_us = prev_sync_us;
+        s_tasks_list_persist_pending = false;
+        s_gen++;
+        xSemaphoreGive(s_mtx);
+        return err;
+    }
     return ESP_OK;
 }
 
@@ -2044,6 +2168,43 @@ size_t g3k_caldav_get_tasks(g3k_caldav_task_t *out, size_t max_cnt)
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     size_t n = s_task_n < max_cnt ? s_task_n : max_cnt;
     if (out && n > 0) memcpy(out, s_tasks, n * sizeof(g3k_caldav_task_t));
+    xSemaphoreGive(s_mtx);
+    return n;
+}
+
+size_t g3k_caldav_get_tasks_snapshot(g3k_caldav_task_t *out, size_t max_cnt,
+                                     g3k_caldav_task_snap_info_t *info)
+{
+    ensure_init();
+    char req_account[160] = "", req_href[160] = "", req_name[48] = "";
+    g3k_state_lock();
+    snprintf(req_account, sizeof(req_account), "%s", g3k_state_get()->nextcloud.url);
+    snprintf(req_href, sizeof(req_href), "%s", g3k_state_get()->settings.todo_cal_href);
+    snprintf(req_name, sizeof(req_name), "%s", g3k_state_get()->settings.todo_cal_name);
+    g3k_state_unlock();
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool match = tasks_snapshot_matches_locked(req_account, req_href);
+    size_t n = 0;
+    if (match) {
+        n = s_task_n < max_cnt ? s_task_n : max_cnt;
+        if (out && n > 0) memcpy(out, s_tasks, n * sizeof(g3k_caldav_task_t));
+    }
+    if (info) {
+        memset(info, 0, sizeof(*info));
+        info->matches_requested = match;
+        info->count = match ? s_task_n : 0;
+        if (match) {
+            snprintf(info->account, sizeof(info->account), "%s", s_tasks_snap_account);
+            snprintf(info->list_href, sizeof(info->list_href), "%s", s_tasks_snap_href);
+            snprintf(info->list_name, sizeof(info->list_name), "%s",
+                     s_tasks_snap_name[0] ? s_tasks_snap_name : req_name);
+        } else {
+            snprintf(info->account, sizeof(info->account), "%s", req_account);
+            snprintf(info->list_href, sizeof(info->list_href), "%s", req_href);
+            snprintf(info->list_name, sizeof(info->list_name), "%s", req_name);
+        }
+    }
     xSemaphoreGive(s_mtx);
     return n;
 }

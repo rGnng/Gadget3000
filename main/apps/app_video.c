@@ -1505,20 +1505,19 @@ static void do_snapshot(void)
     if (!hal_sdcard_is_mounted()) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No SD card"); return; }
     if (!s_last_jpg || s_last_jpg_len == 0) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No JPEG frame"); return; }
 
-    hal_sdcard_ensure_default_dirs();
-    time_t now = 0; struct tm tm_now = {0};
-    time(&now); localtime_r(&now, &tm_now);
-    char fname[64], full[128];
-    snprintf(fname, sizeof(fname), "CAM_%04d%02d%02d_%02d%02d%02d.jpg",
-             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
-    snprintf(full, sizeof(full), "%s/%s", G3K_DIR_DCIM, fname);
-
+    char fname[64] = {0};
+    bool ok = false;
     if (s_meta_mtx && xSemaphoreTake(s_meta_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-        FILE *f = fopen(full, "wb");
-        if (f) { fwrite(s_last_jpg, 1, s_last_jpg_len, f); fclose(f); g3k_nextcloud_notify_dirty(); hal_audio_play(HAL_SFX_SHUTTER); ui_shell_toast(fname); }
-        else   { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("Write error"); }
+        ok = hal_sdcard_save_dcim_file("CAM", "jpg", s_last_jpg, s_last_jpg_len, fname, sizeof(fname));
         xSemaphoreGive(s_meta_mtx);
+    }
+    if (ok) {
+        g3k_nextcloud_notify_dirty();
+        hal_audio_play(HAL_SFX_SHUTTER);
+        ui_shell_toast(fname);
+    } else {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Write error");
     }
 }
 

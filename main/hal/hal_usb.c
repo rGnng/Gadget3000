@@ -538,14 +538,14 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
         const uint8_t *rep = (len == 9 && report[0] >= 1 && report[0] <= 4) ? (report + 1) : report;
         uint8_t mod = rep[0];
 
-        /* Reserve Alt+Z (menu) and Alt+Q (exit) for Gadget3000 even during raw KVM capture */
+        /* Reserve Alt+Z (menu), Alt+Q (exit), and Alt+P / PrintScreen (screenshot) even during raw capture */
         bool has_local_chord = false;
-        if ((mod & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0) {
-            for (int k = 0; k < 6; k++) {
-                if (rep[2 + k] == 0x1D || rep[2 + k] == 0x14) {
-                    has_local_chord = true;
-                    break;
-                }
+        bool has_alt = (mod & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0;
+        for (int k = 0; k < 6; k++) {
+            uint8_t kc = rep[2 + k];
+            if (kc == 0x46 || (has_alt && (kc == 0x1D || kc == 0x14 || kc == 0x13))) {
+                has_local_chord = true;
+                break;
             }
         }
         if (!has_local_chord && hal_input_dispatch_raw_kbd(mod, &rep[2], false)) {

@@ -281,8 +281,9 @@ static void tab5_kbd_task(void *arg)
                 }
                 if (ev[0] == 0xFF && ev[1] == 0xFF) break;
                 if (ev[1] != 0x00 && ev[1] != 0xFF) {
-                    bool is_local = ((ev[0] & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0) &&
-                                    (ev[1] == 0x1D || ev[1] == 0x14);
+                    bool is_local = (ev[1] == 0x46) ||
+                                    (((ev[0] & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0) &&
+                                     (ev[1] == 0x1D || ev[1] == 0x14 || ev[1] == 0x13));
                     uint8_t keys6[6] = { ev[1], 0, 0, 0, 0, 0 };
                     if (is_local || !hal_input_dispatch_raw_kbd(ev[0], keys6, true)) {
                         hal_input_push_hid_key(ev[0], ev[1]);

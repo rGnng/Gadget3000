@@ -45,8 +45,9 @@ static lv_timer_t *s_poll_tmr    = NULL;
 static lv_obj_t   *s_modal_scrim = NULL;
 static lv_obj_t   *s_modal_ta    = NULL;
 
-static g3k_caldav_task_t *s_all_tasks = NULL;
-static size_t             s_all_cap   = 0;
+static g3k_caldav_task_t          *s_all_tasks = NULL;
+static g3k_caldav_task_snap_info_t s_snap_info;
+static size_t                      s_all_cap   = 0;
 static size_t             s_all_n     = 0;
 static size_t            *s_vis_idx   = NULL;
 static size_t             s_vis_cap   = 0;
@@ -94,7 +95,7 @@ static void refresh_snapshot(void)
     if (!s_all_tasks || !s_vis_idx) { s_all_n = 0; s_vis_n = 0; return; }
 
     size_t cap = s_all_cap < s_vis_cap ? s_all_cap : s_vis_cap;
-    s_all_n = g3k_caldav_get_tasks(s_all_tasks, cap);
+    s_all_n = g3k_caldav_get_tasks_snapshot(s_all_tasks, cap, &s_snap_info);
     s_vis_n = 0;
     for (size_t i = 0; i < s_all_n; i++) {
         bool keep = (s_filter == TODO_FILTER_ALL) ||
@@ -119,6 +120,10 @@ static const g3k_caldav_task_t *selected_task(void)
 
 static void do_toggle_selected(void)
 {
+    if (!s_snap_info.matches_requested) {
+        ui_shell_toast("List not loaded - press R");
+        return;
+    }
     const g3k_caldav_task_t *t = selected_task();
     if (!t || !t->uid[0] || t->pending) return;
     hal_audio_play(HAL_SFX_CONFIRM);
@@ -129,6 +134,10 @@ static void do_toggle_selected(void)
 
 static void do_delete_selected(void)
 {
+    if (!s_snap_info.matches_requested) {
+        ui_shell_toast("List not loaded - press R");
+        return;
+    }
     const g3k_caldav_task_t *t = selected_task();
     if (!t || !t->uid[0]) return;
     hal_audio_play(HAL_SFX_BACK);
@@ -145,16 +154,14 @@ static void render_detail(void)
     if (!s_det_title || !s_det_meta || !s_det_desc) return;
     const g3k_caldav_task_t *t = selected_task();
     if (!t) {
-        lv_label_set_text(s_det_title, "ToDo");
-        lv_label_set_text(s_det_meta, "Press N to create a task");
+        lv_label_set_text(s_det_title, s_snap_info.list_name[0] ? s_snap_info.list_name : "ToDo");
+        lv_label_set_text(s_det_meta,
+            s_snap_info.matches_requested ? "Press N to create a task" : "Sync list (R) before editing");
         lv_label_set_text(s_det_desc, "");
         return;
     }
 
-    char cal_name[48] = "";
-    g3k_state_lock();
-    snprintf(cal_name, sizeof(cal_name), "%s", g3k_state_get()->settings.todo_cal_name);
-    g3k_state_unlock();
+    const char *cal_name = s_snap_info.list_name;
 
     lv_label_set_text(s_det_title, t->summary[0] ? t->summary : "(Untitled)");
 
@@ -188,18 +195,16 @@ static void render_all(void)
         lv_obj_set_style_bg_opa(s_flt_bar[i], act ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
 
-    /* Single clean list header label (no duplication!) */
+    /* Single clean list header label published together with the active snapshot */
     if (s_lbl_list) {
-        char cal_name[48] = "";
-        g3k_state_lock();
-        snprintf(cal_name, sizeof(cal_name), "%s", g3k_state_get()->settings.todo_cal_name);
-        g3k_state_unlock();
-
+        const char *cal_name = s_snap_info.list_name[0] ? s_snap_info.list_name : "Tasks";
         char hdr[64];
         if (g3k_caldav_is_busy()) {
             snprintf(hdr, sizeof(hdr), "Syncing...");
+        } else if (!s_snap_info.matches_requested && s_snap_info.list_href[0]) {
+            snprintf(hdr, sizeof(hdr), "%.36s (offline)", cal_name);
         } else {
-            snprintf(hdr, sizeof(hdr), "%.40s (%u)", cal_name[0] ? cal_name : "Tasks", (unsigned)s_vis_n);
+            snprintf(hdr, sizeof(hdr), "%.40s (%u)", cal_name, (unsigned)s_vis_n);
         }
         lv_label_set_text(s_lbl_list, hdr);
     }
@@ -212,7 +217,9 @@ static void render_all(void)
             g3k_state_unlock();
             lv_label_set_text(s_lbl_empty,
                 !nc_cfg ? "Configure Nextcloud in Settings (Alt+Z)" :
-                (g3k_caldav_is_busy() ? "Syncing Nextcloud Tasks..." : "No tasks"));
+                (g3k_caldav_is_busy() ? "Syncing Nextcloud Tasks..." :
+                (!s_snap_info.matches_requested && s_snap_info.list_href[0]
+                    ? "List not synced yet (press R to retry)" : "No tasks")));
             lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
         }
         for (int i = 0; i < TODO_VIS_ROWS; i++) lv_obj_add_flag(s_row_box[i], LV_OBJ_FLAG_HIDDEN);
@@ -328,6 +335,10 @@ static void new_modal_commit_cb(const char *utf8, void *ctx)
 static void open_new_modal(void)
 {
     if (s_modal_scrim || !s_root) return;
+    if (!s_snap_info.matches_requested) {
+        ui_shell_toast("List not loaded - press R");
+        return;
+    }
     const g3k_fonts_t *f = g3k_fonts_get();
 
     s_modal_scrim = lv_obj_create(lv_layer_top());
@@ -373,8 +384,13 @@ static void open_new_modal(void)
 static void on_pick_list(void *ud)
 {
     size_t idx = (size_t)(uintptr_t)ud;
-    g3k_caldav_select_task_list(idx);
-    ui_shell_toast("Switching task list...");
+    if (g3k_caldav_select_task_list(idx) == ESP_OK) {
+        refresh_snapshot();
+        render_all();
+        ui_shell_toast("Switching task list...");
+    } else {
+        ui_shell_toast("Sync busy...");
+    }
 }
 
 static void open_list_picker(void)

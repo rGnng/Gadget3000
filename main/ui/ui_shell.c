@@ -21,6 +21,7 @@
 #include "core/fonts.h"
 #include "core/ime.h"
 #include "core/theme.h"
+#include "core/screenshot.h"
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
 #include "hal/hal_audio.h"
@@ -1124,6 +1125,12 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
     bool ctrl  = (mod & (HAL_MOD_LCTRL  | HAL_MOD_RCTRL))  != 0;
     bool shift = (mod & (HAL_MOD_LSHIFT | HAL_MOD_RSHIFT)) != 0;
     bool alt   = (mod & (HAL_MOD_LALT   | HAL_MOD_RALT))   != 0;
+
+    /* 0a. Global screenshot shortcut: Alt+P or PrintScreen (works across all apps & modals) */
+    if (HAL_IS_SCREENSHOT_KEY(lv_key, mod, hid)) {
+        g3k_screenshot_take_async();
+        return true;
+    }
 
     /* 0. Global IME switch shortcuts:
      *    Ctrl + Space         -> toggle Chinese <-> English (A <-> 拼/五)

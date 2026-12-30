@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "cJSON.h"
@@ -75,18 +76,97 @@ bool g3k_sd_config_exists(void)
     return stat(G3K_CONFIG_PATH, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+static bool sd_config_file_valid_json_obj(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 64 * 1024 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return false; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return false; }
+    size_t rd = fread(buf, 1, (size_t)sz, fp);
+    bool io_err = (rd != (size_t)sz) || (ferror(fp) != 0);
+    fclose(fp);
+    if (io_err) { free(buf); return false; }
+    buf[rd] = '\0';
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    bool ok = (root != NULL && cJSON_IsObject(root));
+    if (root) cJSON_Delete(root);
+    return ok;
+}
+
 esp_err_t g3k_sd_config_load(void)
 {
     if (!hal_sdcard_is_mounted()) return ESP_ERR_INVALID_STATE;
 
+    io_lock();
+    errno = 0;
     FILE *fp = fopen(G3K_CONFIG_PATH, "rb");
-    if (!fp) return ESP_ERR_NOT_FOUND;
+    if (!fp) {
+        int open_err = errno;
+        if (open_err != ENOENT) {
+            io_unlock();
+            ESP_LOGW(TAG, "Cannot open %s (errno=%d)", G3K_CONFIG_PATH, open_err);
+            return ESP_FAIL;
+        }
 
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || sz > 64 * 1024) {
+        /* Confirmed ENOENT on config.json: check for interrupted atomic swap (.tmp / .bak) */
+        char tmp_path[128], bak_path[128];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", G3K_CONFIG_PATH);
+        snprintf(bak_path, sizeof(bak_path), "%s.bak", G3K_CONFIG_PATH);
+
+        struct stat st;
+        errno = 0;
+        bool has_tmp = (stat(tmp_path, &st) == 0);
+        if (!has_tmp && errno != ENOENT) {
+            io_unlock();
+            ESP_LOGW(TAG, "Cannot stat %s (errno=%d)", tmp_path, errno);
+            return ESP_FAIL;
+        }
+        errno = 0;
+        bool has_bak = (stat(bak_path, &st) == 0);
+        if (!has_bak && errno != ENOENT) {
+            io_unlock();
+            ESP_LOGW(TAG, "Cannot stat %s (errno=%d)", bak_path, errno);
+            return ESP_FAIL;
+        }
+
+        if (!has_tmp && !has_bak) {
+            io_unlock();
+            return ESP_ERR_NOT_FOUND;
+        }
+
+        if (has_tmp && sd_config_file_valid_json_obj(tmp_path)) {
+            if (rename(tmp_path, G3K_CONFIG_PATH) == 0) {
+                if (has_bak) unlink(bak_path);
+                ESP_LOGW(TAG, "Recovered interrupted config save from %s", tmp_path);
+                fp = fopen(G3K_CONFIG_PATH, "rb");
+            }
+        }
+        if (!fp && has_bak && sd_config_file_valid_json_obj(bak_path)) {
+            if (rename(bak_path, G3K_CONFIG_PATH) == 0) {
+                ESP_LOGW(TAG, "Recovered config backup from %s", bak_path);
+                fp = fopen(G3K_CONFIG_PATH, "rb");
+            }
+        }
+        if (!fp) {
+            io_unlock();
+            ESP_LOGW(TAG, "Recovery files present but unable to restore %s", G3K_CONFIG_PATH);
+            return ESP_FAIL;
+        }
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
         fclose(fp);
+        io_unlock();
+        return ESP_FAIL;
+    }
+    long sz = ftell(fp);
+    if (fseek(fp, 0, SEEK_SET) != 0 || sz <= 0 || sz > 64 * 1024) {
+        fclose(fp);
+        io_unlock();
         ESP_LOGW(TAG, "Invalid config size (%ld)", sz);
         return ESP_ERR_INVALID_SIZE;
     }
@@ -94,10 +174,19 @@ esp_err_t g3k_sd_config_load(void)
     char *buf = malloc((size_t)sz + 1);
     if (!buf) {
         fclose(fp);
+        io_unlock();
         return ESP_ERR_NO_MEM;
     }
     size_t rd = fread(buf, 1, (size_t)sz, fp);
+    bool rd_err = (rd != (size_t)sz) || (ferror(fp) != 0);
     fclose(fp);
+    io_unlock();
+
+    if (rd_err) {
+        free(buf);
+        ESP_LOGW(TAG, "Read error on %s", G3K_CONFIG_PATH);
+        return ESP_FAIL;
+    }
     buf[rd] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
@@ -504,10 +593,11 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_Delete(root);
     if (!json) return ESP_ERR_NO_MEM;
 
-    /* Atomic write: write tmp -> fsync -> rename (serialized across tasks) */
+    /* Atomic write: write tmp -> flush/fsync/close -> backup orig to .bak -> rename tmp -> unlink .bak */
     io_lock();
-    char tmp_path[128];
+    char tmp_path[128], bak_path[128];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", G3K_CONFIG_PATH);
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", G3K_CONFIG_PATH);
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
@@ -517,24 +607,55 @@ esp_err_t g3k_sd_config_save(void)
         return ESP_FAIL;
     }
     size_t len = strlen(json);
-    size_t wr = fwrite(json, 1, len, fp);
-    fputc('\n', fp);
-    fflush(fp);
-    fsync(fileno(fp));
-    fclose(fp);
+    bool io_err = false;
+    if (fwrite(json, 1, len, fp) != len) io_err = true;
+    if (!io_err && fputc('\n', fp) == EOF) io_err = true;
+    if (!io_err && ferror(fp) != 0) io_err = true;
+    if (!io_err && fflush(fp) != 0) io_err = true;
+    if (!io_err && fsync(fileno(fp)) != 0) io_err = true;
+    if (fclose(fp) != 0) io_err = true;
     cJSON_free(json);
 
-    if (wr != len) {
+    if (io_err) {
         unlink(tmp_path);
+        io_unlock();
+        ESP_LOGW(TAG, "Write/sync failed for %s", tmp_path);
+        return ESP_FAIL;
+    }
+
+    struct stat st;
+    errno = 0;
+    bool had_orig = (stat(G3K_CONFIG_PATH, &st) == 0);
+    if (!had_orig && errno != ENOENT) {
+        unlink(tmp_path);
+        io_unlock();
+        ESP_LOGW(TAG, "Cannot stat %s before replace (errno=%d)", G3K_CONFIG_PATH, errno);
+        return ESP_FAIL;
+    }
+
+    if (had_orig) {
+        unlink(bak_path);
+        if (rename(G3K_CONFIG_PATH, bak_path) != 0) {
+            unlink(tmp_path);
+            io_unlock();
+            ESP_LOGW(TAG, "Backup rename failed for %s", G3K_CONFIG_PATH);
+            return ESP_FAIL;
+        }
+    }
+
+    if (rename(tmp_path, G3K_CONFIG_PATH) != 0) {
+        if (had_orig && rename(bak_path, G3K_CONFIG_PATH) == 0) {
+            unlink(tmp_path);
+            ESP_LOGW(TAG, "Atomic rename failed for %s (original restored)", G3K_CONFIG_PATH);
+        } else {
+            ESP_LOGW(TAG, "Atomic rename failed for %s (kept recovery files)", G3K_CONFIG_PATH);
+        }
         io_unlock();
         return ESP_FAIL;
     }
 
-    unlink(G3K_CONFIG_PATH);
-    if (rename(tmp_path, G3K_CONFIG_PATH) != 0) {
-        io_unlock();
-        ESP_LOGW(TAG, "Atomic rename failed for %s", G3K_CONFIG_PATH);
-        return ESP_FAIL;
+    if (had_orig) {
+        unlink(bak_path);
     }
     io_unlock();
 

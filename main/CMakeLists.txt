@@ -13,6 +13,7 @@ idf_component_register(
         "core/nc_push.c"
         "core/caldav.c"
         "core/httpd_cfg.c"
+        "core/screenshot.c"
         "hal/hal_power.c"
         "hal/hal_audio.c"
         "hal/hal_sdcard.c"

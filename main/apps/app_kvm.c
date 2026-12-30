@@ -534,20 +534,8 @@ static void capture_photo(void)
     }
     if (!copy || len == 0) { ui_shell_toast("Capture failed"); return; }
 
-    hal_sdcard_ensure_default_dirs();
-    time_t now = 0; struct tm tm_now = {0};
-    time(&now); localtime_r(&now, &tm_now);
-
-    char fname[64], full[128];
-    snprintf(fname, sizeof(fname), "KVM_%04d%02d%02d_%02d%02d%02d.jpg",
-             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
-    snprintf(full, sizeof(full), "%s/%s", G3K_DIR_DCIM, fname);
-
-    FILE *f = fopen(full, "wb");
-    if (f) {
-        fwrite(copy, 1, len, f);
-        fclose(f);
+    char fname[64] = {0};
+    if (hal_sdcard_save_dcim_file("KVM", "jpg", copy, len, fname, sizeof(fname))) {
         g3k_nextcloud_notify_dirty();
         hal_audio_play(HAL_SFX_SHUTTER);
         ui_shell_toast(fname);

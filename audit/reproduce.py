@@ -1,45 +1,24 @@
-"""Reproduce open findings from a63ddd6. The CalDAV fixture also checks the A11 fix."""
-from pathlib import Path
+"""Reproduce open findings on 880d4e5 using temporary host files and mocked I/O."""
 import runpy
-import subprocess
-import tempfile
+from unittest.mock import patch
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+tests = runpy.run_path(str(ROOT / "tests/test_audit_fixes.py"))
+extract, harness, run = (tests[k] for k in ("extract", "harness", "run_c"))
 
 
-def extract(path, start, end):
-    source = (ROOT / "main" / path).read_text()
-    i = source.index(start)
-    return source[i:source.index(end, i)]
-
-
-def harness(name):
-    # Reuse the repository's C fixtures and mocks. This also runs their baseline tests.
-    program = runpy.run_path(str(ROOT / "tests" / name))["program"]
-    return program[:program.index("int main(void)")]
-
-
-def run(program):
-    with tempfile.TemporaryDirectory() as folder:
-        subprocess.run(["cc", "-std=gnu11", "-Werror=implicit-function-declaration",
-                        "-x", "c", "-", "-lm", "-o", "check"],
-                       input=program, cwd=folder, text=True, check=True)
-        subprocess.run(["./check"], cwd=folder, check=True)
+def fixture(name):
+    """Reuse the firmware sections and mocks assembled by a regression test."""
+    test = tests[name]
+    programs = []
+    with patch.dict(test.__globals__, run_c=programs.append):
+        test()
+    return programs[0].split("int main(void)")[0]
 
 
 def sync():
-    nc = "core/nextcloud.c"
-    # Restore Pass C, omitted by the baseline test. Model a second client
-    # editing note.md after our PUT but before we read the folder ETag.
-    fixture = harness("test_sync.py")
-    before_save = fixture.index("        if (!ctx.local_io_err &&\n            (ctx.conflicts")
-    run(fixture[:before_save] + r"""
-        bool have_live_etag = true;
-        char live_root_etag[64] = "before";
-        #define nc_propfind_etag(c,u,out,n,st) \
-            (listing = START SELF FILE_XML("later") END, strcpy(out,"after"), *(st)=207, ESP_OK)
-""" + extract(nc, "        /* Pass C:", "        if (!ctx.local_io_err &&\n            (ctx.conflicts")
-        + fixture[before_save:] + r"""
+    run(harness("test_sync.py") + r"""
 int main(void) {
     scenario(7);  // cached "local"
     char baseline[] = BASE;
@@ -55,195 +34,6 @@ int main(void) {
     listing = START SELF END;
     assert(!run() && !puts_count && access("note.md", F_OK) && errno == ENOENT);
     puts("A1  Equal-length edit skipped and then removed after remote deletion");
-
-    scenario(8);
-    listing = baseline;
-    write_local("note.md", "edited");
-    assert(!run() && puts_count == 1 && strstr(listing, "later"));
-    nc_sync_ctx_t pre = {0};
-    bool dest_matched = cache_load(&pre, root_url);
-    bool need_remote_walk = false, local_error = false;
-    char live_root_etag[64] = "after";
-    assert(dest_matched && !strcmp(pre.root_etag, "after"));
-    assert(cache_find(&pre, "note.md"));
-    assert(!strcmp(cache_find(&pre, "note.md")->etag, "\"uploaded\""));
-    assert(!scan_local_changes(&pre, ".", "", 0, &local_error));
-    assert(!local_error && !cache_has_unseen(&pre));
-""" + extract(nc, "                if (!dest_matched || !pre.root_etag", "            } else {\n                ESP_LOGW") + r"""
-    assert(!need_remote_walk);
-    puts("A10 New folder ETag suppressed a walk despite a stale file ETag");
-    free(pre.items);
-}
-""")
-
-
-def storage():
-    sd = "core/sd_config.c"
-    run(r"""
-#include <assert.h>
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-typedef int esp_err_t;
-enum { ESP_OK, ESP_FAIL, ESP_ERR_NOT_FOUND, ESP_ERR_INVALID_STATE };
-#define hal_sdcard_is_mounted() 1
-#define G3K_CONFIG_PATH "config.json"
-#define io_lock()
-#define io_unlock()
-#define ESP_LOGW(...)
-#define ESP_LOGI(...)
-#define cJSON_free free
-#define save_wifi_nvs()
-#define g3k_nextcloud_notify_dirty() notifications++
-static int notifications, fail_rename, fail_sync;
-#define rename(a,b) (fail_rename ? -1 : rename(a,b))
-#define fsync(fd) (fail_sync ? -1 : fsync(fd))
-static int g3k_sd_config_save(void) {
-    char *json = strdup("{}");
-""" + extract(sd, "    /* Atomic write:", "    return ESP_OK;\n}") + r"""
-    return ESP_OK;
-}
-#define fopen(p,m) (errno=EIO, (FILE *)NULL)
-""" + extract(sd, "esp_err_t g3k_sd_config_load(", "    fseek(fp, 0, SEEK_END)") + r"""
-    abort();
-}
-#undef fopen
-""" + extract("core/sys_state.c", "esp_err_t g3k_state_load_sd(", "esp_err_t g3k_state_save_settings(") + r"""
-int main(void) {
-    FILE *fp = fopen(G3K_CONFIG_PATH, "wb");
-    assert(fp && fputs("{\"saved\":true}", fp) >= 0 && !fclose(fp));
-    assert(g3k_state_load_sd() == ESP_OK);
-    char buf[64];
-    fp = fopen(G3K_CONFIG_PATH, "rb");
-    assert(fp && fgets(buf, sizeof buf, fp) && !strcmp(buf, "{}\n") && !fclose(fp));
-    puts("A2  EIO on config open led to replacement with the default fixture");
-    fail_sync = 1;
-    notifications = 0;
-    assert(g3k_sd_config_save() == ESP_OK && notifications == 1);
-    fail_sync = 0;
-    fail_rename = 1;
-    assert(g3k_sd_config_save() == ESP_FAIL);
-    assert(access(G3K_CONFIG_PATH, F_OK) && errno == ENOENT);
-    puts("A3  Failed fsync reported success and failed rename left config.json missing");
-}
-""")
-
-
-def files():
-    fm = "apps/app_files.c"
-    run(r"""
-#include <assert.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <string.h>
-#include <dirent.h>
-#define G3K_DIR_ROOT "."
-""" + extract(fm, "#define FM_MAX_ENTRIES", "/* Clickable breadcrumb") +
-        extract(fm, "static void path_join(", "static const char *path_basename(") +
-        extract(fm, "static void selected_full_path(", "/* ==================== CURSOR MEMORY") + r"""
-int main(void) {
-    fm_entry_t entries[1] = {0};
-    s_entries = entries;
-    struct dirent entry = {0}, *ent = &entry;
-    memset(ent->d_name, 'a', 127);
-    strcpy(ent->d_name + 127, ".txt");
-""" + extract(fm, "            fm_entry_t *it = &s_entries[s_entry_count++];", "            if (ent->d_type") + r"""
-    char path[FM_PATH_MAX];
-    selected_full_path(path, sizeof path);
-    assert(strlen(path) == strlen(s_cwd) + 1 + 127);
-    assert(!strncmp(path + strlen(s_cwd) + 1, ent->d_name, 127));
-    puts("A4  Selected 131-byte name resolved to the 127-byte sibling path");
-}
-""")
-
-
-def tasks():
-    cal = "core/caldav.c"
-    # Match the production settings fields when compiling the list selector.
-    fixture = harness("test_caldav.py").replace(
-        "todo_cal_href[32],todo_cal_name[32]", "todo_cal_href[160],todo_cal_name[48]"
-    )
-    run(fixture + r"""
-typedef int esp_err_t;
-enum { ESP_OK, ESP_ERR_NOT_FOUND, ESP_ERR_INVALID_STATE, HTTP_METHOD_GET, HTTP_METHOD_PUT };
-#define g3k_state_save_settings()
-static int g3k_caldav_sync_tasks_async(void) { return ESP_ERR_INVALID_STATE; }
-#undef caldav_http_req_ex
-static int writes;
-static int request(int method, const char *tag, const char *payload, char **out, size_t *size) {
-    if (method == HTTP_METHOD_GET) {
-        *out = strdup("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:id0\r\nEND:VTODO\r\nEND:VCALENDAR\r\n");
-        *size = strlen(*out);
-        return 200;  // no ETag
-    }
-    assert(method == HTTP_METHOD_PUT && !tag && strstr(payload, "STATUS:COMPLETED"));
-    writes++;
-    return 204;
-}
-#define caldav_http_req_ex(c,u,m,d,t,tag,p,b,n,...) request(m,tag,p,b,n)
-""" + extract(cal, "static void format_utc_stamp(", "static bool put_vtodo_sync(") +
-        extract(cal, "esp_err_t g3k_caldav_select_task_list(", "bool g3k_caldav_is_busy(") + r"""
-int main(void) {
-    ensure_init();
-    s_list_n = 2;
-    s_lists[0].supports_vtodo = s_lists[1].supports_vtodo = true;
-    strcpy(s_lists[0].href, "/first");
-    strcpy(s_lists[1].href, "/second");
-    strcpy(state.settings.todo_cal_href, "/first");
-    make_report(1,"VTODO");
-    assert(fetch_tasks_sync(NULL, &nc, true) && s_task_n == 1);
-    assert(g3k_caldav_select_task_list(1) == ESP_OK);
-    assert(!strcmp(state.settings.todo_cal_href, "/second"));
-    assert(s_task_n == 1 && !strcmp(s_tasks[0].uid, "id0"));
-    puts("A5  List switch reported success despite a busy worker and retained the old task");
-
-    g3k_caldav_task_t task = s_tasks[0];
-    task.completed = true;
-    task.etag[0] = 0;
-    assert(toggle_vtodo_sync(NULL, &nc, &task, NULL, 0, NULL) && writes == 1);
-    puts("A6  Task toggle sent an unconditional PUT when both ETags were absent");
-
-    free(report); free(s_tasks); free(s_lists); free(s_events);
-}
-""")
-
-
-def table():
-    md = "apps/app_markdown.c"
-    run(r"""
-#include <assert.h>
-#include <ctype.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-#define G3K_DIR_NOTES "."
-#define heap_caps_realloc(p,n,c) realloc(p,n)
-#define ui_editor_get_text_len(e) 0
-#define ui_editor_get_text(...)
-#define lv_textarea_get_text(t) (t)
-#define lv_table_set_cell_value(...)
-static int s_editor, s_table;
-static char input[100], *s_cell_ta = input;
-""" + extract(md, "#define MAX_TBL_ROWS", "static int       s_next_mode") +
-        extract(md, "static char  *s_doc_buf", "static void update_top_header(void);") + r"""
-int main(void) {
-    s_cells = calloc(MAX_TBL_ROWS, sizeof(*s_cells));
-    s_rows = s_cols = 1;
-    memset(input, 'a', 62);
-    strcpy(input + 62, "中");
-    assert(sync_doc_from_active_view());
-    assert(strlen(s_cells[0][0]) == 63 && (unsigned char)s_cells[0][0][62] == 0xe4);
-    puts("A8  Table save retained only the first byte of a UTF-8 character");
-    strcpy(input, "east|west");
-    assert(sync_doc_from_active_view() && is_pure_markdown_table(s_doc_buf));
-    parse_markdown_to_table(s_doc_buf);
-    assert(s_cols == 2 && !strcmp(s_cells[0][1], "west"));
-    puts("A9  One cell containing a pipe reopened as two columns");
-    free(s_cells); free(s_doc_buf);
 }
 """)
 
@@ -269,53 +59,225 @@ int main(void) {
 """)
 
 
-def snapshots():
+def editor_paths():
+    ui = "ui/ui_shell.c"
+    md = "apps/app_markdown.c"
+    program = harness("test_markdown.py")
+    # Use real firmware field sizes, including the capacity of the basename.
+    program = program.replace("static char s_cur_path[520],s_cur_dir[384],s_cur_fname[128],s_confirm_overwrite[520];",
+                              extract(md, "static char   s_cur_dir", "static bool  s_is_new_file") +
+                              "static char s_confirm_overwrite[sizeof(s_cur_path)];")
+    run('#define G3K_DIR_NOTES "."\n' + program + r"""
+typedef int g3k_app_id_t;
+enum { G3K_APP_LAUNCHER = 99 };
+#define lv_async_call(...)
+""" + extract(ui, "static bool s_nav_pending", "static bool s_elf_defer_pending") +
+          extract(ui, "void ui_shell_open_markdown_file(", "bool ui_shell_open_elf_app(") + r"""
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+int main(void) {
+    char sibling[256] = "./", target[512];
+    memset(sibling+2, 'a', 124);
+    strcpy(sibling+126, ".md");
+    snprintf(target, sizeof target, "%s.txt", sibling);
+    put(sibling, "keep");
+    put(target, "selected");
+    ui_shell_open_markdown_file(target);
+    assert(!strcmp(target, s_pending_md_path));
+    commit_opened_path(s_pending_md_path);
+    assert(!strcmp(target, s_cur_path));
+    s_mode = MD_MODE_TEXT;
+    assert(write_document(NULL));
+    check(target, "selected");
+    check(sibling, "text edits");
+    puts("A13 Save overwrote a 127-byte sibling and left the selected file unchanged");
+
+    char dir[141];
+    memset(dir, 'd', 140);
+    dir[140] = 0;
+    assert(!mkdir(dir, 0700));
+    snprintf(sibling, sizeof sibling, "%s/%0111d.md", dir, 0);
+    assert(strlen(sibling) == 255);
+    snprintf(target, sizeof target, "%s.txt", sibling);
+    put(sibling, "other");
+    put(target, "selected");
+    ui_shell_open_markdown_file(target);
+    assert(!strcmp(s_pending_md_path, sibling));
+    check(s_pending_md_path, "other");
+    puts("A13 A separate 259-byte path queued the existing 255-byte sibling for opening");
+}
+""")
+
+
+def legacy_tasks():
+    cal = "core/caldav.c"
+    program = fixture("test_a5_a6_caldav")
+    assert "mock_delete(tag)" in program
+    program = program.replace("mock_delete(tag)", 'mock_delete((assert(strstr(url, "/first/id0.ics")), tag))')
+    run(program + r"""
+int main(void) {
+    ensure_init();
+    strcpy(nc.url, "https://cloud.example");
+    strcpy(state.nextcloud.url, nc.url);
+    strcpy(state.settings.todo_cal_href, "/second/");
+    strcpy(state.settings.todo_cal_name, "Second");
+    /* A pre-upgrade task cache contains rows and ETags but no snap_* fields. */
+""" + extract(cal, "                    if (!s_tasks_snap_href[0])", "                    const cJSON *jl") + r"""
+    s_task_n = 1;
+    strcpy(s_tasks[0].uid, "id0");
+    strcpy(s_tasks[0].href, "/first/id0.ics");
+    strcpy(s_tasks[0].etag, "\"v1\"");
+    g3k_caldav_task_t row;
+    g3k_caldav_task_snap_info_t info;
+    assert(g3k_caldav_get_tasks_snapshot(&row, 1, &info) == 1);
+    assert(info.matches_requested && !strcmp(info.list_name, "Second"));
+    assert(!strcmp(row.href, "/first/id0.ics"));
+    make_report(0, "VTODO");
+    assert(delete_first() && deletes == 1);
+    puts("A14 A legacy First task appeared under Second and the mock DELETE targeted First");
+}
+""")
+
+
+def cell_change():
+    md = "apps/app_markdown.c"
+    run(fixture("test_a8_a9_table") + r"""
+typedef int lv_event_t, lv_event_code_t;
+enum { LV_EVENT_READY, LV_EVENT_DEFOCUSED };
+static int s_cell_ref = 1, errors;
+#define lv_event_get_code(e) (*(e))
+#define hal_audio_play(...)
+#define ui_shell_toast(...) errors++
+#define ui_shell_blur_input()
+#define ui_shell_set_status_right(...)
+#define lv_label_set_text(...)
+#define lv_textarea_set_text(t,s) strcpy(t,s)
+#define lv_obj_invalidate(...)
+#define lv_table_get_selected_cell(t,r,c) (*(r)=0, *(c)=1)
+#define mark_dirty() (s_doc_dirty=true)
+""" + extract(md, "static void update_cell_bar(void)\n{", "static void refresh_table_widget(") +
+          extract(md, "static void on_cell_selected(", "static void update_top_header(void)\n{") + r"""
+int main(void) {
+    s_table = 1;
+    s_cells = calloc(MAX_TBL_ROWS, sizeof(*s_cells));
+    strcpy(s_cells[0][0], "before");
+    strcpy(s_cells[0][1], "next");
+    memset(input, 'a', 64);
+    input[64] = 0;
+    on_cell_changed(NULL);
+    lv_event_t event = LV_EVENT_DEFOCUSED;
+    on_cell_commit(&event);
+    assert(errors == 1 && strlen(input) == 64);
+    on_cell_selected(NULL);
+    assert(!strcmp(input, "next") && !strcmp(s_cells[0][0], "before"));
+    assert(sync_doc_from_active_view() && !strstr(s_doc_buf, "aaaa"));
+    puts("A15 Selecting the next cell discarded a rejected edit and allowed saving the old value");
+}
+""")
+
+
+def escaped_size():
+    run(fixture("test_a8_a9_table") + r"""
+int main(void) {
+    s_rows = MAX_TBL_ROWS;
+    s_cols = MAX_TBL_COLS;
+    s_cells = calloc(s_rows, sizeof(*s_cells));
+    for (int r = 0; r < s_rows; r++)
+        for (int c = 0; c < s_cols; c++)
+            memset(s_cells[r][c], '|', MAX_CELL_LEN-1);
+    assert(serialize_table_to_markdown());
+    assert(is_pure_markdown_table(s_doc_buf));
+    size_t bytes = strlen(s_doc_buf);
+    assert(bytes > MAX_TBL_PROBE_SZ);
+    printf("A16 A valid %zu-byte sheet exceeded the %d-byte table detection limit\n",
+           bytes, MAX_TBL_PROBE_SZ);
+}
+""")
+
+
+def screenshots():
+    usb = "hal/hal_usb.c"
     run(r"""
 #include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#define hal_sdcard_is_mounted() 1
-#define hal_sdcard_ensure_default_dirs()
-#define G3K_DIR_DCIM "."
-#define hal_audio_play(...)
-#define xSemaphoreTake(...) 1
-#define pdTRUE 1
-#define xSemaphoreGive(...)
-#define time(t) (*(t) = 1800000000)
-#define ui_shell_toast(s) strcpy(message, s)
-#define g3k_nextcloud_notify_dirty() notifications++
-static int notifications, s_meta_mtx = 1, fail_write;
-static char message[128], *s_last_jpg = "first";
-static size_t s_last_jpg_len = 5;
-#define fwrite(p,s,n,f) (fail_write ? 0 : fwrite(p,s,n,f))
-""" + extract("apps/app_video.c", "static void do_snapshot(", "static void apply_fullscreen(") + r"""
+""" + extract("app_config.h", "#define G3K_SCREEN_W", "#define G3K_STATUS_BAR_H") + r"""
+static bool scalar;
+#define heap_caps_malloc(n,c) (scalar ? NULL : malloc(n))
+#define heap_caps_free free
+""" + extract("core/screenshot.c", "static void rotate_rgb565_to_rgb888", "static void screenshot_worker_task") +
+          extract("hal/hal_input.h", "#define HAL_MOD_LCTRL", "/* Active UI input") +
+          extract(usb, "#define MAX_HID_SLOTS", "typedef struct {") + r"""
+enum { HID_KIND_KEYBOARD, HAL_INPUT_MODE_KEYBOARD,
+       LV_KEY_ENTER, LV_KEY_ESC, LV_KEY_BACKSPACE, LV_KEY_PREV, LV_KEY_NEXT, LV_KEY_HOME,
+       LV_KEY_DEL, LV_KEY_END, LV_KEY_RIGHT, LV_KEY_LEFT, LV_KEY_DOWN, LV_KEY_UP };
+typedef struct {
+    int in_use, kind;
+    uint8_t rep_mod, rep_code, prev_keys[6];
+    int64_t rep_next_us;
+} hid_slot_t;
+static hid_slot_t s_hid_slots[MAX_HID_SLOTS];
+static int requests;
+static int64_t now;
+#define esp_timer_get_time() now
+#define g3k_screenshot_take_async() requests++
+static bool intercept(uint32_t lv_key, uint8_t mod, uint8_t hid) {
+""" + extract("ui/ui_shell.c", "    if (HAL_IS_SCREENSHOT_KEY", "    /* 0. Global IME") + r"""
+    return false;
+}
+typedef int hal_input_mode_t;
+static int s_key_q = 1, s_mouse_active_until_us;
+#define hal_power_wake_if_asleep() false
+#define uxQueueMessagesWaiting(q) 0
+#define xQueueSend(q,e,t) assert(intercept((e)->lv_key, (e)->mod, (e)->hid))
+""" + extract("hal/hal_input.c", "typedef struct {", "static QueueHandle_t s_key_q") +
+          extract("hal/hal_input.c", "static const char s_hid_lower", "void hal_input_push_gamepad_key(") + r"""
+static void press(uint8_t mod, uint8_t code) {
+    uint8_t rep[8] = {mod, 0, code};
+    hid_slot_t *slot = &s_hid_slots[0];
+    *slot = (hid_slot_t){ .kind = HID_KIND_KEYBOARD, .in_use = 1 };
+""" + extract(usb, "        uint8_t newest_code = 0;", "    } else if (slot->kind == HID_KIND_MOUSE") + r"""
+}
+static void tick(void) {
+""" + extract(usb, "        /* 1. Keyboard auto-repeat", "        /* 2. Gamepad UI navigation") + r"""
+}
 int main(void) {
-    do_snapshot();
-    char original[128];
-    strcpy(original, message);
-    assert(!strncmp(original, "CAM_", 4));
-    s_last_jpg = "later";
-    do_snapshot();
-    assert(!strcmp(original, message));
-    FILE *fp = fopen(original, "rb");
-    char data[6] = {0};
-    assert(fp && fread(data, 1, 5, fp) == 5 && !strcmp(data, "later") && !fclose(fp));
-    fail_write = 1;
-    do_snapshot();
-    fp = fopen(original, "rb");
-    assert(fp && fgetc(fp) == EOF && feof(fp) && !fclose(fp));
-    assert(notifications == 3 && !strcmp(original, message));
-    puts("A7  Same-second capture overwrote the first image, then a zero-byte write signaled success");
+    size_t pixels = G3K_SCREEN_W * G3K_SCREEN_H;
+    uint16_t *src = calloc(pixels, sizeof(*src));
+    uint8_t *a = malloc(3*pixels), *b = malloc(3*pixels);
+    assert(src && a && b);
+    for (size_t i=0; i<pixels; i++) src[i] = (uint16_t)i;
+    src[pixels-G3K_SCREEN_H] = 0xf800;
+    src[G3K_SCREEN_H-1] = 0x001f;
+    rotate_rgb565_to_rgb888(src, a);
+    scalar = true;
+    rotate_rgb565_to_rgb888(src, b);
+    assert(!memcmp(a,b,3*pixels));
+    assert(a[0] == 255 && !a[1] && !a[2] && a[3*pixels-1] == 255);
+    puts("Screenshot tiled and scalar RGB conversion matched across the full frame");
+    for (int alt=0; alt<=1; alt++) {
+        requests = now = 0;
+        press(alt ? HAL_MOD_LALT : 0, alt ? 0x13 : 0x46);
+        assert(requests == 1);
+        now = HID_REPEAT_DELAY_US;
+        tick();
+        assert(requests == 2);
+    }
+    puts("A17 A held USB PrintScreen or Alt+P triggered a second capture request");
 }
 """)
 
 
 if __name__ == "__main__":
     sync()
-    storage()
-    files()
-    tasks()
-    table()
     calculator()
-    snapshots()
+    editor_paths()
+    legacy_tasks()
+    cell_change()
+    escaped_size()
+    screenshots()

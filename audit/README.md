@@ -1,126 +1,109 @@
 # Gadget3000 firmware audit
 
-Reviewed [a63ddd6](https://github.com/rGnng/Gadget3000/commit/a63ddd6f8127ec777a535164001faf1f804b8a4d) on 2026-12-29. The ESP32-P4 build and all four existing host tests passed. The additional [offline checks](reproduce.py) reproduced **12 defects** in the reviewed code paths.
+Reviewed [880d4e5](https://github.com/rGnng/Gadget3000/commit/880d4e5781155e1ca325b85b687bb4fd93d4077d) on 2026-12-30. The [previous report](https://github.com/rGnng/Gadget3000/blob/034f4e00f1b278610d8efbc72663c23bc797846c/audit/README.md) covered 12 findings. The original A2–A11 regression cases now pass. **Seven findings remain open** including A1 and A12 from that report and five additional cases from this review.
 
-Start with **A1–A4**. They can remove an unsynced edit, replace a valid configuration, or target a different file than the user selected. The next priorities are task ownership and conditional writes (A5–A6) and preserving camera captures (A7).
+Start with **A13, A14 and A1**. Each can affect data the user intended to keep. The [offline checks](reproduce.py) reproduce all seven findings.
 
-| Priority | Findings | Impact |
+| Priority | ID | Observed result |
 | --- | --- | --- |
-| High | A1–A7 | Potential loss of files, settings, tasks or captures |
-| Medium | A8–A11 | Corrupted cells, missed sync updates or missing events |
-| Low | A12 | Contradictory calculator readouts |
+| High | A13 | Saving a long filename replaced a different file |
+| High | A14 | A legacy task cache sent a mock delete to the wrong list |
+| High | A1 | Sync skipped an edit and then deleted it |
+| Medium | A15 | Selecting another cell discarded a rejected edit |
+| Low | A16 | A valid sheet exceeded the size limit for reopening in sheet mode |
+| Low | A17 | One held USB screenshot shortcut issued multiple capture requests |
+| Low | A12 | Chained calculations showed inconsistent answers across bases |
 
 ## High priority
 
-### A1. Sync can delete a local edit with an unchanged timestamp and length
+### A13. File Manager preserves the path but the editor can open or save a different file
 
-[Local scan](../main/core/nextcloud.c#L1525) · [Remote comparison](../main/core/nextcloud.c#L1858) · [Deletion decision](../main/core/nextcloud.c#L1998) · [Final check](../main/core/nextcloud.c#L2048)
+[File Manager handoff](../main/apps/app_files.c#L337) · [Navigation queue](../main/ui/ui_shell.c#L1575) · [Open](../main/apps/app_markdown.c#L702) · [Save](../main/apps/app_markdown.c#L896)
 
-The cache uses file size and modification time as proof that content is unchanged. FAT timestamps have two-second resolution. The host check simulated a collision by changing `local` to `draft` and restoring the original timestamp. A full sync skipped the upload. After the mock server omitted the file from a complete listing, sync removed the edited file without uploading it or saving a conflict copy.
+The A4 fix preserves the selected name inside File Manager. Two downstream copies can still change the target.
 
-**Fix and verify.** Record a content fingerprint with the last agreed version. Recheck it before replacing or deleting local data and account for same-size saves in the initial scan. Treat unknown fingerprints conservatively. With the same fixture, the edit should upload or survive in a recoverable copy. Also check the unchanged-file deletion case.
+- **Save.** The check created a 127-byte filename ending in `.md` and another with `.txt` appended. The 131-byte name reached the editor intact. The editor stored the full path but shortened its basename to fit `s_cur_fname[128]`. Ordinary Save rebuilt the destination from that basename and replaced the shorter sibling without confirmation. The selected file still contained its original data.
+- **Open.** File Manager accepts paths up to 511 bytes. The shell's [pending path](../main/ui/ui_shell.c#L156) and [navigation copy](../main/ui/ui_shell.c#L1483) each hold 255 bytes plus the terminator. With a 259-byte path, the shell queued the existing 255-byte sibling instead.
 
-### A2. A transient configuration read error can trigger a first-run reset
+**Fix and verify.** Carry a checked full path through navigation and use that exact path for ordinary Save. Reserve shortened names for display. Reject unsupported lengths before opening or writing. Exercise both pairs of files through Open and Save, including multibyte names, and verify that the sibling stays unchanged.
 
-[Configuration open](../main/core/sd_config.c#L78) · [First-run handling](../main/core/sys_state.c#L233) · [Boot](../main/main.c#L64)
+### A14. Upgrading with a legacy task cache can put tasks under the wrong list
 
-Every failed `fopen` returns `ESP_ERR_NOT_FOUND`. The state loader interprets that result as permission to create `config.json` from current state. In the check, a single injected `EIO` on read followed by a working write replaced the existing JSON with the default fixture and returned success.
+[Previous cache format](https://github.com/rGnng/Gadget3000/blob/034f4e00f1b278610d8efbc72663c23bc797846c/main/core/caldav.c#L672) · [Cache fallback](../main/core/caldav.c#L815) · [Snapshot](../main/core/caldav.c#L2175) · [Delete](../main/core/caldav.c#L1834)
 
-**Fix and verify.** Enter first-run setup only on confirmed `ENOENT`. Propagate other failures and defer automatic saves until the card can be read. Test `EIO`, exhausted file handles and a genuinely missing file separately.
+Older task caches lack the account and list fields added for A5. A device that switched from First to Second before upgrading can have Second in settings and First in the cache if the refresh failed. On startup, the fallback assigns the current settings to the cached rows. Their individual resource paths still point to First.
 
-### A3. Saving settings can discard the last good configuration
+The check modeled this legacy cache using a task at `/first/id0.ics` with a strong ETag. The snapshot reported a match and displayed Second. The delete worker sent a simulated DELETE for `/first/id0.ics`. A valid ETag only confirms the version of that resource.
 
-[Temporary write and replacement](../main/core/sd_config.c#L507) · [Existing rollback pattern](../main/apps/app_markdown.c#L881)
+**Fix and verify.** Treat a cache without proven ownership as unverified. Block edits until a successful refresh binds the rows to their account and list. Test the upgrade offline and after a failed refresh. No write should be sent until the correct list is loaded.
 
-Only the initial `fwrite` count is checked. The newline, flush, sync and close can fail. A simulated failed `fsync` still produced success and notified Nextcloud. In a separate test, failure of the final rename left `config.json` missing because the old file had already been unlinked. The loader does not recover the temporary file.
+### A1. Sync can delete an edit with unchanged file size and modification time
 
-**Fix and verify.** Check every write and finalization step. Keep the original as a backup until the new file is installed. Restore on error and recover interrupted swaps at boot. Inject failures at each step and verify that a valid configuration remains available and failed saves never signal sync success.
+[Local scan](../main/core/nextcloud.c#L1525) · [Comparison](../main/core/nextcloud.c#L1998) · [Final deletion check](../main/core/nextcloud.c#L2048)
 
-### A4. File manager actions can target a shorter sibling
+The check replaced `local` with `draft` and restored the original timestamp to simulate a same-timestamp save. Sync skipped the edit. When the mock server subsequently omitted the file from a complete listing, sync deleted the local copy without uploading it or preserving a conflict copy. A10's folder ETag fix addresses a separate remote update case.
 
-[SD filename capacity](../sdkconfig.defaults#L84) · [Entry storage](../main/apps/app_files.c#L1324) · [Selected path](../main/apps/app_files.c#L193) · [Deletion](../main/apps/app_files.c#L431)
-
-The SD configuration supports 255-character names. A directory entry stores only 127 bytes plus the terminator, even though metadata may come from the full name. The check selected a name consisting of 127 `a` characters followed by `.txt`. The action path resolved to the 127-character prefix. If that sibling exists, rename or delete can act on it. [Path joining](../main/apps/app_files.c#L133) also silently shortens long paths.
-
-**Fix and verify.** Preserve exact names for operations and abbreviate only display labels. Have path construction return failure when the result cannot fit. Check two names sharing the first 127 bytes, multibyte names and a path over 511 bytes. The selected entry must resolve exactly or the action must be refused.
-
-### A5. Switching task lists can leave the previous list editable under a new heading
-
-[List switch](../main/core/caldav.c#L1961) · [Busy worker](../main/core/caldav.c#L1841) · [List header](../main/apps/app_todo.c#L191) · [Delete target](../main/core/caldav.c#L1751)
-
-Selecting list B persists its name and href before a refresh succeeds. The selector ignores the worker's return value. With a busy worker, the check observed `ESP_OK`, B in settings and A's task in memory. A failed REPORT also retains the previous snapshot. On redraw, the header uses settings while actions resolve the old tasks' UIDs and hrefs. A delete can therefore affect A while the user is viewing B.
-
-**Fix and verify.** Bind each snapshot to the account and list href. Publish the heading and rows together, reject stale completions and disable edits while the requested list has no matching snapshot. Verify a busy worker, an offline switch and a late response from A.
-
-### A6. Toggling a task can overwrite another client's edit
-
-[Toggle GET and PUT](../main/core/caldav.c#L1487) · [Request headers](../main/core/caldav.c#L254) · [Delete validation](../main/core/caldav.c#L1759)
-
-When both the cached task and the GET response lack an ETag, the toggle still sends a complete calendar resource with no `If-Match`. The mock captured this unconditional PUT. An edit made by a second client between GET and PUT would be overwritten on a server accepting the request.
-
-**Fix and verify.** Require a strong validator for the version being patched. Refresh or report a conflict when it is unavailable. Test missing and weak validators, a changed tag, HTTP 412 and a matching strong tag. Only the last case should complete the toggle successfully.
-
-### A7. Camera captures can overwrite one another and falsely report success
-
-[Stream](../main/apps/app_video.c#L1503) · [UVC](../main/apps/app_uvc.c#L411) · [KVM](../main/apps/app_kvm.c#L537)
-
-Each capture path names files to the second and opens them with `wb`. In the stream check, two captures at the same time left only the second payload. A third capture with a zero-byte write left an empty file and still displayed the filename and notified sync. UVC and KVM contain the same unchecked write and close sequence by inspection.
-
-**Fix and verify.** Share a capture helper that reserves a unique name, checks writes and close, removes partial outputs and notifies sync only on success. Test rapid captures and a full card on all three paths.
+**Fix and verify.** Store a content fingerprint for the last agreed version and check it during scans and before destructive operations. Preserve local data when the fingerprint is unknown. Verify both an equal-length edit and an unchanged file after remote deletion.
 
 ## Medium priority
 
-### A8. Sheet edits can be saved as invalid UTF-8
+### A15. Changing cells after a validation error loses the pending text
 
-[Cell size](../main/apps/app_markdown.c#L29) · [Commit](../main/apps/app_markdown.c#L407) · [Save](../main/apps/app_markdown.c#L287)
+[Commit](../main/apps/app_markdown.c#L482) · [Selection](../main/apps/app_markdown.c#L460) · [Input refresh](../main/apps/app_markdown.c#L390)
 
-Both commit and save copy at most 63 bytes. The check entered 62 ASCII characters followed by `中`. Serialization succeeded with only the first byte of the final character. Longer ASCII input is silently shortened too.
+The A8 validator correctly rejected a 64-byte value on defocus and initially left it visible. Selecting the next cell then replaced the input with that cell's contents. Save succeeded with the old value in the first cell. The user could no longer correct the rejected input.
 
-**Fix and verify.** Validate the UTF-8 byte length before commit and save. Keep rejected text visible for correction or grow the storage. Test 63 and 64 bytes and a multibyte character crossing the limit.
-
-### A9. A literal pipe changes the sheet's column structure
-
-[Parser](../main/apps/app_markdown.c#L217) · [Serializer](../main/apps/app_markdown.c#L264)
-
-The serializer inserts cell text verbatim and the parser splits at every pipe. One cell containing `east|west` saved successfully and reopened as two cells. Existing escaped pipes also need handling when deciding whether a document can open in sheet mode.
-
-**Fix and verify.** Use a shared escaping rule for detection, parsing and serialization, or reject unsupported text before saving. Round-trip pipes, backslashes and empty adjacent cells without changing column counts or contents.
-
-### A10. A concurrent remote update can be hidden by the post-upload folder ETag
-
-[Post-write ETag](../main/core/nextcloud.c#L2343) · [Automatic comparison](../main/core/nextcloud.c#L2181) · [Early exit](../main/core/nextcloud.c#L2208)
-
-The check simulated a second client changing `note.md` after the device's PUT and before the folder ETag refresh. The cache paired the device's old file ETag with the newer folder ETag. The next local scan found no changes and the automatic comparison skipped the remote walk. A push notification can hit the same comparison. The update can remain invisible until a manual walk or another folder change.
-
-**Fix and verify.** Invalidate the folder ETag after remote writes or verify the new inventory before marking it current. Repeat the interleaving and require the next automatic pass to fetch the later version without another server change.
-
-### A11. Calendar events near midnight can disappear from both months (fixed)
-
-[UTC query bounds](../main/core/caldav.c#L1178) · [Local conversion](../main/core/caldav.c#L447) · [Month filter](../main/core/caldav.c#L1253)
-
-At UTC+8, `2026-11-30 16:30 UTC` is December 1 at 00:30. The November query returned the event, then local-month filtering rejected it. The December query started at December 1 00:00 UTC, after this short event ended. The mock returned no event for December and both snapshots were empty.
-
-**Resolution.** The query now converts each local month boundary to UTC independently. The [CalDAV regression test](../tests/test_caldav.py) checks the requested range and parsed local event time across positive and negative offsets, UTC, both daylight-saving transitions and the December to January rollover.
+**Fix and verify.** Validate before changing selection, or retain a separate pending edit until the user commits or explicitly cancels it. Test a rejected value followed by a tap on another cell, correction and Save.
 
 ## Low priority
 
-### A12. Chained calculations show different decimal and hexadecimal answers
+### A16. Escaping can produce a sheet larger than the editor's detection limit
+
+[Limits](../main/apps/app_markdown.c#L27) · [Escaping](../main/apps/app_markdown.c#L318) · [Open probe](../main/apps/app_markdown.c#L737)
+
+A 32 × 10 sheet with 63 pipe characters per cell serialized to 41,406 bytes. The table parser accepted that output. The file loader only probes files up to 32,768 bytes, so this document reopens as plain text. The bytes remain intact.
+
+**Fix and verify.** Derive the probe size from the maximum escaped cell size plus delimiters and the header separator, or detect tables incrementally. Reopen a maximum-size escaped sheet and compare every cell.
+
+### A17. Holding a screenshot shortcut can capture more than one frame
+
+[USB repeat setup](../main/hal/hal_usb.c#L580) · [Repeat delivery](../main/hal/hal_input.c#L135) · [Shortcut](../main/ui/ui_shell.c#L1129) · [Busy flag](../main/core/screenshot.c#L150)
+
+The USB keyboard schedules repeat for every new key. The check held PrintScreen and Alt+P separately. Each sent a second capture request after 380 ms without a release. The worker rejects requests while busy. Once it finishes, further repeats can save additional images. The test counts requests, so the number of files produced on a device depends on capture timing.
+
+**Fix and verify.** Suppress screenshot chords in the repeat path. Hold each shortcut through multiple worker completions and verify one capture per press. Check that releasing and pressing again takes another screenshot and ordinary text entry still repeats.
+
+### A12. Chained calculations display different answers across bases
 
 [Answer update](../main/apps/app_calc.c#L252) · [Operator chaining](../main/apps/app_calc.c#L270) · [Base previews](../main/apps/app_calc.c#L315)
 
-Entering `5 = + 1 =` displayed decimal `6` and hexadecimal `0x7`. Evaluation stores 6 in `s_ans`, then the preview evaluates `Ans+1` again against the updated answer. The binary display uses the same second result.
+Entering `5 = + 1 =` displayed decimal `6` and hexadecimal `0x7`. After evaluation stores 6 in `s_ans`, the preview evaluates `Ans+1` again using the updated answer. The binary display uses the same second result.
 
-**Fix and verify.** Pass one evaluated value to all three displays. Recheck chaining and history recall with expressions that reference `Ans`.
+**Fix and verify.** Pass one evaluated value to all three displays. Check chaining and history recall with expressions that reference `Ans`.
 
-## Verification and limits
+## Regression coverage
 
-Run from the repository root with Python 3 and a GNU11-compatible `cc`. The audit script builds temporary C programs from the reviewed source. It reuses the sync and CalDAV test fixtures and runs those two baseline tests again. A successful run verifies the A11 fix and reproduces the other 11 findings.
+The [audit regression suite](../tests/test_audit_fixes.py) and [CalDAV suite](../tests/test_caldav.py) passed on the reviewed revision.
+
+| Original IDs | Verified behavior |
+| --- | --- |
+| A2–A3 | Cold-start read failures block saves, first-run creation works, failed writes preserve the original and interrupted swaps recover |
+| A4 | File Manager preserves distinct long names and rejects oversized joins. A13 covers the subsequent editor handoff |
+| A5–A6 | List changes respect busy and failed refresh states, and toggles require matching strong validators. A14 covers legacy cache loading |
+| A7 | Same-second captures receive distinct names and failed writes or syncs clean up partial files in the shared helper |
+| A8–A9 | Cell validation enforces UTF-8 byte limits and escaped pipes and backslashes round-trip. A15 and A16 cover selection and reopening |
+| A10 | A verification walk retrieves a concurrent remote edit after an upload |
+| A11 | Local calendar month boundaries work across time zones, daylight-saving transitions and year rollover |
+
+## Reproduction and limits
+
+Run from the repository root with Python 3 and a GNU11-compatible C compiler. The audit script uses existing test fixtures and temporary files. It succeeds when it reproduces the current open findings. Revisit the corresponding assertions when fixing them.
 
 ```sh
 for test in tests/test_*.py; do python3 "$test" || exit 1; done
 python3 audit/reproduce.py
 ```
 
-With ESP-IDF 5.5.6 activated, `idf.py -DIDF_TARGET=esp32p4 build` succeeded using LVGL 9.6.1. The application occupied `0x6d95c0` bytes of the `0x800000`-byte partition, leaving 14% free. The build emitted warnings, including deprecated LVGL calls and format warnings in vendored libssh2.
+The ESP32-P4 build passed with ESP-IDF 5.5.6. The firmware occupied `0x6d47e0` bytes of the `0x800000`-byte partition, leaving 15% free. The build emitted warnings including deprecated LVGL calls. After the build fetched LVGL, `tests/elf_config/run.sh` passed. The screenshot check compared the tiled and scalar RGB conversions across a simulated 1280 × 720 frame.
 
-This was a targeted correctness and data-integrity review of first-party firmware. The checks used temporary host files, simulated failures, mocked HTTP and selected UI functions. No physical Tab5, live server, camera, power interruption or on-device task scheduling was tested. Bundled ELF applications and third-party libraries were outside the detailed review.
+This review focused on the pulled changes and previous findings. The checks exercised selected firmware paths with mocked HTTP, input and storage operations. They did not use a physical Tab5, a live server, a camera or an actual power interruption. On-device timing and PNG encoding were not verified.

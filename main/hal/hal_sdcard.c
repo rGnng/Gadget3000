@@ -7,6 +7,7 @@
 #include "ui/ui_shell.h"
 #include "app_config.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@
 #include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
 #include "esp_ldo_regulator.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -94,6 +96,7 @@ esp_err_t hal_sdcard_refresh_stats(void)
 /* ==================== CLEAN SDSPI + LDO4 DRIVER ==================== */
 static void sd_unmount_hw_locked(void)
 {
+    s_mounted = false;
     if (s_card) {
         esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, s_card);
         s_card = NULL;
@@ -102,7 +105,6 @@ static void sd_unmount_hw_locked(void)
         spi_bus_free(BSP_SDSPI_HOST);
         s_spi_inited = false;
     }
-    s_mounted = false;
 }
 
 static void sd_ensure_ldo_on(void)
@@ -121,20 +123,87 @@ static void sd_ensure_ldo_on(void)
 
 static void sd_set_pins_pullup(void)
 {
+    /* Pull up SPI data/CS lines as well as unused SD DAT1/DAT2 per SD SPI spec */
     static const gpio_num_t k_pu_pins[] = {
         BSP_SD_SPI_MISO,
         BSP_SD_SPI_MOSI,
         BSP_SD_SPI_CS,
+        BSP_SD_D1,
+        BSP_SD_D2,
     };
     for (size_t i = 0; i < sizeof(k_pu_pins) / sizeof(k_pu_pins[0]); i++) {
         gpio_set_pull_mode(k_pu_pins[i], GPIO_PULLUP_ONLY);
     }
 }
 
-static esp_err_t sd_mount_sdspi_once_locked(void)
+/* Clock out 160 dummy cycles with CS=HIGH, MOSI=HIGH (~100 kHz) before SPI init
+ * to flush any interrupted read/write shift state on the microSD card. */
+static void sd_bus_flush_clocks(void)
+{
+    gpio_config_t out_cfg = {
+        .pin_bit_mask = (1ULL << BSP_SD_SPI_CLK) | (1ULL << BSP_SD_SPI_MOSI) | (1ULL << BSP_SD_SPI_CS),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&out_cfg);
+
+    gpio_config_t in_cfg = {
+        .pin_bit_mask = (1ULL << BSP_SD_SPI_MISO) | (1ULL << BSP_SD_D1) | (1ULL << BSP_SD_D2),
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&in_cfg);
+
+    gpio_set_level(BSP_SD_SPI_CS, 1);
+    gpio_set_level(BSP_SD_SPI_MOSI, 1);
+    gpio_set_level(BSP_SD_SPI_CLK, 0);
+    esp_rom_delay_us(10);
+
+    for (int i = 0; i < 160; i++) {
+        gpio_set_level(BSP_SD_SPI_CLK, 1);
+        esp_rom_delay_us(5);
+        gpio_set_level(BSP_SD_SPI_CLK, 0);
+        esp_rom_delay_us(5);
+    }
+}
+
+/* Probe card health strictly through FATFS VFS (serialized by FF_FS_REENTRANT).
+ * Never inject raw sdmmc_get_status() onto SPI3 while other tasks do file I/O. */
+static bool sd_probe_vfs_ok(int *out_errno)
+{
+    errno = 0;
+    DIR *d = opendir(BSP_SD_MOUNT_POINT);
+    if (!d) {
+        int err = errno;
+        if (out_errno) *out_errno = err;
+        return (err == EMFILE || err == ENFILE || err == ENOMEM);
+    }
+    (void)readdir(d);
+    closedir(d);
+
+    /* Touch a second directory/file outside FATFS's 1-sector cache so physical
+     * card removal triggers a real disk_read() under FATFS's volume lock. */
+    struct stat st;
+    errno = 0;
+    if (stat(G3K_CONFIG_PATH, &st) != 0) {
+        int err = errno;
+        if (err != ENOENT && err != ENOTDIR && err != EMFILE && err != ENFILE && err != ENOMEM) {
+            if (out_errno) *out_errno = err;
+            return false;
+        }
+    }
+    if (out_errno) *out_errno = 0;
+    return true;
+}
+
+static esp_err_t sd_mount_sdspi_once_locked(uint32_t max_freq_khz)
 {
     sd_ensure_ldo_on();
-    sd_set_pins_pullup();
+    sd_bus_flush_clocks();
 
     const spi_bus_config_t buscfg = {
         .sclk_io_num     = BSP_SD_SPI_CLK,
@@ -150,18 +219,22 @@ static esp_err_t sd_mount_sdspi_once_locked(void)
         return err;
     }
     s_spi_inited = true;
+    /* Re-apply pull-ups after spi_bus_initialize() configures IO mux/matrix */
+    sd_set_pins_pullup();
 
-    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot         = BSP_SDSPI_HOST;
-    host.max_freq_khz = 10000; /* 10 MHz: rock-solid over SPI3 on Tab5 */
+    sdmmc_host_t host       = SDSPI_HOST_DEFAULT();
+    host.slot               = BSP_SDSPI_HOST;
+    host.max_freq_khz       = (int)max_freq_khz;
+    host.command_timeout_ms = 2000;
 
     sdspi_device_config_t slot_cfg = SDSPI_DEVICE_CONFIG_DEFAULT();
-    slot_cfg.gpio_cs = BSP_SD_SPI_CS;
-    slot_cfg.host_id = BSP_SDSPI_HOST;
+    slot_cfg.gpio_cs       = BSP_SD_SPI_CS;
+    slot_cfg.host_id       = BSP_SDSPI_HOST;
+    slot_cfg.wait_for_miso = 127; /* Max 127 ms MISO busy wait for NAND write/GC spikes */
 
     const esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
         .format_if_mount_failed = false,
-        .max_files              = 8,
+        .max_files              = 16,
         .allocation_unit_size   = 16 * 1024,
     };
 
@@ -181,13 +254,15 @@ static void sd_shutdown_handler(void)
     }
 }
 
+static uint32_t s_mount_attempt = 0;
+
 static esp_err_t mount_internal(bool quiet_fail)
 {
     ensure_mtx();
     if (xSemaphoreTakeRecursive(s_sd_mtx, pdMS_TO_TICKS(1500)) != pdTRUE) return ESP_ERR_TIMEOUT;
 
     if (s_mounted) {
-        if (s_card && sdmmc_get_status(s_card) == ESP_OK) {
+        if (s_card && sd_probe_vfs_ok(NULL)) {
             refresh_stats_locked();
             xSemaphoreGiveRecursive(s_sd_mtx);
             return ESP_OK;
@@ -198,10 +273,12 @@ static esp_err_t mount_internal(bool quiet_fail)
     }
 
     /* Use SDSPI (SPI3_HOST) exclusively so SD card never conflicts with ESP-Hosted SDIO (ESP32-C6).
-     * Manage LDO4 directly at 3300 mV (avoiding BSP's 0 mV IO-rail glitch). */
-    esp_err_t err = sd_mount_sdspi_once_locked();
+     * Alternate 10 MHz / 4 MHz across retry attempts to tolerate marginal cards. */
+    uint32_t freq_khz = (s_mount_attempt++ & 1U) ? 4000 : 10000;
+    esp_err_t err = sd_mount_sdspi_once_locked(freq_khz);
 
     if (err == ESP_OK) {
+        s_mount_attempt = 0;
         s_mounted = true;
         if (!s_shutdown_reg) {
             s_shutdown_reg = true;
@@ -209,7 +286,7 @@ static esp_err_t mount_internal(bool quiet_fail)
         }
         hal_sdcard_ensure_default_dirs();
         refresh_stats_locked();
-        ESP_LOGI(TAG, "SD card mounted at %s", BSP_SD_MOUNT_POINT);
+        ESP_LOGI(TAG, "SD card mounted at %s (%lu kHz)", BSP_SD_MOUNT_POINT, (unsigned long)freq_khz);
     } else {
         sd_unmount_hw_locked();
         refresh_stats_locked();
@@ -315,30 +392,36 @@ static void sdcard_monitor_task(void *arg)
 {
     (void)arg;
     int miss_cnt = 0;
+    int retry_backoff_ms = 2500;
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(2500));
+        vTaskDelay(pdMS_TO_TICKS(s_mounted ? 5000 : retry_backoff_ms));
         ensure_mtx();
 
         if (s_mounted) {
-            if (xSemaphoreTakeRecursive(s_sd_mtx, pdMS_TO_TICKS(400)) == pdTRUE) {
-                esp_err_t st = s_card ? sdmmc_get_status(s_card) : ESP_ERR_INVALID_STATE;
-                if (st == ESP_OK) {
-                    miss_cnt = 0;
-                } else {
-                    miss_cnt++;
-                    if (miss_cnt >= 2) {
-                        ESP_LOGW(TAG, "SD card offline (%s), unmounting for auto-remount", esp_err_to_name(st));
+            int perr = 0;
+            if (sd_probe_vfs_ok(&perr)) {
+                miss_cnt = 0;
+            } else {
+                miss_cnt++;
+                ESP_LOGW(TAG, "SD VFS probe error (errno=%d, miss=%d/3)", perr, miss_cnt);
+                if (miss_cnt >= 3) {
+                    if (xSemaphoreTakeRecursive(s_sd_mtx, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                        ESP_LOGW(TAG, "SD card offline (errno=%d), unmounting for auto-remount", perr);
+                        s_mounted = false;
+                        vTaskDelay(pdMS_TO_TICKS(100));
                         sd_unmount_hw_locked();
-                        miss_cnt  = 0;
+                        miss_cnt = 0;
+                        retry_backoff_ms = 2500;
                         refresh_stats_locked();
+                        xSemaphoreGiveRecursive(s_sd_mtx);
                     }
                 }
-                xSemaphoreGiveRecursive(s_sd_mtx);
             }
         } else {
             if (mount_internal(true) == ESP_OK) {
                 miss_cnt = 0;
+                retry_backoff_ms = 2500;
                 if (!g3k_state_is_sd_loaded() && g3k_state_load_sd() == ESP_OK) {
                     g3k_state_lock();
                     int saved_br = g3k_state_get()->settings.brightness;
@@ -360,6 +443,11 @@ static void sdcard_monitor_task(void *arg)
                     }
                 }
                 ESP_LOGI(TAG, "SD card auto-remounted");
+            } else {
+                if (retry_backoff_ms < 10000) {
+                    retry_backoff_ms *= 2;
+                    if (retry_backoff_ms > 10000) retry_backoff_ms = 10000;
+                }
             }
         }
     }

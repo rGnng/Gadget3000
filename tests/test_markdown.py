@@ -119,3 +119,50 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run(["cc", "-std=gnu11", "-Werror=implicit-function-declaration",
                     "-x", "c", "-", "-o", "check"], input=program, cwd=folder, text=True, check=True)
     subprocess.run(["./check"], cwd=folder, check=True)
+
+# Exercise both refresh loops without requiring an LVGL display.
+editor = (main / "ui/ui_editor.c").read_text()
+fences = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stddef.h>
+typedef struct { const char *buf; } line_t;
+typedef struct {
+    line_t *lines;
+    size_t top_line, line_cnt;
+    int32_t vis_rows;
+    bool md_render;
+} ui_editor_t;
+static int draws, checks;
+#define sync_gutter_width(...)
+#define update_cursor_pos(...)
+""" + section(editor, "static bool is_fence_line(", "static bool is_hr_line(") + r"""
+static void render_row(ui_editor_t *ed, int32_t slot, const bool *state) {
+    assert(state && *state==(ed->md_render && is_line_in_code_fence(ed,ed->top_line+slot)));
+    draws++;
+}
+static bool count_fence(const char *s) { checks++; return is_fence_line(s); }
+#define is_fence_line count_fence
+""" + section(editor, "static void refresh_from_slot(", "/* ---------- Editing Operations") + r'''
+int main(void) {
+    line_t lines[]={{"prefix"},{"  ~~~"},{"code"},{"~~~"},{"paragraph"},{"   \x60\x60\x60"},{"code"}};
+    ui_editor_t ed={lines,2,7,6,true};
+    ui_editor_refresh_all(&ed);
+    assert(draws==6 && checks==5);
+    draws=checks=0;
+    lines[1].buf="changed";
+    refresh_from_slot(&ed,2);
+    assert(draws==4 && checks==3);
+    ed.md_render=false;
+    draws=checks=0;
+    ui_editor_refresh_all(&ed);
+    assert(draws==6 && !checks);
+    puts("Full and partial Markdown redraws matched per-line code fence checks");
+}
+'''
+with tempfile.TemporaryDirectory() as folder:
+    subprocess.run(["cc", "-std=gnu11", "-x", "c", "-", "-o", "check"],
+                   input=fences, cwd=folder, text=True, check=True)
+    subprocess.run(["./check"], cwd=folder, check=True)

@@ -1360,6 +1360,7 @@ typedef struct {
     esp_http_client_handle_t cli;
     nc_http_ctx_t    *hctx;
     nc_cache_entry_t *items;
+    uint16_t         *path_index;  /* 1-based item numbers, zero means unused */
     size_t            count;
     size_t            cap;
     char            (*dirs)[256];
@@ -1371,6 +1372,52 @@ typedef struct {
     bool              local_io_err;      /* True if any SD read/mount error occurred during sync (#33) */
 } nc_sync_ctx_t;
 
+/* Both capacities are powers of two. Keep the index at most half full so
+ * probes always reach an empty slot. Offsets survive reallocating items. */
+_Static_assert(NC_CACHE_HARD_MAX <= UINT16_MAX, "sync index entry size");
+_Static_assert((NC_CACHE_INIT_CAP & (NC_CACHE_INIT_CAP - 1)) == 0 &&
+               (NC_CACHE_HARD_MAX & (NC_CACHE_HARD_MAX - 1)) == 0, "sync index capacity");
+
+static size_t cache_slot(const nc_sync_ctx_t *ctx, const char *rel)
+{
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)rel; *p; ++p) {
+        hash = (hash ^ *p) * 16777619u;
+    }
+    const size_t mask = 2 * ctx->cap - 1;
+    size_t slot = hash & mask;
+    while (ctx->path_index[slot]) {
+        size_t i = ctx->path_index[slot] - 1;
+        if (strcmp(ctx->items[i].rel, rel) == 0) break;
+        slot = (slot + 1) & mask;
+    }
+    return slot;
+}
+
+static void cache_index_add(nc_sync_ctx_t *ctx, size_t i)
+{
+    if (!ctx->path_index) return;
+    size_t slot = cache_slot(ctx, ctx->items[i].rel);
+    /* Preserve the first match if the cache file has duplicate paths. */
+    if (!ctx->path_index[slot]) ctx->path_index[slot] = (uint16_t)(i + 1);
+}
+
+static void cache_reindex(nc_sync_ctx_t *ctx)
+{
+    if (!ctx->path_index) return;
+    memset(ctx->path_index, 0, 2 * ctx->cap * sizeof(*ctx->path_index));
+    for (size_t i = 0; i < ctx->count; i++) cache_index_add(ctx, i);
+}
+
+static void cache_free(nc_sync_ctx_t *ctx)
+{
+    free(ctx->path_index);
+    free(ctx->items);
+    ctx->path_index = NULL;
+    ctx->items = NULL;
+    ctx->count = ctx->cap = 0;
+}
+
 static bool cache_ensure_cap(nc_sync_ctx_t *ctx, size_t need)
 {
     if (need <= ctx->cap) return true;
@@ -1379,18 +1426,25 @@ static bool cache_ensure_cap(nc_sync_ctx_t *ctx, size_t need)
     while (ncap < need) ncap *= 2;
     if (ncap > NC_CACHE_HARD_MAX) ncap = NC_CACHE_HARD_MAX;
 
+    /* Prioritize the entries. If PSRAM is tight, retain linear lookup. */
+    free(ctx->path_index);
+    ctx->path_index = NULL;
     nc_cache_entry_t *ni = heap_caps_realloc(ctx->items, ncap * sizeof(nc_cache_entry_t),
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!ni) ni = realloc(ctx->items, ncap * sizeof(nc_cache_entry_t));
     if (!ni) return false;
     ctx->items = ni;
     ctx->cap   = ncap;
+    ctx->path_index = heap_caps_malloc(2 * ncap * sizeof(*ctx->path_index),
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    cache_reindex(ctx);
     return true;
 }
 
 static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
 {
     ctx->count        = 0;
+    cache_reindex(ctx);
     ctx->root_etag[0] = '\0';
     if (!dest_url || !dest_url[0]) return false;
 
@@ -1458,6 +1512,7 @@ static bool cache_load(nc_sync_ctx_t *ctx, const char *dest_url)
         e->mtime = (int64_t)strtoll(t1, NULL, 10);
         snprintf(e->etag, sizeof(e->etag), "%s", etag_s);
         snprintf(e->rel,  sizeof(e->rel),  "%s", rel_s);
+        cache_index_add(ctx, ctx->count - 1);
     }
     if (ferror(f)) ctx->local_io_err = true;
     free(line);
@@ -1516,6 +1571,10 @@ static void cache_save(const nc_sync_ctx_t *ctx, const char *dest_url)
 
 static nc_cache_entry_t *cache_find(nc_sync_ctx_t *ctx, const char *rel)
 {
+    if (ctx->path_index) {
+        uint16_t entry = ctx->path_index[cache_slot(ctx, rel)];
+        return entry ? &ctx->items[entry - 1] : NULL;
+    }
     for (size_t i = 0; i < ctx->count; i++) {
         if (strcmp(ctx->items[i].rel, rel) == 0) return &ctx->items[i];
     }
@@ -1553,6 +1612,7 @@ static void cache_update(nc_sync_ctx_t *ctx, const char *rel, uint32_t sz, int64
         e->handled     = handled;
         if (etag && etag[0]) snprintf(e->etag, sizeof(e->etag), "%s", etag);
         snprintf(e->rel, sizeof(e->rel), "%s", rel);
+        cache_index_add(ctx, ctx->count - 1);
     }
 }
 
@@ -1635,6 +1695,7 @@ static size_t cache_prune_unseen(nc_sync_ctx_t *ctx)
         }
     }
     ctx->count = write_idx;
+    if (pruned) cache_reindex(ctx);
     return pruned;
 }
 
@@ -2143,7 +2204,7 @@ static void nc_worker_task(void *arg)
                 ESP_LOGW(TAG, "SD read error during local scan — aborting sync to protect remote");
                 nc_set_status(G3K_NC_ERROR, "SD read error");
                 if (s_err_streak < 6) s_err_streak++;
-                free(pre.items);
+                cache_free(&pre);
                 free(root_url);
                 esp_http_client_close(session);
                 esp_http_client_cleanup(session);
@@ -2195,7 +2256,7 @@ static void nc_worker_task(void *arg)
                 snprintf(msg, sizeof(msg), "Error (HTTP %d)", pstatus);
                 nc_set_status(G3K_NC_ERROR, msg);
                 if (s_err_streak < 6) s_err_streak++;
-                free(pre.items);
+                cache_free(&pre);
                 free(root_url);
                 esp_http_client_close(session);
                 esp_http_client_cleanup(session);
@@ -2203,7 +2264,7 @@ static void nc_worker_task(void *arg)
             }
         }
 
-        free(pre.items);
+        cache_free(&pre);
 
         if (!need_local_walk && !need_remote_walk) {
             s_err_streak = 0;
@@ -2290,7 +2351,7 @@ static void nc_worker_task(void *arg)
                 if (s_err_streak < 6) s_err_streak++;
             }
         }
-        free(ctx.items);
+        cache_free(&ctx);
         free(ctx.dirs);
     } else if (job->mode == 1 || job->mode == 3 || job->mode == 4) {
         bool force = (job->mode == 1);
@@ -2353,7 +2414,7 @@ static void nc_worker_task(void *arg)
              pruned > 0 || force || !dest_matched || (failed == 0 && ctx.root_etag[0]))) {
             cache_save(&ctx, root_url);
         }
-        free(ctx.items);
+        cache_free(&ctx);
         free(ctx.dirs);
 
         char msg[64];

@@ -419,7 +419,7 @@ static void strip_inline_md(const char *src, char *dst, size_t dst_sz)
     dst[o] = '\0';
 }
 
-static void update_single_row(ui_editor_t *ed, int32_t slot)
+static void render_row(ui_editor_t *ed, int32_t slot, const bool *fence_state)
 {
     if (slot < 0 || slot >= ed->vis_rows) return;
     size_t li = ed->top_line + (size_t)slot;
@@ -464,7 +464,7 @@ static void update_single_row(ui_editor_t *ed, int32_t slot)
 
     bool aqua = (g3k_theme_get() == G3K_THEME_AQUA);
     bool fence = is_fence_line(raw);
-    bool in_code = is_line_in_code_fence(ed, li);
+    bool in_code = fence_state ? *fence_state : is_line_in_code_fence(ed, li);
 
     /* 1. Fenced code block delimiter or body */
     if (fence || in_code) {
@@ -642,24 +642,31 @@ static bool ensure_cursor_visible(ui_editor_t *ed)
 
 static void sync_gutter_width(ui_editor_t *ed, bool force);
 
-void ui_editor_refresh_all(ui_editor_t *ed)
+static void update_single_row(ui_editor_t *ed, int32_t slot)
 {
-    if (!ed) return;
-    sync_gutter_width(ed, false);
-    for (int32_t s = 0; s < ed->vis_rows; s++) {
-        update_single_row(ed, s);
-    }
-    update_cursor_pos(ed);
+    render_row(ed, slot, NULL);
 }
 
 static void refresh_from_slot(ui_editor_t *ed, int32_t start_slot)
 {
     sync_gutter_width(ed, false);
     if (start_slot < 0) start_slot = 0;
-    for (int32_t s = start_slot; s < ed->vis_rows; s++) {
-        update_single_row(ed, s);
+    /* Scan the prefix once. Even a selected or actively edited row can
+     * contain a delimiter that affects the rendering of subsequent rows. */
+    size_t line = ed->top_line + (size_t)start_slot;
+    bool in_code = ed->md_render && is_line_in_code_fence(ed, line);
+    for (int32_t s = start_slot; s < ed->vis_rows; s++, line++) {
+        render_row(ed, s, &in_code);
+        if (ed->md_render && line < ed->line_cnt && is_fence_line(ed->lines[line].buf)) {
+            in_code = !in_code;
+        }
     }
     update_cursor_pos(ed);
+}
+
+void ui_editor_refresh_all(ui_editor_t *ed)
+{
+    if (ed) refresh_from_slot(ed, 0);
 }
 
 /* ---------- Editing Operations ---------- */

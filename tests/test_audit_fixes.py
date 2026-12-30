@@ -488,7 +488,7 @@ int main(void) {
     listing = START SELF FILE_XML("later") END;
     assert(!run() && gets_count == 1);
     check_local("note.md", "server");
-    free(pre.items);
+    cache_free(&pre);
     puts("A10 Post-upload folder ETag invalidation fetched concurrent remote edit");
 }
 """)

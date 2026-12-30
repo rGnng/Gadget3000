@@ -34,6 +34,8 @@ enum { HTTP_METHOD_GET, HTTP_METHOD_PROPFIND, HTTP_METHOD_DELETE, HTTP_METHOD_PU
 #define ESP_LOGW(...)
 #define ESP_LOGE(...)
 #define G3K_DIR_ROOT "."
+static bool fail_index;
+#define heap_caps_malloc(n,c) (fail_index ? NULL : malloc(n))
 #define heap_caps_calloc(n,s,c) calloc(n,s)
 #define heap_caps_realloc(p,n,c) realloc(p,n)
 #define hal_sdcard_is_mounted() true
@@ -171,7 +173,7 @@ static void scenario(int id) {
     nc_sync_ctx_t prior={0};
     cache_update(&prior,"note.md",st.st_size,st.st_mtime,"\"v1\"",false,false);
     cache_save(&prior,root_url);
-    free(prior.items);
+    cache_free(&prior);
 }
 static void check_conflict(void) {
     assert(!strncmp(editor,"./note_conflict_",16) && strstr(editor,".md"));
@@ -180,7 +182,43 @@ static void check_conflict(void) {
     check_local("note.md","server");
     assert(!strcmp(sent,"edited"));
 }
+static void check_index(void) {
+    nc_sync_ctx_t ctx={0};
+    char path[48];
+    fail_index=true;
+    cache_update(&ctx,"test/0",0,0,"",false,false);
+    assert(!ctx.path_index && cache_find(&ctx,"test/0")==ctx.items);
+    fail_index=false;
+    for(int i=1;i<4096;i++){
+        snprintf(path,sizeof path,"test/%d",i);
+        cache_update(&ctx,path,i,0,"",false,false);
+    }
+    assert(ctx.path_index && ctx.count==4096 && !cache_find(&ctx,"Test/0"));
+    assert(!cache_find(&ctx,"missing"));
+    bool collision=false;
+    for(int i=0;i<4096;i++){
+        snprintf(path,sizeof path,"test/%d",i);
+        size_t slot=cache_slot(&ctx,path);
+        uint32_t hash=2166136261u;
+        for(const unsigned char *p=(const unsigned char*)path;*p;p++) hash=(hash^*p)*16777619u;
+        assert(cache_find(&ctx,path)==&ctx.items[i]);
+        if(slot!=hash%(2*ctx.cap)) collision=true;
+        ctx.items[i].seen=i%2;
+    }
+    assert(collision && cache_prune_unseen(&ctx)==2048);
+    for(int i=0;i<4096;i++){
+        snprintf(path,sizeof path,"test/%d",i);
+        nc_cache_entry_t *e=cache_find(&ctx,path);
+        if(i%2) assert(e==&ctx.items[i/2] && e->size==i);
+        else assert(!e);
+    }
+    cache_update(&ctx,"test/3",42,1,"",true,true);
+    assert(ctx.count==2048 && cache_find(&ctx,"test/3")->size==42);
+    cache_free(&ctx);
+    puts("Sync index growth, compaction, updates and allocation fallback passed");
+}
 int main(void) {
+    check_index();
     assert(!strong_etag("W/\"rev\"") && !strong_etag("old") && strong_etag("\"rev\""));
     assert(!set_write_condition(NULL,"W/\"rev\""));
     scenario(0);

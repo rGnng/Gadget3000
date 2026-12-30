@@ -494,6 +494,92 @@ int main(void) {
 """)
 
 
+def test_a13_editor_paths():
+    ui = "ui/ui_shell.c"
+    md = "apps/app_markdown.c"
+    program = harness("test_markdown.py")
+    program = program.replace(
+        "static char s_cur_path[520],s_cur_dir[512],s_cur_fname[256],s_confirm_overwrite[520];",
+        extract(md, "static char   s_cur_dir", "static bool  s_is_new_file") +
+        "static char s_confirm_overwrite[sizeof(s_cur_path)];"
+    )
+    run_c('#define G3K_DIR_NOTES "."\n' + program + r"""
+typedef int g3k_app_id_t;
+enum { G3K_APP_LAUNCHER = 99 };
+#define lv_async_call(...)
+""" + extract(ui, "static bool s_nav_pending", "static bool s_elf_defer_pending") +
+          extract(ui, "void ui_shell_open_markdown_file(", "bool ui_shell_open_elf_app(") + r"""
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(text, f) >= 0 && !fclose(f));
+}
+int main(void) {
+    /* 1. 127-byte vs 131-byte sibling: ordinary Save must write the 131-byte file and leave sibling untouched */
+    char sibling[256] = "./", target[512];
+    memset(sibling + 2, 'a', 124);
+    strcpy(sibling + 126, ".md");
+    snprintf(target, sizeof(target), "%s.txt", sibling);
+    put(sibling, "keep");
+    put(target, "selected");
+    ui_shell_open_markdown_file(target);
+    assert(s_pending_has_md && !strcmp(target, s_pending_md_path));
+    commit_opened_path(s_pending_md_path);
+    assert(!strcmp(target, s_cur_path));
+    s_mode = MD_MODE_TEXT;
+    assert(write_document(NULL));
+    check(target, "text edits");
+    check(sibling, "keep");
+
+    /* 2. 255-byte vs 259-byte path: shell navigation must queue the 259-byte target, not the 255-byte sibling */
+    char dir[141];
+    memset(dir, 'd', 140);
+    dir[140] = '\0';
+    assert(!mkdir(dir, 0700));
+    snprintf(sibling, sizeof(sibling), "%s/%0111d.md", dir, 0);
+    assert(strlen(sibling) == 255);
+    snprintf(target, sizeof(target), "%s.txt", sibling);
+    put(sibling, "other");
+    put(target, "selected2");
+    s_nav_pending = false;
+    ui_shell_open_markdown_file(target);
+    assert(s_pending_has_md && !strcmp(s_pending_md_path, target));
+    commit_opened_path(s_pending_md_path);
+    assert(write_document(NULL));
+    check(target, "text edits");
+    check(sibling, "other");
+
+    /* 3. Multibyte long filename (>128 bytes) preserves exact path and leaves sibling untouched */
+    char mb_sib[256] = "./", mb_tgt[512];
+    for (int i = 0; i < 42; i++) strcat(mb_sib, "中"); /* 126 bytes + "./" */
+    strcat(mb_sib, ".md");
+    snprintf(mb_tgt, sizeof(mb_tgt), "%s.txt", mb_sib);
+    put(mb_sib, "mb_keep");
+    put(mb_tgt, "mb_sel");
+    s_nav_pending = false;
+    ui_shell_open_markdown_file(mb_tgt);
+    assert(s_pending_has_md && !strcmp(s_pending_md_path, mb_tgt));
+    commit_opened_path(s_pending_md_path);
+    assert(write_document(NULL));
+    check(mb_tgt, "text edits");
+    check(mb_sib, "mb_keep");
+
+    /* 4. Oversized path (>= 512 bytes) is rejected before queueing and never truncates to a sibling */
+    char over[540];
+    memset(over, 'x', sizeof(over) - 1);
+    over[0] = '.'; over[1] = '/';
+    over[sizeof(over) - 1] = '\0';
+    s_pending_md_path[0] = '\0';
+    s_pending_has_md = false;
+    s_nav_pending = false;
+    ui_shell_open_markdown_file(over);
+    assert(!s_nav_pending && !s_pending_has_md && s_pending_md_path[0] == '\0');
+    assert(!path_fits_editor(over));
+
+    puts("A13 Long filenames and deep paths open and save exact targets without touching siblings");
+}
+""")
+
+
 if __name__ == "__main__":
     test_a2_a3_config()
     test_a4_files()
@@ -501,3 +587,4 @@ if __name__ == "__main__":
     test_a7_captures()
     test_a8_a9_table()
     test_a10_nextcloud_etag()
+    test_a13_editor_paths()

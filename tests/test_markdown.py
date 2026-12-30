@@ -30,7 +30,7 @@ enum { G3K_APP_MARKDOWN, G3K_THEME_GRAY, G3K_THEME_AQUA, MD_MODE_TEXT,
 static struct { struct { int theme,font_delta; } settings; } state;
 static int theme=G3K_THEME_GRAY, delta=9, s_cur_app=G3K_APP_MARKDOWN;
 static int s_mode, s_fn_after_act=UNSAVED_ACT_NONE, s_workspace=1, s_editor=1;
-static char s_cur_path[520],s_cur_dir[384],s_cur_fname[128],s_confirm_overwrite[520];
+static char s_cur_path[520],s_cur_dir[512],s_cur_fname[256],s_confirm_overwrite[520];
 static const char *s_fn_ta="B", *s_doc_buf="table edits";
 static bool s_doc_dirty,s_doc_truncated,s_is_new_file,fail_sync,s_fn_save_now=true;
 #define g3k_state_get() (&state)
@@ -72,7 +72,7 @@ static void g3k_theme_set(int t) { theme=t; }
 static void after_document_close(void) {
 """ + section(ui, "    if (s_cur_app == G3K_APP_MARKDOWN) {\n        /* Only replace", "    s_cur_app = app_id;") + r"""
 }
-""" + section(md, "static void commit_opened_path(", "static bool load_file_path(") + section(
+""" + section(md, "static bool path_fits_editor(", "static bool load_file_path(") + section(
     md, "static bool write_document(", "static void do_new(void);"
 ) + section(md, "static void confirm_fn_dialog(", "static void fn_dialog_commit_cb(") + section(
     md, "bool app_markdown_has_path(", "static bool md_exit_guard_cb("

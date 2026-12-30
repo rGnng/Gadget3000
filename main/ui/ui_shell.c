@@ -153,13 +153,13 @@ static bool s_shell_ready   = false;
 static bool s_is_refreshing = false;
 static bool s_nav_pending   = false;
 static g3k_app_id_t s_pending_app = G3K_APP_LAUNCHER;
-static char s_pending_md_path[256];
+static char s_pending_md_path[512];
 static bool s_pending_has_md = false;
 static bool s_pending_refresh_fonts = false;
 static bool s_pending_refresh_theme = false;
 static bool s_elf_defer_pending     = false;
 static g3k_app_id_t s_elf_defer_app = G3K_APP_LAUNCHER;
-static char s_elf_defer_path[256];
+static char s_elf_defer_path[512];
 static bool s_elf_defer_has_md      = false;
 static volatile bool s_elf_exclusive = false;
 
@@ -1480,7 +1480,7 @@ static void nav_async_cb(void *arg)
     bool ref_f = s_pending_refresh_fonts;
     bool ref_t = s_pending_refresh_theme;
     g3k_app_id_t target = s_pending_app;
-    char md_copy[256] = {0};
+    char md_copy[sizeof(s_pending_md_path)] = {0};
     bool has_md = s_pending_has_md;
     if (has_md) snprintf(md_copy, sizeof(md_copy), "%s", s_pending_md_path);
 
@@ -1538,7 +1538,7 @@ static void elf_exited_async_cb(void *arg)
         s_elf_defer_pending = false;
         g3k_app_id_t target = s_elf_defer_app;
         bool has_md         = s_elf_defer_has_md;
-        char path_copy[256] = {0};
+        char path_copy[sizeof(s_elf_defer_path)] = {0};
         if (has_md) snprintf(path_copy, sizeof(path_copy), "%s", s_elf_defer_path);
         s_elf_defer_has_md  = false;
         s_elf_defer_path[0] = '\0';
@@ -1574,10 +1574,17 @@ void ui_shell_open_app(g3k_app_id_t app_id)
 
 void ui_shell_open_markdown_file(const char *filepath)
 {
+    bool has_path = (filepath && filepath[0]);
+    if (has_path && strlen(filepath) >= sizeof(s_pending_md_path)) {
+        ui_shell_toast("Path too long");
+        return;
+    }
     s_pending_app = G3K_APP_MARKDOWN;
-    s_pending_has_md = (filepath && filepath[0]);
-    if (s_pending_has_md) {
-        snprintf(s_pending_md_path, sizeof(s_pending_md_path), "%s", filepath);
+    s_pending_has_md = has_path;
+    if (has_path) {
+        memcpy(s_pending_md_path, filepath, strlen(filepath) + 1);
+    } else {
+        s_pending_md_path[0] = '\0';
     }
     s_pending_refresh_fonts = false;
     s_pending_refresh_theme = false;
@@ -1590,10 +1597,17 @@ void ui_shell_open_markdown_file(const char *filepath)
 bool ui_shell_open_elf_app(const char *elf_path)
 {
     if (s_cur_app == G3K_APP_MARKDOWN && app_markdown_busy()) return false;
+    bool has_path = (elf_path && elf_path[0]);
+    if (has_path && strlen(elf_path) >= sizeof(s_pending_md_path)) {
+        ui_shell_toast("Path too long");
+        return false;
+    }
     s_pending_app = G3K_APP_ELF_APPS;
-    s_pending_has_md = (elf_path && elf_path[0]);
-    if (s_pending_has_md) {
-        snprintf(s_pending_md_path, sizeof(s_pending_md_path), "%s", elf_path);
+    s_pending_has_md = has_path;
+    if (has_path) {
+        memcpy(s_pending_md_path, elf_path, strlen(elf_path) + 1);
+    } else {
+        s_pending_md_path[0] = '\0';
     }
     s_pending_refresh_fonts = false;
     s_pending_refresh_theme = false;

@@ -67,15 +67,15 @@ static lv_obj_t     *s_unsaved_scrim = NULL;
 static lv_obj_t     *s_unsaved_list  = NULL;
 static int           s_unsaved_idx   = 0;
 static unsaved_act_t s_unsaved_act   = UNSAVED_ACT_NONE;
-static char          s_pending_open_path[300] = "";
+static char          s_pending_open_path[520] = "";
 
 static char  *s_doc_buf        = NULL;
 static size_t s_doc_cap        = 0;
 static bool   s_doc_truncated  = false;
 static bool   s_stream_open_pending = false;
-static char   s_cur_dir[384]   = G3K_DIR_NOTES;
-static char  s_cur_fname[128] = "";
-static char  s_cur_path[520]  = "";
+static char   s_cur_dir[512]   = G3K_DIR_NOTES;
+static char   s_cur_fname[256] = "";
+static char   s_cur_path[520]  = "";
 static bool  s_is_new_file    = true;
 static bool  s_doc_dirty      = false;
 static bool  s_cursor_at_end  = false;
@@ -500,6 +500,22 @@ static void on_cell_commit(lv_event_t *e)
     }
 }
 
+static void fmt_short_title(const char *src, char *out, size_t sz)
+{
+    if (!out || sz == 0) return;
+    if (!src) { out[0] = '\0'; return; }
+    size_t slen = strlen(src);
+    if (slen < sz) {
+        memcpy(out, src, slen + 1);
+        return;
+    }
+    if (sz <= 4) { out[0] = '\0'; return; }
+    size_t cut = sz - 4;
+    while (cut > 0 && (((unsigned char)src[cut] & 0xC0) == 0x80)) cut--;
+    memcpy(out, src, cut);
+    memcpy(out + cut, "...", 4);
+}
+
 static void update_top_header(void)
 {
     const char *mode_str = (s_mode == MD_MODE_TABLE) ? "Sheet" : "Markdown";
@@ -507,8 +523,10 @@ static void update_top_header(void)
         ui_shell_set_top_title(mode_str, s_doc_dirty ? "new file*" : "new file");
         return;
     }
-    char disp[140];
-    snprintf(disp, sizeof(disp), "%s%s", s_cur_fname, s_doc_dirty ? "*" : "");
+    char short_name[64];
+    fmt_short_title(s_cur_fname, short_name, sizeof(short_name));
+    char disp[72];
+    snprintf(disp, sizeof(disp), "%s%s", short_name, s_doc_dirty ? "*" : "");
     ui_shell_set_top_title(mode_str, disp);
 }
 
@@ -688,8 +706,9 @@ static void make_default_stem(char *out, size_t sz)
     for (unsigned ser = 1; ser <= 999; ser++) {
         char cand[32];
         snprintf(cand, sizeof(cand), "%s_%03u", date_prefix, ser);
-        char path[440];
-        snprintf(path, sizeof(path), "%s/%s.md", s_cur_dir, cand);
+        char path[sizeof(s_cur_path)];
+        int n = snprintf(path, sizeof(path), "%s/%s.md", s_cur_dir, cand);
+        if (n < 0 || (size_t)n >= sizeof(path)) break;
         struct stat st;
         if (stat(path, &st) != 0) {
             snprintf(out, sz, "%s", cand);
@@ -699,19 +718,35 @@ static void make_default_stem(char *out, size_t sz)
     snprintf(out, sz, "%s_999", date_prefix);
 }
 
+static bool path_fits_editor(const char *path)
+{
+    if (!path || !path[0]) return false;
+    size_t plen = strlen(path);
+    /* Keep room for ".tmp" / ".bak" alongside the full path. */
+    if (plen >= sizeof(s_cur_path) - 4) return false;
+    const char *base = strrchr(path, '/');
+    size_t dlen = (base && base > path) ? (size_t)(base - path) : 0;
+    size_t blen = base ? strlen(base + 1) : plen;
+    if (dlen >= sizeof(s_cur_dir) || blen >= sizeof(s_cur_fname)) return false;
+    return true;
+}
+
 static void commit_opened_path(const char *path)
 {
-    snprintf(s_cur_path, sizeof(s_cur_path), "%s", path);
+    if (!path_fits_editor(path)) return;
+    size_t plen = strlen(path);
+    memcpy(s_cur_path, path, plen + 1);
     const char *base = strrchr(path, '/');
     if (base && base > path) {
         size_t dlen = (size_t)(base - path);
-        if (dlen >= sizeof(s_cur_dir)) dlen = sizeof(s_cur_dir) - 1;
         memcpy(s_cur_dir, path, dlen);
         s_cur_dir[dlen] = '\0';
     } else {
         strcpy(s_cur_dir, G3K_DIR_NOTES);
     }
-    snprintf(s_cur_fname, sizeof(s_cur_fname), "%s", base ? base + 1 : path);
+    const char *fname = base ? (base + 1) : path;
+    size_t blen = strlen(fname);
+    memcpy(s_cur_fname, fname, blen + 1);
     s_is_new_file   = false;
     s_doc_dirty     = false;
     s_doc_truncated = false;
@@ -720,6 +755,11 @@ static void commit_opened_path(const char *path)
 static bool load_file_path(const char *path)
 {
     if (!path || !path[0]) return false;
+    if (!path_fits_editor(path)) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Path too long");
+        return false;
+    }
     struct stat fst;
     if (stat(path, &fst) != 0 || S_ISDIR(fst.st_mode)) {
         ESP_LOGW(TAG, "Open failed '%s': errno=%d (%s)", path, errno, strerror(errno));
@@ -893,34 +933,66 @@ static bool write_document(const char *name)
     hal_sdcard_ensure_default_dirs();
     mkdir(s_cur_dir, 0775);
 
-    char fname[128] = {0};
-    snprintf(fname, sizeof(fname), "%s", name ? name : s_cur_fname);
-    trim_inplace(fname);
-    if (!fname[0]) {
-        char stem[48];
-        make_default_stem(stem, sizeof(stem));
-        snprintf(fname, sizeof(fname), "%s.md", stem);
-    } else if (s_is_new_file && !name) {
-        size_t fl = strlen(fname);
-        if (fl < 3 || strcasecmp(fname + fl - 3, ".md") != 0) {
-            strncat(fname, ".md", sizeof(fname) - fl - 1);
-        }
-    }
     char dst[sizeof(s_cur_path)];
-
-    if (strncmp(fname, G3K_SD_MOUNT "/", strlen(G3K_SD_MOUNT) + 1) == 0) {
-        snprintf(dst, sizeof(dst), "%s", fname);
-    } else if (fname[0] == '/') {
-        snprintf(dst, sizeof(dst), "%s%s", G3K_SD_MOUNT, fname);
-    } else if (strchr(fname, '/')) {
-        snprintf(dst, sizeof(dst), "%s/%s", G3K_SD_MOUNT, fname);
+    if (!name && !s_is_new_file && s_cur_path[0]) {
+        /* Ordinary Save: use the exact opened path directly instead of rebuilding from basename. */
+        if (!path_fits_editor(s_cur_path)) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return false;
+        }
+        memcpy(dst, s_cur_path, strlen(s_cur_path) + 1);
     } else {
-        snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
+        const char *src_name = name ? name : s_cur_fname;
+        if (strlen(src_name) >= sizeof(s_cur_fname)) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Filename too long");
+            return false;
+        }
+        char fname[sizeof(s_cur_fname)] = {0};
+        memcpy(fname, src_name, strlen(src_name) + 1);
+        trim_inplace(fname);
+        if (!fname[0]) {
+            char stem[48];
+            make_default_stem(stem, sizeof(stem));
+            snprintf(fname, sizeof(fname), "%s.md", stem);
+        } else if (s_is_new_file && !name) {
+            size_t fl = strlen(fname);
+            if (fl < 3 || strcasecmp(fname + fl - 3, ".md") != 0) {
+                if (fl + 3 >= sizeof(fname)) {
+                    hal_audio_play(HAL_SFX_ERROR);
+                    ui_shell_toast("Filename too long");
+                    return false;
+                }
+                memcpy(fname + fl, ".md", 4);
+            }
+        }
+
+        int dn = -1;
+        if (strncmp(fname, G3K_SD_MOUNT "/", strlen(G3K_SD_MOUNT) + 1) == 0) {
+            dn = snprintf(dst, sizeof(dst), "%s", fname);
+        } else if (fname[0] == '/') {
+            dn = snprintf(dst, sizeof(dst), "%s%s", G3K_SD_MOUNT, fname);
+        } else if (strchr(fname, '/')) {
+            dn = snprintf(dst, sizeof(dst), "%s/%s", G3K_SD_MOUNT, fname);
+        } else {
+            dn = snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
+        }
+        if (dn < 0 || (size_t)dn >= sizeof(dst) || !path_fits_editor(dst)) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return false;
+        }
     }
 
     /* Chunked streaming write: tmp -> fsync -> safe .bak swap */
-    char tmp_path[540];
-    snprintf(tmp_path, sizeof(tmp_path), "%.519s.tmp", dst);
+    char tmp_path[sizeof(s_cur_path) + 8];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Path too long");
+        return false;
+    }
 
     FILE *f = fopen(tmp_path, "wb");
     if (!f) {
@@ -962,8 +1034,8 @@ static bool write_document(const char *name)
      * can restore original and never destroys both original and temporary files. */
     struct stat st;
     bool had_orig = (stat(dst, &st) == 0);
-    char bak_path[540];
-    snprintf(bak_path, sizeof(bak_path), "%.519s.bak", dst);
+    char bak_path[sizeof(s_cur_path) + 8];
+    snprintf(bak_path, sizeof(bak_path), "%s.bak", dst);
 
     if (had_orig) {
         unlink(bak_path);
@@ -1019,7 +1091,7 @@ static void exec_deferred_unsaved_act(unsaved_act_t act)
     } else if (act == UNSAVED_ACT_NEW) {
         do_new();
     } else if (act == UNSAVED_ACT_OPEN) {
-        char path_copy[300];
+        char path_copy[sizeof(s_pending_open_path)];
         snprintf(path_copy, sizeof(path_copy), "%s", s_pending_open_path);
         s_pending_open_path[0] = '\0';
         if (path_copy[0]) load_file_path(path_copy);
@@ -1095,7 +1167,11 @@ static void confirm_fn_dialog(void)
 
     char fname[128], dst[sizeof(s_cur_path)];
     snprintf(fname, sizeof(fname), "%s.md", stem);
-    snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
+    int dn = snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
+    if (dn < 0 || (size_t)dn >= sizeof(dst) || !path_fits_editor(dst)) {
+        ui_shell_toast("Path too long");
+        return;
+    }
     if (strcasecmp(dst, s_cur_path) != 0) {
         struct stat st;
         if (stat(dst, &st) == 0) {
@@ -1251,7 +1327,7 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     s_fn_save_now  = save_now;
     s_fn_after_act = after_act;
 
-    char init_stem[128] = {0};
+    char init_stem[sizeof(s_cur_fname)] = {0};
     if (s_is_new_file || !s_cur_fname[0]) {
         make_default_stem(init_stem, sizeof(init_stem));
     } else {
@@ -1509,10 +1585,17 @@ bool app_markdown_has_path(const char *path)
 void app_markdown_retarget(const char *from, const char *to)
 {
     if (!app_markdown_has_path(from)) return;
+    if (!path_fits_editor(to)) return;
     /* Preserve live widgets, dirty state and selection, including edits since the last save. */
     const char *base = strrchr(to, '/');
-    snprintf(s_cur_fname, sizeof(s_cur_fname), "%s", base ? base + 1 : to);
-    snprintf(s_cur_path, sizeof(s_cur_path), "%s", to);
+    if (base && base > to) {
+        size_t dlen = (size_t)(base - to);
+        memcpy(s_cur_dir, to, dlen);
+        s_cur_dir[dlen] = '\0';
+    }
+    const char *fname = base ? (base + 1) : to;
+    memcpy(s_cur_fname, fname, strlen(fname) + 1);
+    memcpy(s_cur_path, to, strlen(to) + 1);
     s_confirm_overwrite[0] = '\0';
     update_top_header();
 }
@@ -1544,15 +1627,21 @@ static void do_new(void)
     render_workspace();
 }
 
-static char s_open_names[12][64];
+static char s_open_names[12][256];
+static char s_open_labels[12][64];
 static void ctx_pick_file(void *ud)
 {
     const char *name = (const char *)ud;
     if (!name) return;
-    char full[300];
-    snprintf(full, sizeof(full), "%s/%s", G3K_DIR_NOTES, name);
+    char full[sizeof(s_cur_path)];
+    int n = snprintf(full, sizeof(full), "%s/%s", G3K_DIR_NOTES, name);
+    if (n < 0 || (size_t)n >= sizeof(full) || !path_fits_editor(full)) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Path too long");
+        return;
+    }
     if (has_unsaved_edits()) {
-        snprintf(s_pending_open_path, sizeof(s_pending_open_path), "%s", full);
+        memcpy(s_pending_open_path, full, (size_t)n + 1);
         open_unsaved_dialog(UNSAVED_ACT_OPEN);
         return;
     }
@@ -1570,8 +1659,11 @@ static void open_file_picker_ctx(void *ud)
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL && n < 12) {
             if (ent->d_name[0] == '.') continue;
-            snprintf(s_open_names[n], sizeof(s_open_names[n]), "%.*s", (int)sizeof(s_open_names[n]) - 1, ent->d_name);
-            items[n].label = s_open_names[n];
+            size_t nlen = strlen(ent->d_name);
+            if (nlen >= sizeof(s_open_names[n])) continue;
+            memcpy(s_open_names[n], ent->d_name, nlen + 1);
+            fmt_short_title(s_open_names[n], s_open_labels[n], sizeof(s_open_labels[n]));
+            items[n].label = s_open_labels[n];
             items[n].right = "";
             items[n].cb    = ctx_pick_file;
             items[n].user_data = s_open_names[n];

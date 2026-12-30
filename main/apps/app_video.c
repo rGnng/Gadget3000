@@ -70,8 +70,6 @@ void app_video_set_next_launch(int stream_idx)
 
 /* UI widgets */
 static lv_obj_t   *s_nosig_bg   = NULL;
-static lv_obj_t   *s_hud_left   = NULL;
-static lv_obj_t   *s_hud_right  = NULL;
 static lv_timer_t *s_tmr        = NULL;
 static bool        s_fullscreen = false;
 
@@ -141,9 +139,7 @@ static uint32_t          s_fps_ts  = 0;
 
 static char s_worker_status[48] = "";
 static char s_last_hdr[96]      = "";
-static char s_last_hud[64]      = "";
-
-static const char *const s_cnames[4] = { "AUTO", "MJPEG", "JPEG", "H.264" };
+static char s_last_rstat[64]    = "";
 
 uint32_t app_video_get_fps(void)        { return s_fps; }
 bool     app_video_is_fullscreen(void)  { return s_fullscreen; }
@@ -848,13 +844,19 @@ static void run_mjpeg_stream(http_stream_t *hs)
     uint8_t *dst_jpg = s_jpg_dma[wr_slot];
     size_t jlen = 0;
     uint8_t prev = 0;
+    uint32_t last_rx_ms = lv_tick_get();
 
     while (s_playing) {
         ssize_t rd = http_stream_read(hs, rx, VID_RX_BUF_SZ);
         if (rd <= 0) {
-            if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && s_playing) continue;
+            if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                s_playing && (lv_tick_get() - last_rx_ms) < 4000) {
+                continue;
+            }
+            ESP_LOGW(TAG, "MJPEG stream read ended (rd=%d errno=%d), reconnecting", (int)rd, errno);
             break;
         }
+        last_rx_ms = lv_tick_get();
         size_t pos = 0;
         size_t total = (size_t)rd;
 
@@ -1073,10 +1075,13 @@ static void run_h264_stream(http_stream_t *hs, int raw_sock)
     uint32_t dec_ema_ms  = 50;
     uint32_t drop_acc    = 0; /* Bresenham fractional accumulator (0..1000) for even nref==0 drops */
     bool     skip_to_idr = false;
+    uint32_t last_rx_ms  = lv_tick_get();
 
     while (s_playing) {
         /* 1. Drain any already-arrived bytes first so TCP never backpressures the sender */
+        size_t prev_filled = filled;
         filled = h264_drain_nb(hs, raw_sock, buf, filled, VID_H264_BUF_SZ);
+        if (filled > prev_filled) last_rx_ms = lv_tick_get();
 
         /* If we still don't have a complete NAL boundary, do one blocking read */
         ssize_t first = find_nal_start(buf, filled, 0);
@@ -1092,9 +1097,14 @@ static void run_h264_stream(http_stream_t *hs, int raw_sock)
                             : recv(raw_sock, buf + filled, chunk, 0);
             uint32_t wait_ms = lv_tick_get() - rt0;
             if (rd <= 0) {
-                if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && s_playing) continue;
+                if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                    s_playing && (lv_tick_get() - last_rx_ms) < 4000) {
+                    continue;
+                }
+                ESP_LOGW(TAG, "H.264 stream read ended (rd=%d errno=%d), reconnecting", (int)rd, errno);
                 break;
             }
+            last_rx_ms = lv_tick_get();
             /* If we actually waited for the network, we are caught up to the live edge */
             if (wait_ms >= 8) drop_acc = 0;
             filled += (size_t)rd;
@@ -1260,18 +1270,25 @@ static void video_worker_task(void *arg)
     if (strncasecmp(s_active_stream.url, "tcp://", 6) == 0) {
         char host[96], port[12], path[32];
         if (parse_url_host_port_path(s_active_stream.url, host, sizeof(host),
-                                     port, sizeof(port), path, sizeof(path)) == 0) {
+                                     port, sizeof(port), path, sizeof(path)) != 0) {
+            set_worker_status("BAD URL");
+            goto done;
+        }
+        while (s_playing) {
             int sock = tcp_connect_url(host, port, 3);
             if (sock >= 0) {
                 set_worker_status("H.264");
                 run_h264_stream(NULL, sock);
                 if (s_active_sock == sock) s_active_sock = -1;
                 close(sock);
+                if (s_playing) {
+                    set_worker_status("RECONNECTING");
+                    vid_sleep_ms(800);
+                }
             } else {
-                set_worker_status("CONNECT FAILED");
+                set_worker_status("RECONNECTING");
+                vid_sleep_ms(1200);
             }
-        } else {
-            set_worker_status("BAD URL");
         }
         goto done;
     }
@@ -1284,7 +1301,10 @@ static void video_worker_task(void *arg)
 
     while (s_playing) {
         if (http_stream_open(hs, s_active_stream.url) != 0) {
-            vid_sleep_ms(1200);
+            if (s_playing) {
+                set_worker_status("RECONNECTING");
+                vid_sleep_ms(1200);
+            }
             continue;
         }
 
@@ -1306,7 +1326,10 @@ static void video_worker_task(void *arg)
             set_worker_status("H.264");
             run_h264_stream(hs, -1);
             http_stream_close(hs);
-            if (s_playing) vid_sleep_ms(500);
+            if (s_playing) {
+                set_worker_status("RECONNECTING");
+                vid_sleep_ms(600);
+            }
         } else if (mode == VID_CODEC_JPEG) {
             set_worker_status("JPEG");
             run_single_jpeg(hs);
@@ -1316,7 +1339,10 @@ static void video_worker_task(void *arg)
             set_worker_status("MJPEG");
             run_mjpeg_stream(hs);
             http_stream_close(hs);
-            if (s_playing) vid_sleep_ms(500);
+            if (s_playing) {
+                set_worker_status("RECONNECTING");
+                vid_sleep_ms(600);
+            }
         }
     }
 
@@ -1384,29 +1410,6 @@ static void on_nosig_draw(lv_event_t *e)
     lv_draw_rect(layer, &cr_dsc, &cv);
 }
 
-static lv_obj_t *make_hud_badge(lv_obj_t *parent, lv_align_t align, int32_t dx, int32_t dy, const char *text)
-{
-    const g3k_fonts_t *f = g3k_fonts_get();
-    lv_obj_t *box = lv_obj_create(parent);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(box, lv_color_hex(0x080808), 0);
-    lv_obj_set_style_bg_opa(box, LV_OPA_80, 0);
-    lv_obj_set_style_border_color(box, lv_color_hex(0x333333), 0);
-    lv_obj_set_style_border_width(box, 1, 0);
-    lv_obj_set_style_radius(box, 0, 0);
-    lv_obj_set_style_pad_hor(box, 10, 0);
-    lv_obj_set_style_pad_ver(box, 4, 0);
-    lv_obj_align(box, align, dx, dy);
-
-    lv_obj_t *lbl = lv_label_create(box);
-    lv_label_set_text(lbl, text ? text : "");
-    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
-    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT, 0);
-    return lbl;
-}
-
 static void update_chrome(bool force)
 {
     char wstat[48] = {0};
@@ -1416,10 +1419,9 @@ static void update_chrome(bool force)
     }
 
     const char *nm = s_active_stream.name[0] ? s_active_stream.name : "Stream";
-    const char *st_s = s_has_signal ? "PLAYING" : (s_playing ? (wstat[0] ? wstat : "CONNECTING") : "STOPPED");
-    char sub[96];
+    char sub[64];
     if (s_has_stream) {
-        snprintf(sub, sizeof(sub), "%.36s  %.24s", nm, st_s);
+        snprintf(sub, sizeof(sub), "%.48s", nm);
     } else {
         snprintf(sub, sizeof(sub), "NO STREAM");
     }
@@ -1428,19 +1430,26 @@ static void update_chrome(bool force)
         ui_shell_set_top_title("Stream", sub);
     }
 
-    if (s_hud_left && !s_fullscreen) {
-        const char *cn = s_cnames[s_active_stream.codec < 4 ? s_active_stream.codec : 0];
-        uint16_t sw = s_src_w, sh = s_src_h;
-        char hud[64];
-        if (s_has_signal && sw > 0 && sh > 0) {
-            snprintf(hud, sizeof(hud), "%s %ux%u %lu FPS",
-                     wstat[0] ? wstat : cn, (unsigned)sw, (unsigned)sh, (unsigned long)s_fps);
+    if (!s_fullscreen) {
+        char rstat[64];
+        if (!s_has_stream) {
+            snprintf(rstat, sizeof(rstat), "NO STREAM");
+        } else if (s_has_signal) {
+            uint16_t sw = s_src_w, sh = s_src_h;
+            if (sw > 0 && sh > 0) {
+                snprintf(rstat, sizeof(rstat), "PLAYING  %ux%u  %lu FPS",
+                         (unsigned)sw, (unsigned)sh, (unsigned long)s_fps);
+            } else {
+                snprintf(rstat, sizeof(rstat), "PLAYING  %lu FPS", (unsigned long)s_fps);
+            }
+        } else if (s_playing) {
+            snprintf(rstat, sizeof(rstat), "%s", wstat[0] ? wstat : "CONNECTING");
         } else {
-            snprintf(hud, sizeof(hud), "%s", cn);
+            snprintf(rstat, sizeof(rstat), "STOPPED");
         }
-        if (force || strcmp(hud, s_last_hud) != 0) {
-            snprintf(s_last_hud, sizeof(s_last_hud), "%s", hud);
-            lv_label_set_text(s_hud_left, hud);
+        if (force || strcmp(rstat, s_last_rstat) != 0) {
+            snprintf(s_last_rstat, sizeof(s_last_rstat), "%s", rstat);
+            ui_shell_set_status_right(rstat);
         }
     }
 }
@@ -1533,14 +1542,6 @@ static void apply_fullscreen(bool fs)
     s_scale_up   = fs;
 
     ui_shell_set_fullscreen(fs);
-    if (s_hud_left) {
-        lv_obj_t *p = lv_obj_get_parent(s_hud_left);
-        if (p) { if (fs) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(p, LV_OBJ_FLAG_HIDDEN); }
-    }
-    if (s_hud_right) {
-        lv_obj_t *p = lv_obj_get_parent(s_hud_right);
-        if (p) { if (fs) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(p, LV_OBJ_FLAG_HIDDEN); }
-    }
     if (!fs) update_chrome(true);
 
     lv_obj_invalidate(lv_screen_active());
@@ -1661,7 +1662,7 @@ void app_video_create(lv_obj_t *parent)
     s_fps_cnt           = 0;
     s_fps_ts            = lv_tick_get();
     s_last_hdr[0]       = '\0';
-    s_last_hud[0]       = '\0';
+    s_last_rstat[0]     = '\0';
     memset(&s_active_stream, 0, sizeof(s_active_stream));
 
     int launch_idx = s_next_stream;
@@ -1686,14 +1687,6 @@ void app_video_create(lv_obj_t *parent)
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 
-    if (s_has_stream) {
-        char rstat[64];
-        snprintf(rstat, sizeof(rstat), "%.56s", s_active_stream.url);
-        ui_shell_set_status_right(rstat);
-    } else {
-        ui_shell_set_status_right("");
-    }
-
     lv_obj_t *vf = g3k_ui_pane(parent, lv_color_hex(0x050505));
     lv_obj_set_size(vf, LV_PCT(100), LV_PCT(100));
     lv_obj_remove_flag(vf, LV_OBJ_FLAG_SCROLLABLE);
@@ -1710,8 +1703,6 @@ void app_video_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(s_nosig_bg, 0, 0);
     lv_obj_add_event_cb(s_nosig_bg, on_nosig_draw, LV_EVENT_DRAW_MAIN, NULL);
 
-    s_hud_left  = make_hud_badge(vf, LV_ALIGN_TOP_LEFT,  16, 14, "");
-    s_hud_right = make_hud_badge(vf, LV_ALIGN_TOP_RIGHT, -16, 14, "SD /Gadget3000/dcim");
     update_chrome(true);
 
     if (s_has_stream) {
@@ -1733,7 +1724,7 @@ void app_video_destroy(void)
     int wait = 0;
     while ((s_task_alive || s_blit_alive) && wait++ < 120) vTaskDelay(pdMS_TO_TICKS(25));
 
-    s_nosig_bg = s_hud_left = s_hud_right = NULL;
+    s_nosig_bg = NULL;
 
     if (!s_task_alive && !s_blit_alive) {
         /* Keep s_hw_jpeg and s_ppa_srm persistent to avoid DMA2D/ISR teardown churn */
@@ -1761,6 +1752,7 @@ void app_video_destroy(void)
     s_fps_cnt           = 0;
     s_fps_ts            = 0;
     s_last_hdr[0]       = '\0';
-    s_last_hud[0]       = '\0';
+    s_last_rstat[0]     = '\0';
+    ui_shell_set_status_right("");
     ui_shell_set_top_title(NULL, NULL);
 }

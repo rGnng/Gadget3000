@@ -63,6 +63,7 @@ static int64_t           s_mode_start_us = 0;
 static uint8_t           s_led_r         = 0;
 static uint8_t           s_led_g         = 0;
 static uint8_t           s_led_b         = 0;
+static uint8_t           s_led_bri       = 0xFF;
 static bool              s_led_synced    = false;
 
 static esp_err_t kbd_write_u8(uint8_t reg, uint8_t val)
@@ -76,12 +77,20 @@ static esp_err_t kbd_read(uint8_t reg, uint8_t *out, size_t len)
     return i2c_master_transmit_receive(s_kbd_dev, &reg, 1, out, len, 50);
 }
 
-static void kbd_set_rgb(uint8_t idx, uint8_t r, uint8_t g, uint8_t b)
+static esp_err_t kbd_write_regs(uint8_t start_reg, const uint8_t *vals, size_t len)
+{
+    uint8_t buf[10];
+    if (len == 0 || len + 1 > sizeof(buf)) return ESP_ERR_INVALID_ARG;
+    buf[0] = start_reg;
+    memcpy(&buf[1], vals, len);
+    return i2c_master_transmit(s_kbd_dev, buf, len + 1, 50);
+}
+
+static esp_err_t kbd_set_rgb(uint8_t idx, uint8_t r, uint8_t g, uint8_t b)
 {
     uint8_t base = (idx == 0) ? KBD_REG_RGB1_B : KBD_REG_RGB2_B;
-    kbd_write_u8(base,     b);
-    kbd_write_u8(base + 1, g);
-    kbd_write_u8(base + 2, r);
+    uint8_t bgr[3] = { b, g, r };
+    return kbd_write_regs(base, bgr, sizeof(bgr));
 }
 
 static uint8_t breath_level(int64_t elapsed_ms, int period_ms, uint8_t peak, bool deep_rest)
@@ -191,12 +200,25 @@ static void update_kbd_led(void)
         }
     }
 
-    if (!s_led_synced || r != s_led_r || g != s_led_g || b != s_led_b) {
-        kbd_set_rgb(1, r, g, b);
-        s_led_r      = r;
-        s_led_g      = g;
-        s_led_b      = b;
-        s_led_synced = true;
+    uint8_t bri = (r | g | b) ? KBD_LED_BRIGHTNESS_CUSTOM : 0;
+    if (!s_led_synced || r != s_led_r || g != s_led_g || b != s_led_b || bri != s_led_bri) {
+        esp_err_t err = ESP_OK;
+        bool need_bri = (!s_led_synced || s_led_bri != bri);
+        /* Set RGB atomically before changing brightness. When brightness changes,
+         * wait 5ms for the keyboard STM32 WS2812 DMA + rgb_update() to finish so its
+         * non-atomic flag clear cannot swallow rgb_brightness_update_flag. */
+        err = kbd_set_rgb(1, r, g, b);
+        if (err == ESP_OK && need_bri) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            err = kbd_write_u8(KBD_REG_BRIGHTNESS, bri);
+        }
+        if (err == ESP_OK) {
+            s_led_r      = r;
+            s_led_g      = g;
+            s_led_b      = b;
+            s_led_bri    = bri;
+            s_led_synced = true;
+        }
     }
 }
 
@@ -220,23 +242,51 @@ static bool configure_keyboard(void)
         i2c_device_config_t dcfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address  = G3K_TAB5_KBD_ADDR,
-            .scl_speed_hz    = 400000,
+            .scl_speed_hz    = 100000, /* 100 kHz: rock-solid with keyboard MCU I2C slave on cold boot */
         };
         if (i2c_master_bus_add_device(s_ext_bus, &dcfg, &s_kbd_dev) != ESP_OK) {
             return false;
         }
     }
-    /* Allow keyboard MCU to finish powering up after hot-plug, then configure HID mode */
-    vTaskDelay(pdMS_TO_TICKS(120));
-    if (kbd_write_u8(KBD_REG_MODE, 0x01) != ESP_OK) return false;
+    /* Allow keyboard MCU to finish cold-boot power-up before writing control registers */
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    /* 1. Kill brightness FIRST and wait 5ms for STM32 rgb_update() + WS2812 DMA to
+     * finish. In M5Tab5-Keyboard-Internal-FW (user_rgb.c), rgb_update() clears all
+     * update flags AFTER update_indicator_buffer()/rgb_send() without masking I2C IRQ;
+     * back-to-back BRIGHTNESS->RGB_MODE writes can race with rgb_update(), latching
+     * BIND-mode LEDs at 100% brightness while swallowing rgb_mode_update_flag. */
+    if (kbd_write_u8(KBD_REG_BRIGHTNESS, 0) != ESP_OK) return false;
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    /* 2. Atomically switch both KEYBOARD_MODE=HID (1) and RGB_MODE=USER (1) in one
+     * I2C burst so the STM32 never renders HID indicator LEDs in BIND mode. */
+    const uint8_t modes[2] = { 0x01, 0x01 };
+    if (kbd_write_regs(KBD_REG_MODE, modes, sizeof(modes)) != ESP_OK) return false;
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    /* 3. Zero both LEDs (0x60..0x66) atomically in one burst, then configure INT */
+    const uint8_t zero_rgb[7] = { 0 };
+    if (kbd_write_regs(KBD_REG_RGB1_B, zero_rgb, sizeof(zero_rgb)) != ESP_OK) return false;
     if (kbd_write_u8(KBD_REG_INT_CFG, 0x02) != ESP_OK) return false;
-    kbd_write_u8(KBD_REG_BRIGHTNESS, KBD_LED_BRIGHTNESS_CUSTOM);
-    /* Custom RGB mode: blue breath on sync, red 3x flash on error, green breath on SLEEP */
-    kbd_write_u8(KBD_REG_RGB_MODE, 0x01);
-    kbd_set_rgb(0, 0, 0, 0);
-    kbd_set_rgb(1, 0, 0, 0);
+
+    /* 4. Read-back verify MODE, RGB_MODE, and BRIGHTNESS */
+    uint8_t mode_rb[2] = { 0xFF, 0xFF };
+    uint8_t bri_rb = 0xFF;
+    if (kbd_read(KBD_REG_MODE, mode_rb, sizeof(mode_rb)) != ESP_OK ||
+        mode_rb[0] != 0x01 || mode_rb[1] != 0x01) {
+        ESP_LOGW(TAG, "Keyboard mode verify failed (mode=0x%02X rgb=0x%02X); retrying",
+                 mode_rb[0], mode_rb[1]);
+        return false;
+    }
+    if (kbd_read(KBD_REG_BRIGHTNESS, &bri_rb, 1) != ESP_OK || bri_rb != 0x00) {
+        ESP_LOGW(TAG, "Keyboard brightness verify failed (got %u); retrying", bri_rb);
+        return false;
+    }
+
     s_led_r = s_led_g = s_led_b = 0;
-    s_led_synced     = false;
+    s_led_bri        = 0;
+    s_led_synced     = true;
     s_led_mode       = LED_MODE_OFF;
     s_mode_start_us  = 0;
     kbd_write_u8(KBD_REG_EVENT_NUM, 0x00);
@@ -248,21 +298,24 @@ static void tab5_kbd_task(void *arg)
 {
     (void)arg;
     int probe_div = 0;
+    int verify_div = 0;
 
     while (1) {
         if (!s_attached) {
             if (configure_keyboard()) {
                 set_attached(true);
+                probe_div  = 0;
+                verify_div = 0;
             } else {
                 vTaskDelay(pdMS_TO_TICKS(500));
                 continue;
             }
         }
 
-        /* Keep keyboard green LED synced: off while screen is on, blink on SLEEP */
+        /* Keep keyboard status LED synced: off while screen is on, smooth breath on sync/sleep */
         update_kbd_led();
 
-        /* Poll when INT is low (active-low) or periodically to detect detach */
+        /* Poll when INT is low (active-low) or periodically to detect detach / MCU self-reset */
         bool int_low = (gpio_get_level(G3K_EXT1_INT_GPIO) == 0);
         if (int_low || (++probe_div >= 25)) {
             probe_div = 0;
@@ -271,6 +324,19 @@ static void tab5_kbd_task(void *arg)
                 set_attached(false);
                 vTaskDelay(pdMS_TO_TICKS(250));
                 continue;
+            }
+            /* Every ~1.5s verify keyboard MCU did not reset back to default Bind/bright mode */
+            if (!int_low && (++verify_div >= 5)) {
+                verify_div = 0;
+                uint8_t mode_rb[2] = { 0xFF, 0xFF };
+                if (kbd_read(KBD_REG_MODE, mode_rb, sizeof(mode_rb)) != ESP_OK ||
+                    mode_rb[0] != 0x01 || mode_rb[1] != 0x01) {
+                    ESP_LOGW(TAG, "Keyboard config drifted (mode=0x%02X rgb=0x%02X); reconfiguring",
+                             mode_rb[0], mode_rb[1]);
+                    set_attached(false);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
             }
             if (count > 32) count = 32;
             while (count > 0) {

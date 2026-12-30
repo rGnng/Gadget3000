@@ -35,26 +35,54 @@
 
 typedef struct {
     g3k_app_id_t id;
-    const char  *num;
     const char  *title;
     const char  *hdr;
 } launcher_item_t;
 
-static const launcher_item_t s_items[] = {
-    { G3K_APP_MARKDOWN, "1", "Markdown & Tables", "MARKDOWN & TABLES" },
-    { G3K_APP_SERIAL,   "2", "Serial Console",    "SERIAL CONSOLE" },
-    { G3K_APP_SSH,      "3", "Secure Shell",      "SECURE SHELL" },
-    { G3K_APP_TELNET,   "4", "Telnet",            "TELNET" },
-    { G3K_APP_FILES,    "5", "File Manager",      "FILE MANAGER" },
-    { G3K_APP_VIDEO,    "6", "Media Streaming",   "MEDIA STREAMING" },
-    { G3K_APP_KVM,      "7", "KVM",               "KVM" },
-    { G3K_APP_TODO,     "8", "ToDo",              "TODO" },
-    { G3K_APP_UTILITY,  "9", "Utility",           "UTILITY" },
-    { G3K_APP_ELF_APPS, "0", "ELF Apps",          "ELF APPS" },
+static const launcher_item_t s_all_items[] = {
+    { G3K_APP_MARKDOWN, "Markdown & Tables", "MARKDOWN & TABLES" },
+    { G3K_APP_SERIAL,   "Serial Console",    "SERIAL CONSOLE" },
+    { G3K_APP_SSH,      "Secure Shell",      "SECURE SHELL" },
+    { G3K_APP_TELNET,   "Telnet",            "TELNET" },
+    { G3K_APP_FILES,    "File Manager",      "FILE MANAGER" },
+    { G3K_APP_VIDEO,    "Media Streaming",   "MEDIA STREAMING" },
+    { G3K_APP_KVM,      "KVM",               "KVM" },
+    { G3K_APP_TODO,     "ToDo",              "TODO" },
+    { G3K_APP_UTILITY,  "Utility",           "UTILITY" },
+    { G3K_APP_ELF_APPS, "ELF Apps",          "ELF APPS" },
 };
 
-#define LAUNCHER_COUNT (sizeof(s_items) / sizeof(s_items[0]))
+#define LAUNCHER_MAX   (sizeof(s_all_items) / sizeof(s_all_items[0]))
 #define MAX_SUB_ITEMS  24
+
+/* Dynamic visible menu projection (shortcuts 1..9, 0 bind to visible slot position,
+ * never hardcoded to specific apps, so future reordering or show/hide works automatically). */
+static const char      k_slot_keys[] = "1234567890";
+static launcher_item_t s_vis_items[LAUNCHER_MAX];
+static size_t          s_vis_count   = 0;
+
+static char launcher_slot_key(size_t vis_idx)
+{
+    return (vis_idx < sizeof(k_slot_keys) - 1) ? k_slot_keys[vis_idx] : '\0';
+}
+
+static int launcher_key_to_slot(uint32_t lv_key)
+{
+    if (lv_key < 0x20 || lv_key > 0x7E) return -1;
+    size_t lim = s_vis_count < (sizeof(k_slot_keys) - 1) ? s_vis_count : (sizeof(k_slot_keys) - 1);
+    for (size_t i = 0; i < lim; i++) {
+        if ((uint32_t)(unsigned char)k_slot_keys[i] == lv_key) return (int)i;
+    }
+    return -1;
+}
+
+static void build_visible_items(void)
+{
+    s_vis_count = 0;
+    for (size_t i = 0; i < LAUNCHER_MAX; i++) {
+        s_vis_items[s_vis_count++] = s_all_items[i];
+    }
+}
 
 #define L_BLE_UUID_FFE1   "0000ffe1-0000-1000-8000-00805f9b34fb"
 #define L_BLE_UUID_FFF6   "0000fff6-0000-1000-8000-00805f9b34fb"
@@ -234,9 +262,15 @@ static void update_launcher_hints(void);
 static void update_left_selection(void);
 static void update_right_selection(void);
 
-static lv_obj_t *s_rows[LAUNCHER_COUNT];
-static lv_obj_t *s_keys[LAUNCHER_COUNT];
-static lv_obj_t *s_titles[LAUNCHER_COUNT];
+static lv_obj_t *s_rows[LAUNCHER_MAX];
+static lv_obj_t *s_keys[LAUNCHER_MAX];
+static lv_obj_t *s_titles[LAUNCHER_MAX];
+
+static g3k_app_id_t current_app_id(void)
+{
+    if (s_vis_count == 0 || s_sel < 0 || (size_t)s_sel >= s_vis_count) return G3K_APP_MARKDOWN;
+    return s_vis_items[s_sel].id;
+}
 static lv_obj_t *s_right_wrap    = NULL;
 static lv_obj_t *s_right_list    = NULL;
 static lv_obj_t *s_sticky_hdr    = NULL;
@@ -645,7 +679,7 @@ static void confirm_edit_modal(void)
         ui_shell_toast("UUID saved");
     }
 
-    build_sub_items(s_items[s_sel].id);
+    build_sub_items(current_app_id());
     render_right_pane();
 }
 
@@ -883,7 +917,7 @@ static void confirm_ssh_host_modal(void)
     hal_audio_play(HAL_SFX_CONFIRM);
     ui_shell_toast(is_edit ? "Host updated" : "Host saved");
 
-    build_sub_items(s_items[s_sel].id);
+    build_sub_items(current_app_id());
     if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
     render_right_pane();
 }
@@ -1217,7 +1251,7 @@ static void confirm_telnet_host_modal(void)
     hal_audio_play(HAL_SFX_CONFIRM);
     ui_shell_toast(is_edit ? "Host updated" : "Host saved");
 
-    build_sub_items(s_items[s_sel].id);
+    build_sub_items(current_app_id());
     if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
     render_right_pane();
 }
@@ -1458,7 +1492,7 @@ static void confirm_ssh_del_modal(void)
         else           g3k_state_save_ssh();
         hal_audio_play(HAL_SFX_CONFIRM);
         ui_shell_toast("Host deleted");
-        build_sub_items(s_items[s_sel].id);
+        build_sub_items(current_app_id());
         if (s_sub_idx >= (int)s_sub_count && s_sub_count > 0) s_sub_idx = (int)s_sub_count - 1;
         render_right_pane();
     }
@@ -1834,7 +1868,7 @@ static void confirm_vid_stream_modal(void)
     hal_audio_play(HAL_SFX_CONFIRM);
     ui_shell_toast(is_edit ? "Stream updated" : "Stream saved");
 
-    build_sub_items(s_items[s_sel].id);
+    build_sub_items(current_app_id());
     if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
     render_right_pane();
 }
@@ -2104,7 +2138,7 @@ static void confirm_vid_del_modal(void)
         g3k_state_save_streams();
         hal_audio_play(HAL_SFX_CONFIRM);
         ui_shell_toast("Stream deleted");
-        build_sub_items(s_items[s_sel].id);
+        build_sub_items(current_app_id());
         if (s_sub_idx >= (int)s_sub_count && s_sub_count > 0) s_sub_idx = (int)s_sub_count - 1;
         render_right_pane();
     }
@@ -2500,7 +2534,7 @@ static bool adjust_sub_item(int idx, int delta)
     if (changed) {
         g3k_state_save_settings();
         hal_audio_play(HAL_SFX_NAV);
-        build_sub_items(s_items[s_sel].id);
+        build_sub_items(current_app_id());
         render_right_pane();
     }
     return changed ||
@@ -2815,16 +2849,17 @@ static void render_right_pane(void)
     memset(s_sub_is_first, 0, sizeof(s_sub_is_first));
     s_sec_hdr_cnt = 0;
 
-    if (s_items[s_sel].id == G3K_APP_MARKDOWN && !s_md_has_recent) {
+    g3k_app_id_t cur_id = current_app_id();
+    if (cur_id == G3K_APP_MARKDOWN && !s_md_has_recent) {
         add_section_hdr(s_right_list, "RECENT");
         add_empty_hint(s_right_list, "No recent files");
-    } else if (s_items[s_sel].id == G3K_APP_SSH && !s_ssh_has_hosts) {
+    } else if (cur_id == G3K_APP_SSH && !s_ssh_has_hosts) {
         add_section_hdr(s_right_list, "HOSTS");
         add_empty_hint(s_right_list, "No saved hosts");
-    } else if (s_items[s_sel].id == G3K_APP_TELNET && !s_tel_has_hosts) {
+    } else if (cur_id == G3K_APP_TELNET && !s_tel_has_hosts) {
         add_section_hdr(s_right_list, "HOSTS");
         add_empty_hint(s_right_list, "No saved hosts");
-    } else if (s_items[s_sel].id == G3K_APP_TODO && !s_todo_has_items) {
+    } else if (cur_id == G3K_APP_TODO && !s_todo_has_items) {
         add_section_hdr(s_right_list, s_todo_sec_hdr);
         add_empty_hint(s_right_list, g3k_caldav_is_busy() ? "Syncing..." : "No active tasks");
     }
@@ -2946,7 +2981,7 @@ static void update_right_selection(void)
 static void update_left_selection(void)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
-    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
+    for (size_t i = 0; i < s_vis_count; i++) {
         if (!s_rows[i]) continue;
         bool is_cur = ((int)i == s_sel);
         bool foc    = is_cur && !s_right_focused;
@@ -2962,12 +2997,12 @@ static void update_left_selection(void)
 static void on_left_click(lv_event_t *e)
 {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    if (idx < 0 || (size_t)idx >= LAUNCHER_COUNT) return;
+    if (idx < 0 || (size_t)idx >= s_vis_count) return;
     hal_audio_play(HAL_SFX_NAV);
     s_sel = idx;
     s_right_focused = false;
     s_sub_idx = 0;
-    build_sub_items(s_items[s_sel].id);
+    build_sub_items(current_app_id());
     update_left_selection();
     render_right_pane();
 }
@@ -3128,25 +3163,12 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     }
 
     if (!s_right_focused) {
-        /* Left pane: numeric 1..9, 0 selects app & hands focus to right pane */
-        int target = -1;
-        switch (lv_key) {
-        case '1': target = 0; break;
-        case '2': target = 1; break;
-        case '3': target = 2; break;
-        case '4': target = 3; break;
-        case '5': target = 4; break;
-        case '6': target = 5; break;
-        case '7': target = 6; break;
-        case '8': target = 7; break;
-        case '9': target = 8; break;
-        case '0': target = 9; break;
-        default: break;
-        }
-        if (target >= 0 && (size_t)target < LAUNCHER_COUNT) {
+        /* Left pane: positional 1..9, 0 selects the visible menu slot & hands focus right */
+        int target = launcher_key_to_slot(lv_key);
+        if (target >= 0) {
             s_sel = target;
             s_sub_idx = 0;
-            build_sub_items(s_items[s_sel].id);
+            build_sub_items(current_app_id());
             s_right_focused = (s_sub_count > 0);
             hal_audio_play(HAL_SFX_NAV);
             update_left_selection();
@@ -3155,30 +3177,30 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
         }
 
         if (lv_key == LV_KEY_ESC) {
-            if (s_sel != 0) {
+            if (s_vis_count > 0 && s_sel != 0) {
                 s_sel = 0;
                 s_sub_idx = 0;
                 hal_audio_play(HAL_SFX_BACK);
-                build_sub_items(s_items[s_sel].id);
+                build_sub_items(current_app_id());
                 update_left_selection();
                 render_right_pane();
             }
             return true;
         }
-        if (lv_key == LV_KEY_DOWN) {
-            s_sel = (s_sel + 1) % (int)LAUNCHER_COUNT;
+        if (lv_key == LV_KEY_DOWN && s_vis_count > 0) {
+            s_sel = (s_sel + 1) % (int)s_vis_count;
             s_sub_idx = 0;
             hal_audio_play(HAL_SFX_NAV);
-            build_sub_items(s_items[s_sel].id);
+            build_sub_items(current_app_id());
             update_left_selection();
             render_right_pane();
             return true;
         }
-        if (lv_key == LV_KEY_UP) {
-            s_sel = (s_sel - 1 + (int)LAUNCHER_COUNT) % (int)LAUNCHER_COUNT;
+        if (lv_key == LV_KEY_UP && s_vis_count > 0) {
+            s_sel = (s_sel - 1 + (int)s_vis_count) % (int)s_vis_count;
             s_sub_idx = 0;
             hal_audio_play(HAL_SFX_NAV);
-            build_sub_items(s_items[s_sel].id);
+            build_sub_items(current_app_id());
             update_left_selection();
             render_right_pane();
             return true;
@@ -3191,9 +3213,9 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
             update_right_selection();
             return true;
         }
-        if (lv_key == LV_KEY_ENTER) {
+        if (lv_key == LV_KEY_ENTER && s_vis_count > 0) {
             hal_audio_play(HAL_SFX_CONFIRM);
-            ui_shell_open_app(s_items[s_sel].id);
+            ui_shell_open_app(current_app_id());
             return true;
         }
     } else {
@@ -3275,8 +3297,8 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
 static void launcher_todo_poll_cb(lv_timer_t *t)
 {
     (void)t;
-    if (!s_right_list || s_sel < 0 || (size_t)s_sel >= LAUNCHER_COUNT) return;
-    if (s_items[s_sel].id != G3K_APP_TODO) return;
+    if (!s_right_list || s_vis_count == 0 || s_sel < 0 || (size_t)s_sel >= s_vis_count) return;
+    if (s_vis_items[s_sel].id != G3K_APP_TODO) return;
     uint32_t g = g3k_caldav_generation();
     if (g != s_todo_gen) {
         s_todo_gen = g;
@@ -3292,7 +3314,8 @@ void ui_launcher_create(lv_obj_t *parent)
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_group_t *grp = hal_input_get_group();
     s_last_hint_mode = -1;
-    if (s_sel < 0 || (size_t)s_sel >= LAUNCHER_COUNT) s_sel = 0;
+    build_visible_items();
+    if (s_sel < 0 || (size_t)s_sel >= s_vis_count) s_sel = 0;
 
     lv_obj_t *split = g3k_ui_pane(parent, G3K_COL_BG);
     lv_obj_set_size(split, LV_PCT(100), LV_PCT(100));
@@ -3300,7 +3323,7 @@ void ui_launcher_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(split, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(split, 0, 0);
 
-    /* ---------- Left Column: Main Menu (440px, Apps 1..6) ---------- */
+    /* ---------- Left Column: Main Menu (440px, dynamic visible slots) ---------- */
     lv_obj_t *left = g3k_ui_pane(split, G3K_COL_SURFACE);
     lv_obj_set_size(left, 440, LV_PCT(100));
     lv_obj_remove_flag(left, LV_OBJ_FLAG_SCROLLABLE);
@@ -3317,8 +3340,8 @@ void ui_launcher_create(lv_obj_t *parent)
     lv_obj_set_flex_flow(menu, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(menu, 0, 0);
 
-    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
-        const launcher_item_t *it = &s_items[i];
+    for (size_t i = 0; i < s_vis_count; i++) {
+        const launcher_item_t *it = &s_vis_items[i];
 
         if (it->id == G3K_APP_SETTINGS) {
             lv_obj_t *sp = lv_obj_create(menu);
@@ -3358,8 +3381,9 @@ void ui_launcher_create(lv_obj_t *parent)
         lv_obj_set_flex_align(rl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(rl, 16, 0);
 
+        char kbuf[2] = { launcher_slot_key(i), '\0' };
         lv_obj_t *key = lv_label_create(rl);
-        lv_label_set_text(key, it->num);
+        lv_label_set_text(key, kbuf);
         lv_obj_set_width(key, 18);
         lv_obj_set_style_text_align(key, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(key, f->mono_md, 0);
@@ -3409,7 +3433,7 @@ void ui_launcher_create(lv_obj_t *parent)
     lv_obj_set_style_text_color(s_sticky_lbl, G3K_COL_TEXT_MUTED, 0);
     lv_obj_align(s_sticky_lbl, LV_ALIGN_LEFT_MID, 0, 0);
 
-    build_sub_items(s_items[s_sel].id);
+    build_sub_items(current_app_id());
     if (s_sub_count == 0) {
         s_right_focused = false;
         s_sub_idx = 0;
@@ -3437,7 +3461,7 @@ void ui_launcher_destroy(void)
     close_ssh_pub_modal();
     close_vid_stream_modal();
     close_vid_del_modal();
-    for (size_t i = 0; i < LAUNCHER_COUNT; i++) {
+    for (size_t i = 0; i < LAUNCHER_MAX; i++) {
         s_rows[i] = s_keys[i] = s_titles[i] = NULL;
     }
     memset(s_sub_rows,    0, sizeof(s_sub_rows));

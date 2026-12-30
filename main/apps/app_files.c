@@ -17,6 +17,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include "bsp/esp-bsp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
 #include "jpeg_decoder.h"
 #include "miniz.h"
@@ -80,6 +84,18 @@ static bool        s_last_sd_mnt    = false;
 /* Decoded image preview buffer */
 static uint8_t        *s_img_buf    = NULL;
 static lv_image_dsc_t  s_img_dsc;
+
+typedef struct {
+    char path[FM_PATH_MAX];
+    size_t size;
+    bool png;
+    bool cancelled;  /* Only read or written under the LVGL lock */
+    uint32_t orig_w, orig_h, width, height;
+    uint8_t *pixels;
+} fm_image_job_t;
+
+static fm_image_job_t *s_active_image;
+static fm_image_job_t *s_pending_image;
 
 /* Modal state (New Folder / Rename / Delete) */
 static lv_obj_t       *s_modal_scrim = NULL;
@@ -1054,84 +1070,33 @@ static bool looks_like_text(const uint8_t *buf, size_t n)
     return (bad * 10 < sample);
 }
 
-static void render_image_preview(const char *full, size_t file_sz)
+/* Decode into job-owned storage without touching LVGL or the directory listing. */
+static const char *decode_jpeg(fm_image_job_t *job, uint8_t *jpg)
 {
-    const g3k_fonts_t *f = g3k_fonts_get();
-    if (file_sz == 0 || file_sz > 1024 * 1024) {
-        make_preview_msg(s_preview, "Image too large to preview", G3K_COL_TEXT_MUTED);
-        return;
-    }
-
-    FILE *fp = fopen(full, "rb");
-    if (!fp) return;
-    uint8_t *jpg = fm_alloc(file_sz);
-    if (!jpg) { fclose(fp); return; }
-    size_t rd = fread(jpg, 1, file_sz, fp);
-    fclose(fp);
-
     esp_jpeg_image_cfg_t jcfg = {
         .indata      = jpg,
-        .indata_size = (uint32_t)rd,
+        .indata_size = (uint32_t)job->size,
         .out_format  = JPEG_IMAGE_FORMAT_RGB565,
         .out_scale   = JPEG_IMAGE_SCALE_0,
     };
     esp_jpeg_image_output_t info = {0};
-    if (esp_jpeg_get_image_info(&jcfg, &info) != ESP_OK || info.width == 0 || info.height == 0) {
-        free(jpg);
-        make_preview_msg(s_preview, "Invalid JPEG", G3K_COL_TEXT_MUTED);
-        return;
+    if (esp_jpeg_get_image_info(&jcfg, &info) != ESP_OK || !info.width || !info.height) {
+        return "Invalid JPEG";
     }
 
-    int orig_w = info.width;
-    int orig_h = info.height;
-    if (orig_w > 1480 || orig_h > 1080)      jcfg.out_scale = JPEG_IMAGE_SCALE_1_4;
-    else if (orig_w > 740 || orig_h > 540)   jcfg.out_scale = JPEG_IMAGE_SCALE_1_2;
-    else                                     jcfg.out_scale = JPEG_IMAGE_SCALE_0;
-
-    if (esp_jpeg_get_image_info(&jcfg, &info) == ESP_OK && info.output_len > 0) {
-        s_img_buf = fm_alloc(info.output_len);
-        if (s_img_buf) {
-            jcfg.outbuf      = s_img_buf;
-            jcfg.outbuf_size = (uint32_t)info.output_len;
-            if (esp_jpeg_decode(&jcfg, &info) == ESP_OK) {
-                memset(&s_img_dsc, 0, sizeof(s_img_dsc));
-                s_img_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
-                s_img_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
-                s_img_dsc.header.w      = info.width;
-                s_img_dsc.header.h      = info.height;
-                s_img_dsc.header.stride = info.width * 2;
-                s_img_dsc.data_size     = (uint32_t)(info.width * info.height * 2);
-                s_img_dsc.data          = s_img_buf;
-
-                lv_obj_t *box = lv_obj_create(s_preview);
-                lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-                lv_obj_set_size(box, LV_PCT(100), LV_PCT(100));
-                lv_obj_set_flex_grow(box, 1);
-                lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
-                lv_obj_set_style_border_width(box, 0, 0);
-                lv_obj_set_style_pad_all(box, 16, 0);
-                lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
-                lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-                lv_obj_set_style_pad_row(box, 12, 0);
-
-                lv_obj_t *im = lv_image_create(box);
-                lv_image_set_src(im, &s_img_dsc);
-
-                char cap[64], szs[24];
-                fmt_size(file_sz, szs, sizeof(szs));
-                snprintf(cap, sizeof(cap), "%d x %d  %s", orig_w, orig_h, szs);
-                lv_obj_t *cl = lv_label_create(box);
-                lv_label_set_text(cl, cap);
-                lv_obj_set_style_text_font(cl, f->mono_sm, 0);
-                lv_obj_set_style_text_color(cl, G3K_COL_TEXT_MUTED, 0);
-            } else {
-                free(s_img_buf);
-                s_img_buf = NULL;
-                make_preview_msg(s_preview, "JPEG decode failed", G3K_COL_TEXT_MUTED);
-            }
-        }
-    }
-    free(jpg);
+    job->orig_w = info.width;
+    job->orig_h = info.height;
+    if (info.width > 1480 || info.height > 1080) jcfg.out_scale = JPEG_IMAGE_SCALE_1_4;
+    else if (info.width > 740 || info.height > 540) jcfg.out_scale = JPEG_IMAGE_SCALE_1_2;
+    if (esp_jpeg_get_image_info(&jcfg, &info) != ESP_OK || !info.output_len) return "Invalid JPEG";
+    job->pixels = fm_alloc(info.output_len);
+    if (!job->pixels) return "Out of memory";
+    jcfg.outbuf = job->pixels;
+    jcfg.outbuf_size = info.output_len;
+    if (esp_jpeg_decode(&jcfg, &info) != ESP_OK) return "JPEG decode failed";
+    job->width = info.width;
+    job->height = info.height;
+    return NULL;
 }
 
 static uint32_t png_be32(const uint8_t *p)
@@ -1147,39 +1112,20 @@ static uint8_t png_paeth(int a, int b, int c)
     return (pb <= pc) ? (uint8_t)b : (uint8_t)c;
 }
 
-static void render_png_preview(const char *full, size_t file_sz)
+static const char *decode_png(fm_image_job_t *job, uint8_t *buf)
 {
-    const g3k_fonts_t *f = g3k_fonts_get();
-    if (file_sz < 33 || file_sz > 2 * 1024 * 1024) {
-        make_preview_msg(s_preview, "PNG too large to preview", G3K_COL_TEXT_MUTED);
-        return;
-    }
-
-    FILE *fp = fopen(full, "rb");
-    if (!fp) return;
-    uint8_t *buf = fm_alloc(file_sz);
-    if (!buf) { fclose(fp); return; }
-    size_t rd = fread(buf, 1, file_sz, fp);
-    fclose(fp);
-
-    static const uint8_t k_sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
-    if (rd < 33 || memcmp(buf, k_sig, 8) != 0) {
-        free(buf);
-        make_preview_msg(s_preview, "Invalid PNG", G3K_COL_TEXT_MUTED);
-        return;
-    }
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    size_t rd = job->size;
+    if (rd < 33 || memcmp(buf, sig, sizeof(sig)) != 0) return "Invalid PNG";
 
     uint32_t orig_w = 0, orig_h = 0;
     uint8_t bpp = 0, ctype = 0, interlace = 0;
-    uint8_t *idat = fm_alloc(rd);
     size_t idat_len = 0;
-    if (!idat) { free(buf); return; }
-
     size_t pos = 8;
     while (pos + 12 <= rd) {
         uint32_t clen = png_be32(buf + pos);
         const uint8_t *tag = buf + pos + 4;
-        if (pos + 12 + (size_t)clen > rd) break;
+        if (clen > rd - pos - 12) return "Invalid PNG";
         const uint8_t *cdata = buf + pos + 8;
         if (memcmp(tag, "IHDR", 4) == 0 && clen >= 13) {
             orig_w    = png_be32(cdata);
@@ -1188,36 +1134,29 @@ static void render_png_preview(const char *full, size_t file_sz)
             ctype     = cdata[9];
             interlace = cdata[12];
         } else if (memcmp(tag, "IDAT", 4) == 0) {
-            if (idat_len + clen <= rd) {
-                memcpy(idat + idat_len, cdata, clen);
-                idat_len += clen;
-            }
+            /* Compact consumed chunks in place instead of making a second file copy. */
+            memmove(buf + idat_len, cdata, clen);
+            idat_len += clen;
         } else if (memcmp(tag, "IEND", 4) == 0) {
             break;
         }
         pos += 12 + (size_t)clen;
     }
-    free(buf);
 
     int chans = (ctype == 2) ? 3 : ((ctype == 6) ? 4 : 0);
     if (orig_w == 0 || orig_h == 0 || orig_w > 1920 || orig_h > 1920 ||
         bpp != 8 || chans == 0 || interlace != 0 || idat_len == 0) {
-        free(idat);
-        make_preview_msg(s_preview, "Unsupported PNG format", G3K_COL_TEXT_MUTED);
-        return;
+        return "Unsupported PNG format";
     }
-
-    size_t raw_len = 0;
-    uint8_t *raw = (uint8_t *)tinfl_decompress_mem_to_heap(
-        idat, idat_len, &raw_len, TINFL_FLAG_PARSE_ZLIB_HEADER);
-    free(idat);
 
     size_t stride = (size_t)orig_w * (size_t)chans;
     size_t need_raw = (size_t)orig_h * (1 + stride);
-    if (!raw || raw_len < need_raw) {
+    uint8_t *raw = heap_caps_malloc(need_raw, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!raw) return "Out of memory";
+    if (tinfl_decompress_mem_to_mem(raw, need_raw, buf, idat_len,
+                                    TINFL_FLAG_PARSE_ZLIB_HEADER) != need_raw) {
         free(raw);
-        make_preview_msg(s_preview, "PNG decode failed", G3K_COL_TEXT_MUTED);
-        return;
+        return "PNG decode failed";
     }
 
     /* Unfilter PNG scanlines in-place (filters 0..4) */
@@ -1250,12 +1189,12 @@ static void render_png_preview(const char *full, size_t file_sz)
                      ((orig_w > 740 || orig_h > 540) ? 2 : 1);
     uint32_t dw = orig_w / scale;
     uint32_t dh = orig_h / scale;
-    if (dw == 0 || dh == 0) { free(raw); return; }
+    if (dw == 0 || dh == 0) { free(raw); return "Invalid PNG size"; }
 
-    s_img_buf = fm_alloc((size_t)dw * (size_t)dh * 2);
-    if (!s_img_buf) { free(raw); return; }
+    job->pixels = fm_alloc((size_t)dw * (size_t)dh * 2);
+    if (!job->pixels) { free(raw); return "Out of memory"; }
 
-    uint16_t *dst = (uint16_t *)s_img_buf;
+    uint16_t *dst = (uint16_t *)job->pixels;
     for (uint32_t y = 0; y < dh; y++) {
         const uint8_t *src_row = raw + (size_t)(y * scale) * (1 + stride) + 1;
         for (uint32_t x = 0; x < dw; x++) {
@@ -1267,6 +1206,36 @@ static void render_png_preview(const char *full, size_t file_sz)
     }
     free(raw);
 
+    job->orig_w = orig_w;
+    job->orig_h = orig_h;
+    job->width = dw;
+    job->height = dh;
+    return NULL;
+}
+
+static const char *decode_image(fm_image_job_t *job)
+{
+    if (!job->size || job->size > (job->png ? 2u : 1u) * 1024 * 1024) {
+        return "Image too large to preview";
+    }
+    FILE *fp = fopen(job->path, "rb");
+    if (!fp) return "Cannot read file";
+    uint8_t *buf = heap_caps_malloc(job->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t rd = buf ? fread(buf, 1, job->size, fp) : 0;
+    fclose(fp);
+    if (!buf) return "Out of memory";
+    const char *error = "Cannot read file";
+    if (rd == job->size) error = job->png ? decode_png(job, buf) : decode_jpeg(job, buf);
+    free(buf);
+    return error;
+}
+
+static void show_image(fm_image_job_t *job)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    uint32_t dw = job->width, dh = job->height;
+    s_img_buf = job->pixels;
+    job->pixels = NULL;
     memset(&s_img_dsc, 0, sizeof(s_img_dsc));
     s_img_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
     s_img_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
@@ -1291,12 +1260,68 @@ static void render_png_preview(const char *full, size_t file_sz)
     lv_image_set_src(im, &s_img_dsc);
 
     char cap[64], szs[24];
-    fmt_size(file_sz, szs, sizeof(szs));
-    snprintf(cap, sizeof(cap), "%u x %u  %s", (unsigned)orig_w, (unsigned)orig_h, szs);
+    fmt_size(job->size, szs, sizeof(szs));
+    snprintf(cap, sizeof(cap), "%u x %u  %s", (unsigned)job->orig_w, (unsigned)job->orig_h, szs);
     lv_obj_t *cl = lv_label_create(box);
     lv_label_set_text(cl, cap);
     lv_obj_set_style_text_font(cl, f->mono_sm, 0);
     lv_obj_set_style_text_color(cl, G3K_COL_TEXT_MUTED, 0);
+}
+
+/* The LVGL lock serializes navigation, publication and teardown. Only the
+ * worker frees an active job. The UI owns the single queued replacement. */
+static void cancel_image_preview(void)
+{
+    if (s_active_image) s_active_image->cancelled = true;
+    free(s_pending_image);
+    s_pending_image = NULL;
+}
+
+static void image_worker(void *arg)
+{
+    fm_image_job_t *job = arg;
+    while (job) {
+        const char *error = decode_image(job);
+        bsp_display_lock(0);
+        if (!job->cancelled && s_preview) {
+            lv_obj_clean(s_preview);
+            if (error) make_preview_msg(s_preview, error, G3K_COL_TEXT_MUTED);
+            else show_image(job);
+        }
+        s_active_image = s_pending_image;
+        s_pending_image = NULL;
+        fm_image_job_t *next = s_active_image;
+        bsp_display_unlock();
+        free(job->pixels);
+        free(job);
+        job = next;
+    }
+    vTaskDeleteWithCaps(NULL);
+}
+
+static void request_image_preview(const char *path, size_t size, bool png)
+{
+    fm_image_job_t *job = fm_alloc(sizeof(*job));
+    if (!job) {
+        make_preview_msg(s_preview, "Out of memory", G3K_COL_TEXT_MUTED);
+        return;
+    }
+    snprintf(job->path, sizeof(job->path), "%s", path);
+    job->size = size;
+    job->png = png;
+    if (s_active_image) {
+        s_pending_image = job;
+    } else {
+        s_active_image = job;
+        if (xTaskCreatePinnedToCoreWithCaps(image_worker, "fm_image", 16384, job, 2, NULL, 1,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            s_active_image = NULL;
+            free(job);
+            make_preview_msg(s_preview, "Cannot start preview", G3K_COL_TEXT_MUTED);
+            return;
+        }
+    }
+    make_preview_msg(s_preview, "Loading image...", G3K_COL_TEXT_DIM);
 }
 
 static void render_file_preview(const fm_entry_t *ent, const char *full)
@@ -1307,11 +1332,11 @@ static void render_file_preview(const fm_entry_t *ent, const char *full)
         return;
     }
     if (has_ext(ent->name, ".jpg") || has_ext(ent->name, ".jpeg")) {
-        render_image_preview(full, ent->size);
+        request_image_preview(full, ent->size, false);
         return;
     }
     if (has_ext(ent->name, ".png")) {
-        render_png_preview(full, ent->size);
+        request_image_preview(full, ent->size, true);
         return;
     }
 
@@ -1415,6 +1440,7 @@ static void render_file_preview(const fm_entry_t *ent, const char *full)
 
 static void render_preview(void)
 {
+    cancel_image_preview();
     if (s_prev_tmr) {
         lv_timer_delete(s_prev_tmr);
         s_prev_tmr = NULL;
@@ -1465,10 +1491,11 @@ static void preview_debounce_cb(lv_timer_t *t)
 
 static void schedule_preview(void)
 {
+    cancel_image_preview();
     if (s_prev_tmr) {
         lv_timer_reset(s_prev_tmr);
     } else {
-        s_prev_tmr = lv_timer_create(preview_debounce_cb, 55, NULL);
+        s_prev_tmr = lv_timer_create(preview_debounce_cb, 150, NULL);
         lv_timer_set_repeat_count(s_prev_tmr, 1);
     }
 }
@@ -1868,6 +1895,7 @@ void app_files_create(lv_obj_t *parent)
 
 void app_files_destroy(void)
 {
+    cancel_image_preview();
     close_modal();
     if (s_poll_tmr) { lv_timer_delete(s_poll_tmr); s_poll_tmr = NULL; }
     if (s_prev_tmr) { lv_timer_delete(s_prev_tmr); s_prev_tmr = NULL; }

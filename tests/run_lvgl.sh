@@ -14,8 +14,9 @@ mkdir "$tmp/freertos" "$tmp/bsp"
 touch "$tmp"/{sdkconfig,esp_log,esp_heap_caps,miniz,bsp/esp-bsp,freertos/FreeRTOS,freertos/semphr,freertos/task,freertos/idf_additions}.h
 printf '#pragma once\ntypedef int esp_err_t;\n' > "$tmp/esp_err.h"
 
-if [ "$#" -eq 0 ]; then set -- elf_config dict; fi
+if [ "$#" -eq 0 ]; then set -- elf_config dict navigation; fi
 for suite in "$@"; do
+    if [ "$suite" = navigation ]; then python3 tests/navigation/extract.py > "$tmp/launcher.inc"; fi
     cc -std=gnu11 -Wno-deprecated-declarations -DLV_CONF_SKIP -DLV_MEM_SIZE=1048576 \
         -I"$tmp" -Imain -I"$lvgl" -I"$lvgl/include" -I"$lvgl/include/lvgl" \
         "tests/$suite/check.c" "$tmp/lv/liblvgl.a" -lm -o "$tmp/check"

@@ -182,6 +182,30 @@ static void render_detail(void)
     lv_label_set_text(s_det_desc, t->description[0] ? t->description : "No notes.");
 }
 
+static void style_task_row(int idx)
+{
+    int i = idx - s_list_top;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    const g3k_caldav_task_t *t = &s_all_tasks[s_vis_idx[idx]];
+    bool foc = (idx == s_sel);
+    bool dim = t->pending || t->completed;
+
+    lv_obj_set_style_bg_color(s_row_box[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+    lv_obj_set_style_bg_color(s_row_bar[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) : G3K_COL_SURFACE, 0);
+    lv_obj_set_style_bg_opa(s_row_bar[i], foc ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+
+    lv_obj_set_style_text_color(s_row_chk[i], foc ? G3K_COL_FOCUS_MUTED :
+        (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
+
+    const lv_font_t *sum_font = foc ? f->ui_bold_sm : f->ui_sm;
+    lv_obj_set_style_text_font(s_row_sum[i], sum_font, 0);
+    lv_obj_set_height(s_row_sum[i], lv_font_get_line_height(sum_font) + 2);
+    lv_obj_set_style_text_color(s_row_sum[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
+        (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
+
+    lv_obj_set_style_text_color(s_row_due[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
+}
+
 static void render_all(void)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
@@ -242,26 +266,10 @@ static void render_all(void)
         }
         lv_obj_remove_flag(s_row_box[i], LV_OBJ_FLAG_HIDDEN);
         const g3k_caldav_task_t *t = &s_all_tasks[s_vis_idx[idx]];
-        bool foc = (idx == s_sel);
-        bool dim = t->pending || t->completed;
-
-        lv_obj_set_style_bg_color(s_row_box[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
-        lv_obj_set_style_bg_color(s_row_bar[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) : G3K_COL_SURFACE, 0);
-        lv_obj_set_style_bg_opa(s_row_bar[i], foc ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-
         lv_label_set_text(s_row_chk[i], t->pending ? "[.]" : (t->completed ? "[x]" : "[ ]"));
-        lv_obj_set_style_text_color(s_row_chk[i], foc ? G3K_COL_FOCUS_MUTED :
-            (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
-
         lv_label_set_text(s_row_sum[i], t->summary[0] ? t->summary : "(Untitled)");
-        const lv_font_t *sum_font = foc ? f->ui_bold_sm : f->ui_sm;
-        lv_obj_set_style_text_font(s_row_sum[i], sum_font, 0);
-        lv_obj_set_height(s_row_sum[i], lv_font_get_line_height(sum_font) + 2);
-        lv_obj_set_style_text_color(s_row_sum[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
-            (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
-
         lv_label_set_text(s_row_due[i], t->pending ? "..." : t->due);
-        lv_obj_set_style_text_color(s_row_due[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
+        style_task_row(idx);
     }
 
     if (s_list_thumb) {
@@ -449,16 +457,18 @@ static bool todo_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         open_todo_ctx();
         return true;
     }
-    if (lv_key == LV_KEY_DOWN && s_vis_n > 0) {
-        s_sel = (s_sel + 1) % (int)s_vis_n;
+    if ((lv_key == LV_KEY_DOWN || lv_key == LV_KEY_UP) && s_vis_n > 0) {
+        int old = s_sel;
+        int count = (int)s_vis_n;
+        s_sel = (old + (lv_key == LV_KEY_DOWN ? 1 : count - 1)) % count;
         hal_audio_play(HAL_SFX_NAV);
-        render_all();
-        return true;
-    }
-    if (lv_key == LV_KEY_UP && s_vis_n > 0) {
-        s_sel = (s_sel - 1 + (int)s_vis_n) % (int)s_vis_n;
-        hal_audio_play(HAL_SFX_NAV);
-        render_all();
+        if (s_sel < s_list_top || s_sel >= s_list_top + TODO_VIS_ROWS) {
+            render_all();
+        } else if (old != s_sel) {
+            style_task_row(old);
+            style_task_row(s_sel);
+            render_detail();
+        }
         return true;
     }
     if (lv_key == ' ' || lv_key == LV_KEY_ENTER) {

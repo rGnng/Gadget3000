@@ -34,6 +34,7 @@ def test_a2_a3_config():
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,7 +88,11 @@ static FILE *mock_fopen(const char *p, const char *m) {
     return ESP_OK;
 }
 #undef fopen
-""" + extract("core/sys_state.c", "static bool s_sd_loaded = false;", "void g3k_state_wifi_remember(") + r"""
+/* Exercise the synchronous fallback without starting the FreeRTOS save worker. */
+static bool s_sd_loaded, s_sd_save_task;
+static unsigned s_sd_save_seq, s_sd_saved_seq;
+#define xTaskNotifyGive(task) assert(0)
+""" + extract("core/sys_state.c", "bool g3k_state_is_sd_loaded(void)", "void g3k_state_wifi_remember(") + r"""
 static void check_file(const char *path, const char *expect) {
     char buf[128] = {0};
     FILE *fp = fopen(path, "rb");

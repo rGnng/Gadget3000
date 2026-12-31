@@ -47,7 +47,7 @@ static void back(void)
     assert(!locked);
     backs++;
 }
-static void on_exit(void)
+static void on_config_exit(void)
 {
     assert(!locked);
     exits++;
@@ -189,7 +189,7 @@ int main(void)
     lv_obj_t *pane = lv_obj_create(lv_layer_top());
     lv_obj_set_size(pane, 900, 480);
     lv_obj_set_flex_flow(pane, LV_FLEX_FLOW_COLUMN);
-    assert(ui_elf_config_embed_open(pane, back, on_exit) && !locked);
+    assert(ui_elf_config_embed_open(pane, back, on_config_exit) && !locked);
     lv_obj_update_layout(lv_layer_top());
     assert(menu.index == 0 && !ui_elf_config_has_modal());
     /* Row 0 = Resume, Row 1 = Exit App, child 2 = section header, child 3 = Volume */
@@ -216,7 +216,7 @@ int main(void)
     assert(backs == 3 && !menu.root);
 
     /* Reopen embedded and trigger Exit App via Up/Down + Enter */
-    assert(ui_elf_config_embed_open(pane, back, on_exit));
+    assert(ui_elf_config_embed_open(pane, back, on_config_exit));
     lv_obj_update_layout(lv_layer_top());
     key(LV_KEY_DOWN);
     key(LV_KEY_ENTER);

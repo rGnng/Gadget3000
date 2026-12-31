@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
+#include "driver/jpeg_decode.h"
 #include "jpeg_decoder.h"
 #include "miniz.h"
 
@@ -1070,8 +1071,75 @@ static bool looks_like_text(const uint8_t *buf, size_t n)
     return (bad * 10 < sample);
 }
 
+/* The P4 decoder writes whole MCUs. Strip padding before handing RGB565 to LVGL.
+ * Bound the temporary full-size frame even for a highly compressed input. */
+static bool decode_jpeg_hw(fm_image_job_t *job, const uint8_t *jpg, unsigned scale)
+{
+    jpeg_decode_picture_info_t info = {0};
+    if (jpeg_decoder_get_info(jpg, job->size, &info) != ESP_OK ||
+        info.width != job->orig_w || info.height != job->orig_h) return false;
+    if (info.sample_method != JPEG_DOWN_SAMPLING_YUV444 &&
+        info.sample_method != JPEG_DOWN_SAMPLING_YUV422 &&
+        info.sample_method != JPEG_DOWN_SAMPLING_YUV420) return false;
+
+    uint32_t mw = info.sample_method == JPEG_DOWN_SAMPLING_YUV444 ? 8 : 16;
+    uint32_t mh = info.sample_method == JPEG_DOWN_SAMPLING_YUV420 ? 16 : 8;
+    uint32_t stride = (info.width + mw - 1) & ~(mw - 1);
+    uint32_t rows = (info.height + mh - 1) & ~(mh - 1);
+    uint64_t bytes = (uint64_t)stride * rows * sizeof(uint16_t);
+    uint32_t w = info.width / scale, h = info.height / scale;
+    if (!w || !h || bytes > 4 * 1024 * 1024) return false;
+
+    jpeg_decode_memory_alloc_cfg_t mem = { .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER };
+    size_t capacity = 0;
+    uint8_t *frame = jpeg_alloc_decoder_mem((size_t)bytes, &mem, &capacity);
+    if (!frame) return false;
+    jpeg_decode_engine_cfg_t engine_cfg = { .timeout_ms = 200 };
+    jpeg_decoder_handle_t engine = NULL;
+    if (jpeg_new_decoder_engine(&engine_cfg, &engine) != ESP_OK) {
+        free(frame);
+        return false;
+    }
+    jpeg_decode_cfg_t cfg = {
+        .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+        .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,  /* Native little-endian RGB565 */
+        .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
+    };
+    uint32_t written = 0;
+    esp_err_t err = jpeg_decoder_process(engine, &cfg, jpg, job->size, frame, capacity, &written);
+    jpeg_del_decoder_engine(engine);
+    if (err != ESP_OK || written != bytes) {
+        free(frame);
+        return false;
+    }
+
+    if (scale == 1) {
+        if (stride != w) {
+            for (uint32_t y = 1; y < h; y++)
+                memmove(frame + y * w * 2, frame + y * stride * 2, w * 2);
+        }
+        job->pixels = frame;
+    } else {
+        /* Sample the center of each block, keeping only the small preview. */
+        uint16_t *dst = fm_alloc(w * h * sizeof(*dst));
+        if (!dst) {
+            free(frame);
+            return false;
+        }
+        for (uint32_t y = 0; y < h; y++) {
+            const uint16_t *src = (const uint16_t *)frame + (y * scale + scale / 2) * stride;
+            for (uint32_t x = 0; x < w; x++) dst[y * w + x] = src[x * scale + scale / 2];
+        }
+        free(frame);
+        job->pixels = (uint8_t *)dst;
+    }
+    job->width = w;
+    job->height = h;
+    return true;
+}
+
 /* Decode into job-owned storage without touching LVGL or the directory listing. */
-static const char *decode_jpeg(fm_image_job_t *job, uint8_t *jpg)
+static const char *decode_jpeg(fm_image_job_t *job, uint8_t *jpg, bool dma_ready)
 {
     esp_jpeg_image_cfg_t jcfg = {
         .indata      = jpg,
@@ -1088,6 +1156,8 @@ static const char *decode_jpeg(fm_image_job_t *job, uint8_t *jpg)
     job->orig_h = info.height;
     if (info.width > 1480 || info.height > 1080) jcfg.out_scale = JPEG_IMAGE_SCALE_1_4;
     else if (info.width > 740 || info.height > 540) jcfg.out_scale = JPEG_IMAGE_SCALE_1_2;
+    unsigned scale = 1u << jcfg.out_scale;
+    if (dma_ready && decode_jpeg_hw(job, jpg, scale)) return NULL;
     if (esp_jpeg_get_image_info(&jcfg, &info) != ESP_OK || !info.output_len) return "Invalid JPEG";
     job->pixels = fm_alloc(info.output_len);
     if (!job->pixels) return "Out of memory";
@@ -1220,12 +1290,19 @@ static const char *decode_image(fm_image_job_t *job)
     }
     FILE *fp = fopen(job->path, "rb");
     if (!fp) return "Cannot read file";
-    uint8_t *buf = heap_caps_malloc(job->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *buf = NULL;
+    if (!job->png) {
+        jpeg_decode_memory_alloc_cfg_t mem = { .buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER };
+        size_t capacity;
+        buf = jpeg_alloc_decoder_mem(job->size, &mem, &capacity);
+    }
+    bool dma_ready = buf != NULL;
+    if (!buf) buf = heap_caps_malloc(job->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     size_t rd = buf ? fread(buf, 1, job->size, fp) : 0;
     fclose(fp);
     if (!buf) return "Out of memory";
     const char *error = "Cannot read file";
-    if (rd == job->size) error = job->png ? decode_png(job, buf) : decode_jpeg(job, buf);
+    if (rd == job->size) error = job->png ? decode_png(job, buf) : decode_jpeg(job, buf, dma_ready);
     free(buf);
     return error;
 }

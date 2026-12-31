@@ -2012,6 +2012,14 @@ static void sync_sd_missing_state(bool sd_ok, bool force)
 }
 
 /* ==================== STATUS BAR LIVE UPDATE ==================== */
+static void status_icon(lv_obj_t *obj, const lv_image_dsc_t *src, lv_color_t color, lv_opa_t opa)
+{
+    if (lv_image_get_src(obj) != src) lv_image_set_src(obj, src);
+    if (!lv_color_eq(lv_obj_get_style_image_recolor(obj, 0), color))
+        lv_obj_set_style_image_recolor(obj, color, 0);
+    if (lv_obj_get_style_image_opa(obj, 0) != opa) lv_obj_set_style_image_opa(obj, opa, 0);
+}
+
 static void status_timer_cb(lv_timer_t *t)
 {
     if (t && s_cur_app == G3K_APP_ELF_APPS) elf_exited_async_cb(NULL);
@@ -2037,8 +2045,8 @@ static void status_timer_cb(lv_timer_t *t)
     g3k_nc_status_t nc_stat  = st->nextcloud.status;
     bool nc_auto             = st->nextcloud.auto_sync;
     g3k_peripherals_t periph = st->periph;
-    g3k_bt_state_t bt        = st->bt;
-    g3k_wifi_state_t wifi    = st->wifi;
+    bool bt_connected        = st->bt.connected;
+    bool wifi_connected      = st->wifi.connected;
     g3k_battery_state_t bat  = st->battery;
     g3k_state_unlock();
 
@@ -2050,43 +2058,30 @@ static void status_timer_cb(lv_timer_t *t)
         if (h == 0) h = 12;
         snprintf(clk, sizeof(clk), "%d:%02d %s", h, tm_now.tm_min, tm_now.tm_hour >= 12 ? "PM" : "AM");
     }
-    lv_label_set_text(s_lbl_clock, clk);
+    if (strcmp(lv_label_get_text(s_lbl_clock), clk)) lv_label_set_text(s_lbl_clock, clk);
 
-    /* Nextcloud sync status: idle/synced = cloud (dim when auto_sync off), syncing = iOS 5 spinner, error = cloud+X */
+    nc_spin_set_active(nc_stat == G3K_NC_SYNCING);
+    bool show_nc = true;
     switch (nc_stat) {
     case G3K_NC_SYNCING:
-        lv_image_set_src(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame]);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
-        lv_obj_set_style_image_opa(s_img_nc, LV_OPA_COVER, 0);
-        lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
-        nc_spin_set_active(true);
+        status_icon(s_img_nc, &g3k_st_icon_ios_spin[s_nc_spin_frame], G3K_COL_BAR_MUTED, LV_OPA_COVER);
         break;
     case G3K_NC_SYNCED:
     case G3K_NC_IDLE:
-        nc_spin_set_active(false);
-        lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_BAR_MUTED, 0);
-        lv_obj_set_style_image_opa(s_img_nc, nc_auto ? LV_OPA_COVER : LV_OPA_40, 0);
-        lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
+        status_icon(s_img_nc, &g3k_st_icon_cloud, G3K_COL_BAR_MUTED, nc_auto ? LV_OPA_COVER : LV_OPA_40);
         break;
     case G3K_NC_ERROR:
-        nc_spin_set_active(false);
-        lv_image_set_src(s_img_nc, &g3k_st_icon_cloud_x);
-        lv_obj_set_style_image_recolor(s_img_nc, G3K_COL_DANGER, 0);
-        lv_obj_set_style_image_opa(s_img_nc, LV_OPA_COVER, 0);
-        lv_obj_remove_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
+        status_icon(s_img_nc, &g3k_st_icon_cloud_x, G3K_COL_DANGER, LV_OPA_COVER);
         break;
     default:
-        nc_spin_set_active(false);
-        lv_obj_add_flag(s_img_nc, LV_OBJ_FLAG_HIDDEN);
+        show_nc = false;
         break;
     }
+    lv_obj_set_hidden(s_img_nc, !show_nc);
 
-    /* Peripherals: display-only Bootstrap SVG icon; if >1 connected, icon + '+' */
     int pcount = g3k_state_periph_total_count(&periph);
-    if (pcount <= 0) {
-        lv_obj_add_flag(s_periph_box, LV_OBJ_FLAG_HIDDEN);
-    } else {
+    lv_obj_set_hidden(s_periph_box, pcount <= 0);
+    if (pcount > 0) {
         const lv_image_dsc_t *picon = &g3k_st_icon_usb_plug;
         if (periph.periph_mask & G3K_PERIPH_KEYBOARD)        picon = &g3k_st_icon_keyboard;
         else if (periph.periph_mask & G3K_PERIPH_SCANNER)    picon = &g3k_st_icon_scanner;
@@ -2094,27 +2089,13 @@ static void status_timer_cb(lv_timer_t *t)
         else if (periph.periph_mask & G3K_PERIPH_GAMEPAD)    picon = &g3k_st_icon_gamepad;
         else if (periph.periph_mask & G3K_PERIPH_USB_SERIAL) picon = &g3k_st_icon_usb_plug;
 
-        lv_image_set_src(s_img_periph, picon);
-        lv_obj_set_style_image_recolor(s_img_periph, G3K_COL_BAR_MUTED, 0);
-        if (pcount > 1) lv_obj_remove_flag(s_lbl_periph_plus, LV_OBJ_FLAG_HIDDEN);
-        else            lv_obj_add_flag(s_lbl_periph_plus, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_periph_box, LV_OBJ_FLAG_HIDDEN);
+        status_icon(s_img_periph, picon, G3K_COL_BAR_MUTED, LV_OPA_COVER);
+        lv_obj_set_hidden(s_lbl_periph_plus, pcount <= 1);
     }
 
-    /* Bluetooth (dim when not connected, clock color when connected) */
-    lv_obj_set_style_image_recolor(s_img_bt, G3K_COL_BAR_MUTED, 0);
-    lv_obj_set_style_image_opa(s_img_bt, bt.connected ? LV_OPA_COVER : LV_OPA_40, 0);
-
-    /* Wi-Fi (Bootstrap SVG icon) */
-    if (wifi.connected) {
-        lv_image_set_src(s_img_wifi, &g3k_st_icon_wifi);
-        lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
-        lv_obj_set_style_image_opa(s_img_wifi, LV_OPA_COVER, 0);
-    } else {
-        lv_image_set_src(s_img_wifi, &g3k_st_icon_wifi_off);
-        lv_obj_set_style_image_recolor(s_img_wifi, G3K_COL_BAR_MUTED, 0);
-        lv_obj_set_style_image_opa(s_img_wifi, LV_OPA_40, 0);
-    }
+    status_icon(s_img_bt, &g3k_st_icon_bluetooth, G3K_COL_BAR_MUTED, bt_connected ? LV_OPA_COVER : LV_OPA_40);
+    status_icon(s_img_wifi, wifi_connected ? &g3k_st_icon_wifi : &g3k_st_icon_wifi_off,
+                G3K_COL_BAR_MUTED, wifi_connected ? LV_OPA_COVER : LV_OPA_40);
 
     /* Battery / USB Power (36x20 V2 iOS proportional icon + percentage; red only on low battery) */
     char btxt[16];
@@ -2144,10 +2125,10 @@ static void status_timer_cb(lv_timer_t *t)
         }
         snprintf(btxt, sizeof(btxt), "%d%%", pct);
     }
-    lv_image_set_src(s_img_bat, bicon);
-    lv_obj_set_style_image_recolor(s_img_bat, bcol, 0);
-    lv_label_set_text(s_lbl_bat, btxt);
-    lv_obj_set_style_text_color(s_lbl_bat, bcol, 0);
+    status_icon(s_img_bat, bicon, bcol, LV_OPA_COVER);
+    if (strcmp(lv_label_get_text(s_lbl_bat), btxt)) lv_label_set_text(s_lbl_bat, btxt);
+    if (!lv_color_eq(lv_obj_get_style_text_color(s_lbl_bat, 0), bcol))
+        lv_obj_set_style_text_color(s_lbl_bat, bcol, 0);
 }
 
 void ui_shell_apply_touch_enabled(bool enabled)

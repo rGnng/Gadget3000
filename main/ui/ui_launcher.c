@@ -30,6 +30,10 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include "bsp/esp-bsp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 
@@ -249,13 +253,23 @@ static bool       s_right_focused    = false;
 static int        s_sub_idx          = 0;
 static size_t     s_sub_count        = 0;
 static sub_item_t s_sub_items[MAX_SUB_ITEMS];
-static bool       s_md_has_recent    = false;
+/* Owned by the launcher. Only the worker's private copy is used outside the display lock. */
+typedef struct {
+    size_t count;
+    recent_file_t files[9];
+} recent_list_t;
+static recent_list_t *s_recent;
+static bool s_recent_loading, s_recent_dirty;
+static int s_restore_recent = -1;
+static uint32_t s_recent_generation;
+static void recent_worker(void *arg);
+
 static bool       s_ssh_has_hosts    = false;
 static bool       s_tel_has_hosts    = false;
 static bool       s_todo_has_items   = false;
 static char       s_todo_sec_hdr[48] = "TODO";
 static uint32_t   s_todo_gen         = 0;
-static lv_timer_t *s_todo_tmr        = NULL;
+static lv_timer_t *s_launcher_tmr    = NULL;
 static int        s_last_hint_mode   = -1;
 
 static void update_launcher_hints(void);
@@ -315,41 +329,21 @@ static void build_sub_items(g3k_app_id_t app_id)
 {
     static const char s_hist_keys[9] = { '1', '2', '3', '4', '5', '6', '7', '8', '9' };
     s_sub_count = 0;
-    s_md_has_recent   = false;
     s_ssh_has_hosts   = false;
     s_tel_has_hosts   = false;
     s_todo_has_items  = false;
 
     switch (app_id) {
     case G3K_APP_MARKDOWN: {
-        /* Top section: RECENT files sorted newest-first (up to 9) -> shortcuts 1..9 */
-        if (hal_sdcard_is_mounted()) {
-            recent_file_t *rf = calloc(64, sizeof(recent_file_t));
-            if (rf) {
-                size_t rn = 0;
-                DIR *d = opendir(G3K_DIR_NOTES);
-                if (d) {
-                    struct dirent *ent;
-                    while ((ent = readdir(d)) != NULL && rn < 64) {
-                        if (ent->d_name[0] == '.') continue;
-                        snprintf(rf[rn].name, sizeof(rf[rn].name), "%.63s", ent->d_name);
-                        snprintf(rf[rn].full, sizeof(rf[rn].full), "%s/%.120s", G3K_DIR_NOTES, ent->d_name);
-                        struct stat st;
-                        if (stat(rf[rn].full, &st) == 0 && S_ISREG(st.st_mode)) {
-                            rf[rn].mtime = st.st_mtime;
-                            rn++;
-                        }
-                    }
-                    closedir(d);
-                }
-                if (rn > 1) qsort(rf, rn, sizeof(recent_file_t), cmp_recent_desc);
-                size_t limit = rn < 9 ? rn : 9;
-                for (size_t i = 0; i < limit; i++) {
-                    add_sub("RECENT", s_hist_keys[i], rf[i].name, "", SUB_ACT_MD_OPEN_FILE, 0, rf[i].full);
-                }
-                s_md_has_recent = (limit > 0);
-                free(rf);
-            }
+        s_recent_dirty = false;
+        if (!s_recent && !s_recent_loading && hal_sdcard_is_mounted()) {
+            s_recent_loading = xTaskCreatePinnedToCoreWithCaps(recent_worker, "recent_notes", 12288,
+                (void *)(uintptr_t)s_recent_generation, 2, NULL, 1,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+        }
+        for (size_t i = 0; s_recent && i < s_recent->count; i++) {
+            const recent_file_t *file = &s_recent->files[i];
+            add_sub("RECENT", s_hist_keys[i], file->name, "", SUB_ACT_MD_OPEN_FILE, 0, file->full);
         }
         /* Bottom section: FILE fixed actions -> shortcuts T / N / O */
         add_sub("FILE", 'T', "New Table",    "", SUB_ACT_MD_NEW_TABLE, 0, NULL);
@@ -2680,19 +2674,36 @@ static void execute_sub_item(int idx)
 
 static void on_sub_click(lv_event_t *e)
 {
+    s_restore_recent = -1;
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
     s_right_focused = true;
     s_sub_idx = idx;
     execute_sub_item(idx);
 }
 
-static int add_section_hdr(lv_obj_t *parent, const char *title)
+/* The list uses flex order. Keep rows and headers for the next category. */
+static lv_obj_t *s_empty_hint;
+static int s_drawn_left = -1;
+static int s_drawn_right = -1;
+
+static void set_label(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text)) lv_label_set_text(label, text);
+}
+
+static void place_child(lv_obj_t *obj, int index)
+{
+    if (lv_obj_get_index(obj) != index) lv_obj_move_to_index(obj, index);
+    lv_obj_set_hidden(obj, false);
+}
+
+static lv_obj_t *create_caption(bool header)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
-    lv_obj_t *h = lv_obj_create(parent);
+    lv_obj_t *h = lv_obj_create(s_right_list);
     lv_obj_remove_flag(h, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(h, LV_PCT(100), RIGHT_SEC_HDR_H);
-    lv_obj_set_style_bg_color(h, G3K_COL_SURFACE_ALT, 0);
+    lv_obj_set_size(h, LV_PCT(100), header ? RIGHT_SEC_HDR_H : RIGHT_ROW_H);
+    lv_obj_set_style_bg_color(h, header ? G3K_COL_SURFACE_ALT : G3K_COL_SURFACE, 0);
     lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
     lv_obj_set_style_border_side(h, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_color(h, G3K_COL_BORDER, 0);
@@ -2702,18 +2713,22 @@ static int add_section_hdr(lv_obj_t *parent, const char *title)
     lv_obj_set_style_pad_ver(h, 0, 0);
 
     lv_obj_t *lbl = lv_label_create(h);
-    lv_label_set_text(lbl, title ? title : "");
-    lv_obj_set_style_text_font(lbl, f->ui_xs, 0);
-    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
+    lv_obj_set_style_text_font(lbl, header ? f->ui_xs : f->mono_sm, 0);
+    lv_obj_set_style_text_color(lbl, header ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM, 0);
     lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+    return h;
+}
 
-    if (s_sec_hdr_cnt < MAX_SEC_HDRS) {
-        int idx = (int)s_sec_hdr_cnt++;
-        s_sec_hdrs[idx].obj = h;
-        snprintf(s_sec_hdrs[idx].title, sizeof(s_sec_hdrs[idx].title), "%s", title ? title : "");
-        return idx;
-    }
-    return -1;
+static int add_section_hdr(int index, const char *title)
+{
+    if (s_sec_hdr_cnt >= MAX_SEC_HDRS) return -1;
+    int idx = (int)s_sec_hdr_cnt++;
+    sec_hdr_t *hdr = &s_sec_hdrs[idx];
+    if (!hdr->obj) hdr->obj = create_caption(true);
+    place_child(hdr->obj, index);
+    set_label(lv_obj_get_child(hdr->obj, 0), title);
+    snprintf(hdr->title, sizeof(hdr->title), "%s", title);
+    return idx;
 }
 
 static void update_sticky_hdr(void)
@@ -2810,58 +2825,113 @@ static void scroll_sub_row_into_view(int idx)
     update_sticky_hdr();
 }
 
-static void add_empty_hint(lv_obj_t *parent, const char *text)
+static void create_sub_row(size_t i)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
-    lv_obj_t *row = lv_obj_create(parent);
-    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_group_t *grp = hal_input_get_group();
+    lv_obj_t *row = lv_button_create(s_right_list);
     lv_obj_set_size(row, LV_PCT(100), RIGHT_ROW_H);
-    lv_obj_set_style_bg_color(row, G3K_COL_SURFACE, 0);
+    lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
     lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_color(row, G3K_COL_BORDER, 0);
     lv_obj_set_style_border_width(row, 1, 0);
     lv_obj_set_style_radius(row, 0, 0);
-    lv_obj_set_style_pad_hor(row, 16, 0);
+    lv_obj_set_style_shadow_width(row, 0, 0);
+    lv_obj_set_style_pad_hor(row, 18, 0);
     lv_obj_set_style_pad_ver(row, 0, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_event_cb(row, on_sub_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    if (grp) lv_group_remove_obj(row);
 
-    lv_obj_t *lbl = lv_label_create(row);
-    lv_label_set_text(lbl, text ? text : "");
-    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
-    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_DIM, 0);
-    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_t *rl = lv_obj_create(row);
+    lv_obj_remove_flag(rl, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(rl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(rl, 1);
+    lv_obj_set_style_bg_opa(rl, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(rl, 0, 0);
+    lv_obj_set_style_pad_all(rl, 0, 0);
+    lv_obj_set_flex_flow(rl, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(rl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(rl, 14, 0);
+
+    s_sub_rows[i] = row;
+    s_sub_keys[i] = lv_label_create(rl);
+    lv_obj_set_width(s_sub_keys[i], 20);
+    lv_obj_set_style_text_align(s_sub_keys[i], LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_sub_keys[i], f->mono_sm, 0);
+
+    s_sub_lbls[i] = lv_label_create(rl);
+    lv_label_set_long_mode(s_sub_lbls[i], LV_LABEL_LONG_CLIP);
+    lv_obj_set_flex_grow(s_sub_lbls[i], 1);
+
+    s_sub_rights[i] = lv_label_create(row);
+    lv_obj_set_style_text_font(s_sub_rights[i], f->mono_sm, 0);
+}
+
+static void style_sub_row(int i)
+{
+    if (i < 0 || (size_t)i >= s_sub_count) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    bool foc = s_right_focused && i == s_sub_idx;
+    bool pending = s_sub_items[i].act == SUB_ACT_TODO_ITEM && s_sub_items[i].param != 0;
+    lv_obj_set_style_bg_color(s_sub_rows[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+    lv_obj_set_style_text_color(s_sub_keys[i], foc ? G3K_COL_FOCUS_MUTED :
+                                (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_font(s_sub_lbls[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
+    lv_obj_set_style_text_color(s_sub_lbls[i], foc ? (pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
+                                (pending ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
+    lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED :
+                                (pending ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
+}
+
+static void update_right_selection(void)
+{
+    int next = s_right_focused ? s_sub_idx : -1;
+    if ((s_drawn_right < 0) != (next < 0)) {
+        /* All shortcut colors change when focus crosses panes. */
+        for (size_t i = 0; i < s_sub_count; i++) {
+            lv_obj_set_style_text_color(s_sub_keys[i],
+                s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM, 0);
+        }
+    }
+    if (s_drawn_right != next) {
+        style_sub_row(s_drawn_right);
+        style_sub_row(next);
+        s_drawn_right = next;
+    }
+    if (next >= 0) scroll_sub_row_into_view(next);
+    else update_sticky_hdr();
+    update_launcher_hints();
 }
 
 static void render_right_pane(void)
 {
     if (!s_right_list) return;
-    const g3k_fonts_t *f = g3k_fonts_get();
-    lv_group_t *grp = hal_input_get_group();
-
-    lv_obj_clean(s_right_list);
-    lv_obj_scroll_to_y(s_right_list, 0, LV_ANIM_OFF);
-    memset(s_sub_rows,    0, sizeof(s_sub_rows));
-    memset(s_sub_keys,    0, sizeof(s_sub_keys));
-    memset(s_sub_lbls,    0, sizeof(s_sub_lbls));
-    memset(s_sub_rights,  0, sizeof(s_sub_rights));
-    memset(s_sec_hdrs,    0, sizeof(s_sec_hdrs));
-    memset(s_sub_sec_idx, -1, sizeof(s_sub_sec_idx));
-    memset(s_sub_is_first, 0, sizeof(s_sub_is_first));
     s_sec_hdr_cnt = 0;
-
-    g3k_app_id_t cur_id = current_app_id();
-    if (cur_id == G3K_APP_MARKDOWN && !s_md_has_recent) {
-        add_section_hdr(s_right_list, "RECENT");
-        add_empty_hint(s_right_list, "No recent files");
-    } else if (cur_id == G3K_APP_SSH && !s_ssh_has_hosts) {
-        add_section_hdr(s_right_list, "HOSTS");
-        add_empty_hint(s_right_list, "No saved hosts");
-    } else if (cur_id == G3K_APP_TELNET && !s_tel_has_hosts) {
-        add_section_hdr(s_right_list, "HOSTS");
-        add_empty_hint(s_right_list, "No saved hosts");
-    } else if (cur_id == G3K_APP_TODO && !s_todo_has_items) {
-        add_section_hdr(s_right_list, s_todo_sec_hdr);
-        add_empty_hint(s_right_list, g3k_caldav_is_busy() ? "Syncing..." : "No active tasks");
+    lv_obj_scroll_to_y(s_right_list, 0, LV_ANIM_OFF);
+    int pos = 0;
+    g3k_app_id_t id = current_app_id();
+    const char *section = NULL, *hint = NULL;
+    if (id == G3K_APP_MARKDOWN && (!s_recent || !s_recent->count)) {
+        section = "RECENT";
+        hint = s_recent_loading ? "Loading recent files..." : "No recent files";
+    } else if ((id == G3K_APP_SSH && !s_ssh_has_hosts) || (id == G3K_APP_TELNET && !s_tel_has_hosts)) {
+        section = "HOSTS";
+        hint = "No saved hosts";
+    } else if (id == G3K_APP_TODO && !s_todo_has_items) {
+        section = s_todo_sec_hdr;
+        hint = g3k_caldav_is_busy() ? "Syncing..." : "No active tasks";
+    }
+    if (hint) {
+        add_section_hdr(pos++, section);
+        if (!s_empty_hint) s_empty_hint = create_caption(false);
+        place_child(s_empty_hint, pos++);
+        set_label(lv_obj_get_child(s_empty_hint, 0), hint);
+    } else if (s_empty_hint) {
+        lv_obj_set_hidden(s_empty_hint, true);
     }
 
     const char *prev_sec = NULL;
@@ -2871,131 +2941,99 @@ static void render_right_pane(void)
         const char *sec = it->section;
         bool is_first_in_sec = false;
         if (sec && (!prev_sec || strcmp(sec, prev_sec) != 0)) {
-            cur_sec_idx = add_section_hdr(s_right_list, sec);
+            cur_sec_idx = add_section_hdr(pos++, sec);
             prev_sec = sec;
             is_first_in_sec = true;
         }
         s_sub_sec_idx[i]  = (int8_t)cur_sec_idx;
         s_sub_is_first[i] = is_first_in_sec;
-        bool foc = s_right_focused && ((int)i == s_sub_idx);
-
-        lv_obj_t *row = lv_button_create(s_right_list);
-        lv_obj_set_size(row, LV_PCT(100), RIGHT_ROW_H);
-        lv_obj_set_style_bg_color(row, foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
-        lv_obj_set_style_bg_color(row, G3K_COL_FOCUS_BG, LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_color(row, G3K_COL_BORDER, 0);
-        lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_radius(row, 0, 0);
-        lv_obj_set_style_shadow_width(row, 0, 0);
-        lv_obj_set_style_pad_hor(row, 18, 0);
-        lv_obj_set_style_pad_ver(row, 0, 0);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_add_event_cb(row, on_sub_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        if (grp) lv_group_remove_obj(row);
-
-        lv_obj_t *rl = lv_obj_create(row);
-        lv_obj_remove_flag(rl, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(rl, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(rl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_flex_grow(rl, 1);
-        lv_obj_set_style_bg_opa(rl, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(rl, 0, 0);
-        lv_obj_set_style_pad_all(rl, 0, 0);
-        lv_obj_set_flex_flow(rl, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(rl, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(rl, 14, 0);
-
-        char kstr[2] = { it->shortcut ? it->shortcut : ' ', '\0' };
-        lv_obj_t *kl = lv_label_create(rl);
-        lv_label_set_text(kl, kstr);
-        lv_obj_set_width(kl, 20);
-        lv_obj_set_style_text_align(kl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(kl, f->mono_sm, 0);
-        lv_obj_set_style_text_color(kl, foc ? G3K_COL_FOCUS_MUTED :
-            (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
-
-        bool todo_pend = (it->act == SUB_ACT_TODO_ITEM && it->param != 0);
-        lv_obj_t *tl = lv_label_create(rl);
-        lv_label_set_text(tl, it->label);
-        lv_label_set_long_mode(tl, LV_LABEL_LONG_CLIP);
-        lv_obj_set_style_text_font(tl, foc ? f->ui_bold_sm : f->ui_sm, 0);
-        lv_obj_set_style_text_color(tl, foc ? (todo_pend ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
-                                    (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
-        lv_obj_set_flex_grow(tl, 1);
-
-        lv_obj_t *mr = NULL;
-        if (it->right[0]) {
-            mr = lv_label_create(row);
-            lv_label_set_text(mr, it->right);
-            lv_obj_set_style_text_font(mr, f->mono_sm, 0);
-            lv_obj_set_style_text_color(mr, foc ? G3K_COL_FOCUS_MUTED :
-                                        (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
-        }
-
-        s_sub_rows[i]   = row;
-        s_sub_keys[i]   = kl;
-        s_sub_lbls[i]   = tl;
-        s_sub_rights[i] = mr;
+        if (!s_sub_rows[i]) create_sub_row(i);
+        place_child(s_sub_rows[i], pos++);
+        char key[2] = { it->shortcut ? it->shortcut : ' ', 0 };
+        set_label(s_sub_keys[i], key);
+        set_label(s_sub_lbls[i], it->label);
+        set_label(s_sub_rights[i], it->right);
+        lv_obj_set_hidden(s_sub_rights[i], !it->right[0]);
+        style_sub_row(i);
     }
-    if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
-        scroll_sub_row_into_view(s_sub_idx);
-    } else {
-        update_sticky_hdr();
-    }
-    update_launcher_hints();
+    for (size_t i = s_sub_count; i < MAX_SUB_ITEMS && s_sub_rows[i]; i++)
+        lv_obj_set_hidden(s_sub_rows[i], true);
+    for (size_t i = s_sec_hdr_cnt; i < MAX_SEC_HDRS && s_sec_hdrs[i].obj; i++)
+        lv_obj_set_hidden(s_sec_hdrs[i].obj, true);
+    s_drawn_right = s_right_focused ? s_sub_idx : -1;
+    update_right_selection();
 }
 
-static void update_right_selection(void)
+static void style_left_row(int i)
 {
+    if (i < 0 || (size_t)i >= s_vis_count) return;
     const g3k_fonts_t *f = g3k_fonts_get();
-    for (size_t i = 0; i < s_sub_count; i++) {
-        if (!s_sub_rows[i]) continue;
-        bool foc = s_right_focused && ((int)i == s_sub_idx);
-        lv_obj_set_style_bg_color(s_sub_rows[i], foc ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
-        if (s_sub_keys[i]) {
-            lv_obj_set_style_text_color(s_sub_keys[i], foc ? G3K_COL_FOCUS_MUTED :
-                (s_right_focused ? G3K_COL_TEXT_MUTED : G3K_COL_TEXT_DIM), 0);
-        }
-        bool todo_pend = (s_sub_items[i].act == SUB_ACT_TODO_ITEM && s_sub_items[i].param != 0);
-        if (s_sub_lbls[i]) {
-            lv_obj_set_style_text_font(s_sub_lbls[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
-            lv_obj_set_style_text_color(s_sub_lbls[i], foc ? (todo_pend ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
-                                        (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
-        }
-        if (s_sub_rights[i]) {
-            lv_obj_set_style_text_color(s_sub_rights[i], foc ? G3K_COL_FOCUS_MUTED :
-                                        (todo_pend ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
-        }
-    }
-    if (s_right_focused && s_sub_idx >= 0 && (size_t)s_sub_idx < s_sub_count) {
-        scroll_sub_row_into_view(s_sub_idx);
-    } else {
-        update_sticky_hdr();
-    }
-    update_launcher_hints();
+    bool is_cur = i == s_sel;
+    bool foc    = is_cur && !s_right_focused;
+    bool sel    = is_cur && s_right_focused;
+
+    lv_obj_set_style_bg_color(s_rows[i], foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
+    lv_obj_set_style_text_color(s_keys[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
+    lv_obj_set_style_text_color(s_titles[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+    lv_obj_set_style_text_font(s_titles[i], foc ? f->ui_bold_md : f->ui_md, 0);
 }
 
 static void update_left_selection(void)
 {
-    const g3k_fonts_t *f = g3k_fonts_get();
-    for (size_t i = 0; i < s_vis_count; i++) {
-        if (!s_rows[i]) continue;
-        bool is_cur = ((int)i == s_sel);
-        bool foc    = is_cur && !s_right_focused;
-        bool sel    = is_cur && s_right_focused;
+    if (s_drawn_left != s_sel) style_left_row(s_drawn_left);
+    style_left_row(s_sel);
+    s_drawn_left = s_sel;
+}
 
-        lv_obj_set_style_bg_color(s_rows[i], foc ? G3K_COL_FOCUS_BG : (sel ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
-        lv_obj_set_style_text_color(s_keys[i], foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_DIM, 0);
-        lv_obj_set_style_text_color(s_titles[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
-        lv_obj_set_style_text_font(s_titles[i], foc ? f->ui_bold_md : f->ui_md, 0);
+static recent_list_t *scan_recent_notes(void)
+{
+    recent_list_t *list = calloc(1, sizeof(*list));
+    if (!list) return NULL;
+    DIR *dir = opendir(G3K_DIR_NOTES);
+    if (!dir) return list;
+
+    /* Keep only the newest nine of the same 64-file scan window. */
+    struct dirent *ent;
+    for (int n = 0; n < 64 && (ent = readdir(dir)); ) {
+        if (ent->d_name[0] == '.') continue;
+        recent_file_t file = {0};
+        int len = snprintf(file.full, sizeof(file.full), "%s/%s", G3K_DIR_NOTES, ent->d_name);
+        if (len < 0 || (size_t)len >= sizeof(file.full)) continue;
+        struct stat st;
+        if (stat(file.full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        n++;
+        file.mtime = st.st_mtime;
+        snprintf(file.name, sizeof(file.name), "%.63s", ent->d_name);
+        size_t i = 0;
+        while (i < list->count && cmp_recent_desc(&file, &list->files[i]) >= 0) i++;
+        if (i >= 9) continue;
+        if (list->count < 9) list->count++;
+        memmove(&list->files[i + 1], &list->files[i], (list->count - i - 1) * sizeof(file));
+        list->files[i] = file;
     }
+    closedir(dir);
+    return list;
+}
+
+static void recent_worker(void *arg)
+{
+    recent_list_t *list = scan_recent_notes();
+    bsp_display_lock(0);
+    if ((uintptr_t)arg == s_recent_generation) {
+        s_recent_loading = false;
+        s_recent = list;
+        s_recent_dirty = true;
+        if (s_launcher_tmr) lv_timer_ready(s_launcher_tmr);
+    } else {
+        free(list);
+    }
+    bsp_display_unlock();
+    vTaskDeleteWithCaps(NULL);
 }
 
 static void on_left_click(lv_event_t *e)
 {
+    s_restore_recent = -1;
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
     if (idx < 0 || (size_t)idx >= s_vis_count) return;
     hal_audio_play(HAL_SFX_NAV);
@@ -3151,6 +3189,7 @@ static void open_home_ctx(void)
 
 static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
+    s_restore_recent = -1;
     (void)ctx;
 
     if (s_edit_scrim || s_host_scrim || s_tel_scrim || s_del_scrim || s_pub_scrim || s_vid_scrim || s_vdel_scrim) {
@@ -3294,11 +3333,30 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
     return false;
 }
 
-static void launcher_todo_poll_cb(lv_timer_t *t)
+static void launcher_poll_cb(lv_timer_t *t)
 {
     (void)t;
     if (!s_right_list || s_vis_count == 0 || s_sel < 0 || (size_t)s_sel >= s_vis_count) return;
-    if (s_vis_items[s_sel].id != G3K_APP_TODO) return;
+    if (current_app_id() == G3K_APP_MARKDOWN && s_recent_dirty) {
+        /* Never change the action under a finger between press and release. */
+        for (size_t i = 0; i < s_sub_count; i++)
+            if (lv_obj_is_pressed(s_sub_rows[i])) return;
+
+        s_recent_dirty = false;
+        if (s_recent && s_recent->count) {
+            /* Keep a newly focused FILE action selected as RECENT rows appear above it. */
+            if (s_right_focused) {
+                if (s_restore_recent >= 0 && (size_t)s_restore_recent < s_recent->count)
+                    s_sub_idx = s_restore_recent;
+                else
+                    s_sub_idx += (int)s_recent->count;
+            }
+            build_sub_items(G3K_APP_MARKDOWN);
+        }
+        s_restore_recent = -1;
+        render_right_pane();
+    }
+    if (current_app_id() != G3K_APP_TODO) return;
     uint32_t g = g3k_caldav_generation();
     if (g != s_todo_gen) {
         s_todo_gen = g;
@@ -3387,10 +3445,12 @@ void ui_launcher_create(lv_obj_t *parent)
         lv_obj_set_width(key, 18);
         lv_obj_set_style_text_align(key, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(key, f->mono_md, 0);
+        lv_obj_set_style_text_color(key, G3K_COL_TEXT_DIM, 0);
 
         lv_obj_t *title = lv_label_create(rl);
         lv_label_set_text(title, it->title);
         lv_obj_set_style_text_font(title, f->ui_md, 0);
+        lv_obj_set_style_text_color(title, G3K_COL_TEXT, 0);
 
         s_rows[i]   = row;
         s_keys[i]   = key;
@@ -3446,14 +3506,31 @@ void ui_launcher_create(lv_obj_t *parent)
     render_right_pane();
 
     ui_shell_set_app_key_cb(launcher_key_cb, NULL);
-    if (!s_todo_tmr) {
-        s_todo_tmr = lv_timer_create(launcher_todo_poll_cb, 500, NULL);
+    if (!s_launcher_tmr) {
+        s_launcher_tmr = lv_timer_create(launcher_poll_cb, 500, NULL);
     }
 }
 
 void ui_launcher_destroy(void)
 {
-    if (s_todo_tmr) { lv_timer_delete(s_todo_tmr); s_todo_tmr = NULL; }
+    /* Translate the selection back to the three immediate actions while reloading. */
+    if (!s_recent_loading && !s_recent_dirty) s_restore_recent = -1;
+    if (current_app_id() == G3K_APP_MARKDOWN && s_right_focused && s_recent && !s_recent_dirty) {
+        if (s_sub_idx < (int)s_recent->count) {
+            s_restore_recent = s_sub_idx;
+            s_sub_idx = 0;
+        } else {
+            s_sub_idx -= (int)s_recent->count;
+        }
+    }
+    s_recent_generation++;
+    s_recent_dirty = false;
+    s_recent_loading = false;
+    free(s_recent);
+    s_recent = NULL;
+    s_empty_hint = NULL;
+    s_drawn_left = s_drawn_right = -1;
+    if (s_launcher_tmr) { lv_timer_delete(s_launcher_tmr); s_launcher_tmr = NULL; }
     close_edit_modal();
     close_ssh_host_modal();
     close_telnet_host_modal();

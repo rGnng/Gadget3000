@@ -152,10 +152,33 @@ static bool item_is_adjustable(settings_tab_t tab, int idx)
 }
 
 /* ==================== UI PRIMITIVES ==================== */
+/* Match item_count's two variable-length tabs. Headers and info rows are skipped. */
+static lv_obj_t *s_options[LV_MAX(4 + G3K_MAX_SAVED_WIFI + HAL_WIFI_MAX_APS,
+                                 2 + LV_ARRAYLEN(s_bt_paired) + HAL_BT_MAX_DEVICES)];
+
+static void style_option(int index, bool focused)
+{
+    if (!s_body || index < 0 || (size_t)index >= LV_ARRAYLEN(s_options)) return;
+    lv_obj_t *row = s_options[index];
+    if (!row) return;
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_obj_t *key = lv_obj_get_child(row, 0);
+    lv_obj_set_style_bg_color(row, focused ? G3K_COL_FOCUS_BG : G3K_COL_SURFACE, 0);
+    lv_obj_set_style_text_font(key, focused ? f->ui_bold_sm : f->ui_sm, 0);
+    lv_obj_set_style_text_color(key, focused ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+    if (lv_obj_get_child_count(row) > 1) {
+        lv_obj_set_style_text_color(lv_obj_get_child(row, 1),
+                                    focused ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
+    }
+    if (focused) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+}
+
 static lv_obj_t *make_opt_row(lv_obj_t *parent, const char *key, const char *val,
                               bool focused, lv_event_cb_t cb, void *ud, lv_obj_t **out_val)
 {
     lv_obj_t *row = g3k_ui_menu_row(parent, key, val, focused, false, 52, cb, ud);
+    size_t index = (uintptr_t)ud;
+    if (index < LV_ARRAYLEN(s_options)) s_options[index] = row;
     lv_group_t *g = hal_input_get_group();
     if (g) lv_group_remove_obj(row);
     if (out_val) {
@@ -1017,12 +1040,13 @@ static bool adjust_item(int delta)
 static void on_row_click(lv_event_t *e)
 {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (s_focused) style_option(s_idx, false);
     s_idx = idx;
     if (!s_focused) {
         s_focused = true;
         if (s_on_focus_cb) s_on_focus_cb();
     }
-    render_panel();
+    style_option(s_idx, true);
     app_settings_embed_update_hints();
     activate_item(idx);
 }
@@ -1141,6 +1165,7 @@ static void render_panel(void)
 {
     if (!s_body) return;
     lv_obj_clean(s_body);
+    memset(s_options, 0, sizeof(s_options));
 
     s_live_time_lbl = NULL;
     s_live_wifi_lbl = s_live_nc_lbl = s_live_nc_push_lbl = s_live_bt_lbl = NULL;
@@ -1638,28 +1663,30 @@ void app_settings_embed_set_focused(bool focused)
 {
     s_focused = focused;
     if (!focused) close_edit_modal();
-    render_panel();
+    style_option(s_idx, focused);
     if (focused) app_settings_embed_update_hints();
 }
 
 bool app_settings_embed_is_focused(void) { return s_focused; }
 bool app_settings_embed_has_modal(void)  { return s_edit_scrim != NULL; }
 
+typedef enum { HINT_CONFIRM, HINT_ADJUST, HINT_CONNECT, HINT_DISCONNECT } option_hint_t;
+
+static option_hint_t option_hint(void)
+{
+    if (s_tab == SET_TAB_NETWORK && s_idx >= 2 && s_idx < 2 + (int)s_wifi_saved_n)
+        return HINT_CONNECT;
+    if (s_tab == SET_TAB_BLUETOOTH && s_idx >= 1 && s_idx <= (int)s_bt_paired_n)
+        return s_bt_paired[s_idx - 1].connected ? HINT_DISCONNECT : HINT_CONNECT;
+    return item_is_adjustable(s_tab, s_idx) ? HINT_ADJUST : HINT_CONFIRM;
+}
+
 void app_settings_embed_update_hints(void)
 {
     if (s_edit_scrim) return;
-    if (s_tab == SET_TAB_NETWORK && s_idx >= 2 && s_idx < 2 + (int)s_wifi_saved_n) {
-        const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Enter",   "Connect" },
-            { "Del",     "Forget" },
-            { "Left",    "Back" },
-        };
-        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
-        return;
-    }
-    if (s_tab == SET_TAB_BLUETOOTH && s_idx >= 1 && s_idx <= (int)s_bt_paired_n) {
-        const char *act = s_bt_paired[s_idx - 1].connected ? "Disconnect" : "Connect";
+    option_hint_t hint = option_hint();
+    if (hint == HINT_CONNECT || hint == HINT_DISCONNECT) {
+        const char *act = hint == HINT_DISCONNECT ? "Disconnect" : "Connect";
         const g3k_hint_t h[] = {
             { "Up/Down", "Select" },
             { "Enter",   act },
@@ -1669,8 +1696,7 @@ void app_settings_embed_update_hints(void)
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
         return;
     }
-    bool adj = item_is_adjustable(s_tab, s_idx);
-    if (adj) {
+    if (hint == HINT_ADJUST) {
         const g3k_hint_t h[] = {
             { "Up/Down", "Select" },
             { "[/]",     "Adjust" },
@@ -1701,7 +1727,7 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
     if (lv_key == LV_KEY_LEFT || lv_key == LV_KEY_BACKSPACE || lv_key == LV_KEY_ESC) {
         hal_audio_play(HAL_SFX_BACK);
         s_focused = false;
-        render_panel();
+        style_option(s_idx, false);
         if (s_on_leave_cb) s_on_leave_cb();
         return true;
     }
@@ -1753,18 +1779,14 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
     }
 
     int cnt = item_count(s_tab);
-    if (lv_key == LV_KEY_DOWN && cnt > 0) {
-        s_idx = (s_idx + 1) % cnt;
+    if ((lv_key == LV_KEY_DOWN || lv_key == LV_KEY_UP) && cnt > 0) {
         hal_audio_play(HAL_SFX_NAV);
-        render_panel();
-        app_settings_embed_update_hints();
-        return true;
-    }
-    if (lv_key == LV_KEY_UP && cnt > 0) {
-        s_idx = (s_idx - 1 + cnt) % cnt;
-        hal_audio_play(HAL_SFX_NAV);
-        render_panel();
-        app_settings_embed_update_hints();
+        if (cnt == 1) return true;
+        option_hint_t previous = option_hint();
+        style_option(s_idx, false);
+        s_idx = (s_idx + (lv_key == LV_KEY_DOWN ? 1 : cnt - 1)) % cnt;
+        style_option(s_idx, true);
+        if (previous != option_hint()) app_settings_embed_update_hints();
         return true;
     }
     if (lv_key == LV_KEY_ENTER && cnt > 0) {

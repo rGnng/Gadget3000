@@ -18,6 +18,9 @@ static lv_obj_t   *s_lbl_month   = NULL;
 static lv_obj_t   *s_grid        = NULL;
 static lv_obj_t   *s_agenda_hdr  = NULL;
 static lv_obj_t   *s_agenda_list = NULL;
+static lv_obj_t   *s_day_list, *s_month_list;
+static lv_obj_t   *s_cells[42];
+static int         s_first, s_selected;
 static lv_timer_t *s_poll_tmr    = NULL;
 
 static int s_year  = 2026;
@@ -76,6 +79,7 @@ static void refresh_events_snapshot(void)
 }
 
 static void render_calendar(void);
+static void update_selection(void);
 
 static void change_month(int delta)
 {
@@ -106,6 +110,8 @@ static void move_day(int delta)
             g3k_caldav_sync_events_if_stale_async(s_year, s_month);
         } else {
             s_day = nd;
+            update_selection();
+            return;
         }
     }
     render_calendar();
@@ -117,17 +123,18 @@ static void jump_today(void)
     s_year  = s_today_y;
     s_month = s_today_m;
     s_day   = s_today_d;
-    render_calendar();
+    if (month_changed) render_calendar();
+    else update_selection();
     if (month_changed) g3k_caldav_sync_events_async(s_year, s_month);
 }
 
 static void on_day_click(lv_event_t *e)
 {
-    int d = (int)(intptr_t)lv_event_get_user_data(e);
+    int d = (int)(intptr_t)lv_event_get_user_data(e) - s_first + 1;
     if (d >= 1 && d <= days_in_month(s_year, s_month)) {
         s_day = d;
         hal_audio_play(HAL_SFX_NAV);
-        render_calendar();
+        update_selection();
     }
 }
 
@@ -138,7 +145,7 @@ static void on_today_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_CONFIR
 static void render_agenda(void)
 {
     if (!s_agenda_list || !s_agenda_hdr) return;
-    lv_obj_clean(s_agenda_list);
+    lv_obj_clean(s_day_list);
     const g3k_fonts_t *f = g3k_fonts_get();
 
     char hdr[64];
@@ -154,9 +161,9 @@ static void render_agenda(void)
             else snprintf(tstr, sizeof(tstr), "%02u:%02u-%02u:%02u",
                           s_events[i].start_hour, s_events[i].start_min,
                           s_events[i].end_hour, s_events[i].end_min);
-            g3k_ui_menu_row(s_agenda_list, s_events[i].summary, tstr, false, false, 52, NULL, NULL);
+            g3k_ui_menu_row(s_day_list, s_events[i].summary, tstr, false, false, 52, NULL, NULL);
             if (s_events[i].location[0]) {
-                lv_obj_t *loc = lv_label_create(s_agenda_list);
+                lv_obj_t *loc = lv_label_create(s_day_list);
                 lv_label_set_text_fmt(loc, "  @ %s", s_events[i].location);
                 lv_obj_set_style_text_font(loc, f->mono_sm, 0);
                 lv_obj_set_style_text_color(loc, G3K_COL_TEXT_MUTED, 0);
@@ -167,16 +174,23 @@ static void render_agenda(void)
     }
 
     if (shown == 0) {
-        lv_obj_t *e = lv_label_create(s_agenda_list);
+        lv_obj_t *e = lv_label_create(s_day_list);
         lv_label_set_text(e, g3k_caldav_is_busy() ? "Syncing Nextcloud calendar..." : "No events on this day.");
         lv_obj_set_style_text_font(e, f->ui_md, 0);
         lv_obj_set_style_text_color(e, G3K_COL_TEXT_MUTED, 0);
         lv_obj_set_style_pad_all(e, 18, 0);
     }
 
-    /* Also show month upcoming summary below if there are other events this month */
-    if (s_events && s_ev_y == s_year && s_ev_m == s_month && s_event_n > (size_t)shown) {
-        g3k_ui_section_title(s_agenda_list, "THIS MONTH");
+    lv_obj_set_hidden(s_month_list,
+                    s_ev_y != s_year || s_ev_m != s_month || s_event_n <= (size_t)shown);
+    lv_obj_scroll_to_y(s_agenda_list, 0, LV_ANIM_OFF);
+}
+
+static void render_month_events(void)
+{
+    lv_obj_clean(s_month_list);
+    if (s_events && s_ev_y == s_year && s_ev_m == s_month && s_event_n) {
+        g3k_ui_section_title(s_month_list, "THIS MONTH");
         for (size_t i = 0; i < s_event_n; i++) {
             char rstr[32];
             snprintf(rstr, sizeof(rstr), "%02u-%02u %s", s_events[i].month, s_events[i].day,
@@ -185,21 +199,14 @@ static void render_agenda(void)
                 snprintf(rstr, sizeof(rstr), "%02u-%02u %02u:%02u",
                          s_events[i].month, s_events[i].day, s_events[i].start_hour, s_events[i].start_min);
             }
-            g3k_ui_menu_row(s_agenda_list, s_events[i].summary, rstr, false, false, 44, NULL, NULL);
+            g3k_ui_menu_row(s_month_list, s_events[i].summary, rstr, false, false, 44, NULL, NULL);
         }
     }
 }
 
-static void render_calendar(void)
+static void create_grid(void)
 {
-    if (!s_grid || !s_lbl_month) return;
     const g3k_fonts_t *f = g3k_fonts_get();
-
-    char mstr[48];
-    snprintf(mstr, sizeof(mstr), "%s %d", k_months[s_month - 1], s_year);
-    lv_label_set_text(s_lbl_month, mstr);
-
-    lv_obj_clean(s_grid);
 
     /* Weekday header row */
     lv_obj_t *whdr = lv_obj_create(s_grid);
@@ -223,13 +230,6 @@ static void render_calendar(void)
         lv_obj_set_style_text_color(wl, c >= 5 ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED, 0);
     }
 
-    int first_w  = weekday_mon0(s_year, s_month, 1);
-    int dim      = days_in_month(s_year, s_month);
-    int prev_y   = (s_month == 1) ? (s_year - 1) : s_year;
-    int prev_m   = (s_month == 1) ? 12 : (s_month - 1);
-    int prev_dim = days_in_month(prev_y, prev_m);
-    int cur_d    = 1 - first_w;
-
     for (int r = 0; r < 6; r++) {
         lv_obj_t *row = lv_obj_create(s_grid);
         lv_obj_set_width(row, LV_PCT(100));
@@ -240,7 +240,7 @@ static void render_calendar(void)
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
         lv_obj_set_style_pad_column(row, 4, 0);
 
-        for (int c = 0; c < 7; c++, cur_d++) {
+        for (int c = 0; c < 7; c++) {
             lv_obj_t *cell = lv_button_create(row);
             lv_group_t *grp = hal_input_get_group();
             if (grp) lv_group_remove_obj(cell);
@@ -250,43 +250,66 @@ static void render_calendar(void)
             lv_obj_set_style_shadow_width(cell, 0, 0);
             lv_obj_set_style_pad_all(cell, 4, 0);
 
-            if (cur_d < 1 || cur_d > dim) {
-                int adj_d = (cur_d < 1) ? (prev_dim + cur_d) : (cur_d - dim);
-                lv_obj_set_style_bg_color(cell, G3K_COL_BG, 0);
-                lv_obj_set_style_border_color(cell, G3K_COL_BORDER, 0);
-                lv_obj_set_style_border_width(cell, 1, 0);
-                lv_obj_remove_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-
-                char atxt[8];
-                snprintf(atxt, sizeof(atxt), "%d", adj_d);
-                lv_obj_t *al = lv_label_create(cell);
-                lv_label_set_text(al, atxt);
-                lv_obj_center(al);
-                lv_obj_set_style_text_font(al, f->ui_md, 0);
-                lv_obj_set_style_text_color(al, G3K_COL_TEXT_DIM, 0);
-                continue;
-            }
-
-            bool is_sel   = (cur_d == s_day);
-            bool is_today = (s_year == s_today_y && s_month == s_today_m && cur_d == s_today_d);
-            bool has_ev   = day_has_event(s_year, s_month, cur_d);
-
-            lv_obj_set_style_bg_color(cell, is_sel ? G3K_COL_FOCUS_BG : (is_today ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
-            lv_obj_set_style_border_color(cell, is_today ? G3K_COL_ACCENT : G3K_COL_BORDER, 0);
-            lv_obj_set_style_border_width(cell, is_today ? 2 : 1, 0);
-            lv_obj_add_event_cb(cell, on_day_click, LV_EVENT_CLICKED, (void *)(intptr_t)cur_d);
-
-            char dtxt[16];
-            snprintf(dtxt, sizeof(dtxt), has_ev ? "%d\n*" : "%d", cur_d);
-            lv_obj_t *dl = lv_label_create(cell);
-            lv_label_set_text(dl, dtxt);
-            lv_obj_center(dl);
-            lv_obj_set_style_text_font(dl, (is_sel || is_today) ? f->ui_bold_md : f->ui_md, 0);
-            lv_obj_set_style_text_color(dl, is_sel ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
-            lv_obj_set_style_text_align(dl, LV_TEXT_ALIGN_CENTER, 0);
+            int idx = r * 7 + c;
+            s_cells[idx] = cell;
+            lv_obj_add_event_cb(cell, on_day_click, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+            lv_obj_t *label = lv_label_create(cell);
+            lv_obj_center(label);
+            lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
         }
     }
+}
 
+static void style_day(int day)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_obj_t *cell = s_cells[s_first + day - 1];
+    lv_obj_t *label = lv_obj_get_child(cell, 0);
+    bool selected = day == s_day;
+    bool today = s_year == s_today_y && s_month == s_today_m && day == s_today_d;
+    lv_obj_set_style_bg_color(cell, selected ? G3K_COL_FOCUS_BG : (today ? G3K_COL_SEL_BG : G3K_COL_SURFACE), 0);
+    lv_obj_set_style_border_color(cell, today ? G3K_COL_ACCENT : G3K_COL_BORDER, 0);
+    lv_obj_set_style_border_width(cell, today ? 2 : 1, 0);
+    lv_obj_set_style_text_font(label, (selected || today) ? f->ui_bold_md : f->ui_md, 0);
+    lv_obj_set_style_text_color(label, selected ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+}
+
+static void update_selection(void)
+{
+    if (s_selected == s_day) return;
+    style_day(s_selected);
+    style_day(s_day);
+    s_selected = s_day;
+    render_agenda();
+}
+
+static void render_calendar(void)
+{
+    if (!s_grid || !s_lbl_month) return;
+    lv_label_set_text_fmt(s_lbl_month, "%s %d", k_months[s_month - 1], s_year);
+    s_first = weekday_mon0(s_year, s_month, 1);
+    s_selected = s_day;
+    int dim = days_in_month(s_year, s_month);
+    int prev_dim = s_month == 1 ? 31 : days_in_month(s_year, s_month - 1);
+    for (int i = 0; i < 42; i++) {
+        lv_obj_t *cell = s_cells[i];
+        lv_obj_t *label = lv_obj_get_child(cell, 0);
+        int d = i - s_first + 1;
+        bool current = d >= 1 && d <= dim;
+        lv_obj_set_clickable(cell, current);
+        if (current) {
+            lv_label_set_text_fmt(label, day_has_event(s_year, s_month, d) ? "%d\n*" : "%d", d);
+            style_day(d);
+        } else {
+            lv_label_set_text_fmt(label, "%d", d < 1 ? prev_dim + d : d - dim);
+            lv_obj_set_style_bg_color(cell, G3K_COL_BG, 0);
+            lv_obj_set_style_border_color(cell, G3K_COL_BORDER, 0);
+            lv_obj_set_style_border_width(cell, 1, 0);
+            lv_obj_set_style_text_font(label, g3k_fonts_get()->ui_md, 0);
+            lv_obj_set_style_text_color(label, G3K_COL_TEXT_DIM, 0);
+        }
+    }
+    render_month_events();
     render_agenda();
 }
 
@@ -388,6 +411,13 @@ void app_calendar_create(lv_obj_t *parent)
     lv_obj_set_flex_grow(s_agenda_list, 1);
     lv_obj_set_flex_flow(s_agenda_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(s_agenda_list, LV_DIR_VER);
+    s_day_list = g3k_ui_pane(s_agenda_list, G3K_COL_BG);
+    s_month_list = g3k_ui_pane(s_agenda_list, G3K_COL_BG);
+    lv_obj_set_size(s_day_list, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_size(s_month_list, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_day_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_flow(s_month_list, LV_FLEX_FLOW_COLUMN);
+    create_grid();
 
     const g3k_hint_t hints[] = {
         { "Arrows", "Day" },
@@ -413,6 +443,8 @@ void app_calendar_destroy(void)
     ui_shell_set_app_key_cb(NULL, NULL);
     if (s_poll_tmr) { lv_timer_delete(s_poll_tmr); s_poll_tmr = NULL; }
     s_root = s_lbl_month = s_grid = s_agenda_hdr = s_agenda_list = NULL;
+    s_day_list = s_month_list = NULL;
+    memset(s_cells, 0, sizeof(s_cells));
     free(s_events);
     s_events  = NULL;
     s_event_n = 0;

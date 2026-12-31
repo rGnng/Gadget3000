@@ -56,6 +56,8 @@ typedef bool (*hal_raw_mouse_cb_t)(uint8_t buttons, int8_t dx, int8_t dy, int8_t
 esp_err_t  hal_input_init(lv_display_t *disp);
 lv_group_t *hal_input_get_group(void);
 hal_input_mode_t hal_input_get_mode(void);
+/* True only during key-intercept dispatch of an auto-repeated key event */
+bool       hal_input_is_key_repeat(void);
 
 /* Push a raw USB/Tab5 HID key press (called by hal_tab5_kbd and hal_usb) */
 void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode);

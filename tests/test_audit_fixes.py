@@ -334,10 +334,14 @@ def test_a7_captures():
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #define hal_sdcard_is_mounted() 1
+#define hal_sdcard_io_begin() 1
+#define hal_sdcard_io_end()
 #define hal_sdcard_ensure_default_dirs()
+#define G3K_DIR_CONFIG "."
 #define G3K_DIR_DCIM "."
 #define hal_audio_play(...)
 #define xSemaphoreTake(...) 1

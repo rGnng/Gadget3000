@@ -7,6 +7,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include "esp_random.h"
 #include "esp_log.h"
@@ -24,10 +25,23 @@ static int hw_rng_cb(void *ctx, unsigned char *buf, size_t len)
     return 0;
 }
 
+static bool file_nonempty_checked(const char *path, bool *io_err)
+{
+    if (!path) return false;
+    struct stat st;
+    errno = 0;
+    if (stat(path, &st) == 0) {
+        return S_ISREG(st.st_mode) && st.st_size > 16;
+    }
+    if (errno != ENOENT && errno != ENOTDIR) {
+        if (io_err) *io_err = true;
+    }
+    return false;
+}
+
 static bool file_nonempty(const char *path)
 {
-    struct stat st;
-    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 16;
+    return file_nonempty_checked(path, NULL);
 }
 
 static esp_err_t write_text_file(const char *path, const char *text)
@@ -117,22 +131,40 @@ done:
 
 esp_err_t g3k_ssh_key_ensure_test_key(void)
 {
-    if (!hal_sdcard_is_mounted()) return ESP_ERR_INVALID_STATE;
+    if (!hal_sdcard_io_begin()) return ESP_ERR_INVALID_STATE;
 
-    mkdir(G3K_DIR_CONFIG, 0775);
-    mkdir(G3K_DIR_SSH, 0775);
-
-    /* Never overwrite if the user already has any SSH key on SD card */
-    if (file_nonempty(G3K_SSH_PRIVKEY_PATH) ||
-        file_nonempty(G3K_SSH_PUBKEY_PATH) ||
-        file_nonempty(G3K_DIR_SSH "/id_rsa") ||
-        file_nonempty(G3K_DIR_SSH "/id_rsa.pub") ||
-        file_nonempty(G3K_DIR_SSH "/id_ed25519") ||
-        file_nonempty(G3K_DIR_SSH "/id_ed25519.pub")) {
-        return ESP_OK;
+    esp_err_t res = ESP_OK;
+    if (mkdir(G3K_DIR_CONFIG, 0775) != 0 && errno != EEXIST) {
+        res = ESP_FAIL;
+        goto out;
+    }
+    if (mkdir(G3K_DIR_SSH, 0775) != 0 && errno != EEXIST) {
+        res = ESP_FAIL;
+        goto out;
     }
 
-    return generate_ecdsa_p256_on_sd();
+    /* Never overwrite if the user already has any SSH key on SD card, and never
+     * mistake an SD I/O error (EIO) for a missing key. */
+    bool io_err = false;
+    bool found = file_nonempty_checked(G3K_SSH_PRIVKEY_PATH, &io_err) ||
+                 file_nonempty_checked(G3K_SSH_PUBKEY_PATH, &io_err) ||
+                 file_nonempty_checked(G3K_DIR_SSH "/id_rsa", &io_err) ||
+                 file_nonempty_checked(G3K_DIR_SSH "/id_rsa.pub", &io_err) ||
+                 file_nonempty_checked(G3K_DIR_SSH "/id_ed25519", &io_err) ||
+                 file_nonempty_checked(G3K_DIR_SSH "/id_ed25519.pub", &io_err);
+    if (found) {
+        res = ESP_OK;
+        goto out;
+    }
+    if (io_err) {
+        res = ESP_FAIL;
+        goto out;
+    }
+
+    res = generate_ecdsa_p256_on_sd();
+out:
+    hal_sdcard_io_end();
+    return res;
 }
 
 static const char *const s_pub_candidates[] = {

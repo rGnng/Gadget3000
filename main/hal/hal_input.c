@@ -16,9 +16,11 @@ typedef struct {
     uint8_t          mod;
     uint8_t          hid;
     hal_input_mode_t mode;
+    bool             is_repeat;
 } key_ev_t;
 
 static volatile hal_input_mode_t s_input_mode = HAL_INPUT_MODE_KEYBOARD;
+static bool                      s_cur_key_repeat = false;
 
 static QueueHandle_t s_key_q = NULL;
 static lv_indev_t *s_kbd_indev = NULL;
@@ -119,6 +121,11 @@ hal_input_mode_t hal_input_get_mode(void)
     return s_input_mode;
 }
 
+bool hal_input_is_key_repeat(void)
+{
+    return s_cur_key_repeat;
+}
+
 void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode)
 {
     if (hid_keycode == 0) return;
@@ -128,7 +135,7 @@ void hal_input_push_hid_key(uint8_t modifier, uint8_t hid_keycode)
     if (!s_key_q) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
     if (lv_key == 0) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode, .mode = HAL_INPUT_MODE_KEYBOARD };
+    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode, .mode = HAL_INPUT_MODE_KEYBOARD, .is_repeat = false };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -142,7 +149,7 @@ void hal_input_push_hid_repeat(uint8_t modifier, uint8_t hid_keycode)
     if (uxQueueMessagesWaiting(s_key_q) > 0) return;
     uint32_t lv_key = hal_input_hid_to_lvkey(modifier, hid_keycode);
     if (lv_key == 0) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode, .mode = HAL_INPUT_MODE_KEYBOARD };
+    key_ev_t ev = { .lv_key = lv_key, .mod = modifier, .hid = hid_keycode, .mode = HAL_INPUT_MODE_KEYBOARD, .is_repeat = true };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -153,7 +160,7 @@ void hal_input_push_gamepad_key(uint32_t lv_key, uint8_t mod, uint8_t hid_keycod
     s_mouse_active_until_us = 0;
     s_input_mode = HAL_INPUT_MODE_GAMEPAD;
     if (!s_key_q) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD };
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD, .is_repeat = false };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -164,7 +171,7 @@ void hal_input_push_gamepad_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_key
     s_input_mode = HAL_INPUT_MODE_GAMEPAD;
     if (!s_key_q) return;
     if (uxQueueMessagesWaiting(s_key_q) > 0) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD };
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_GAMEPAD, .is_repeat = true };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -175,7 +182,7 @@ void hal_input_push_remote_key(uint32_t lv_key, uint8_t mod, uint8_t hid_keycode
     s_mouse_active_until_us = 0;
     s_input_mode = HAL_INPUT_MODE_REMOTE;
     if (!s_key_q) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_REMOTE };
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_REMOTE, .is_repeat = false };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -186,7 +193,7 @@ void hal_input_push_remote_repeat(uint32_t lv_key, uint8_t mod, uint8_t hid_keyc
     s_input_mode = HAL_INPUT_MODE_REMOTE;
     if (!s_key_q) return;
     if (uxQueueMessagesWaiting(s_key_q) > 0) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_REMOTE };
+    key_ev_t ev = { .lv_key = lv_key, .mod = mod, .hid = hid_keycode, .mode = HAL_INPUT_MODE_REMOTE, .is_repeat = true };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -197,7 +204,7 @@ void hal_input_push_key(uint32_t lv_key)
     s_mouse_active_until_us = 0;
     s_input_mode = HAL_INPUT_MODE_KEYBOARD;
     if (!s_key_q) return;
-    key_ev_t ev = { .lv_key = lv_key, .mod = 0, .hid = 0, .mode = HAL_INPUT_MODE_KEYBOARD };
+    key_ev_t ev = { .lv_key = lv_key, .mod = 0, .hid = 0, .mode = HAL_INPUT_MODE_KEYBOARD, .is_repeat = false };
     xQueueSend(s_key_q, &ev, 0);
 }
 
@@ -288,7 +295,10 @@ static void kbd_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     int handled = 0;
     while (xQueueReceive(s_key_q, &ev, 0) == pdTRUE) {
         s_input_mode = ev.mode;
-        if (s_intercept_cb && s_intercept_cb(ev.lv_key, ev.mod, ev.hid, s_intercept_ctx)) {
+        s_cur_key_repeat = ev.is_repeat;
+        bool intercepted = (s_intercept_cb && s_intercept_cb(ev.lv_key, ev.mod, ev.hid, s_intercept_ctx));
+        s_cur_key_repeat = false;
+        if (intercepted) {
             handled++;
             /* Yield back to LVGL display refresh after navigation keys or 6ms budget
              * so held arrow keys render every scroll step smoothly instead of freezing UI */

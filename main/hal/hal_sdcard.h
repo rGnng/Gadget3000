@@ -15,6 +15,11 @@ bool      hal_sdcard_is_mounted(void);
 void      hal_sdcard_ensure_default_dirs(void);
 void      hal_sdcard_start_monitor(void);
 
+/* Reference-counted SD I/O guard: returns false if SD is offline or unmounting.
+ * Teardown waits for active guards to drain before releasing SPI3. */
+bool      hal_sdcard_io_begin(void);
+void      hal_sdcard_io_end(void);
+
 /* Reserve a unique collision-free DCIM filename (<prefix>_YYYYMMDD_HHMMSS[_N].<ext>),
  * write and fsync all bytes, unlink partial output on error, and optionally return the filename. */
 bool      hal_sdcard_save_dcim_file(const char *prefix, const char *ext,

@@ -1197,9 +1197,12 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
     bool shift = (mod & (HAL_MOD_LSHIFT | HAL_MOD_RSHIFT)) != 0;
     bool alt   = (mod & (HAL_MOD_LALT   | HAL_MOD_RALT))   != 0;
 
-    /* 0a. Global screenshot shortcut: Alt+P or PrintScreen (works across all apps & modals) */
+    /* 0a. Global screenshot shortcut: Alt+P or PrintScreen (works across all apps & modals).
+     *     Ignore auto-repeat so holding the shortcut captures a single frame (Audit A17). */
     if (HAL_IS_SCREENSHOT_KEY(lv_key, mod, hid)) {
-        g3k_screenshot_take_async();
+        if (!hal_input_is_key_repeat()) {
+            g3k_screenshot_take_async();
+        }
         return true;
     }
 

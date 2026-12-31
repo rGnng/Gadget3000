@@ -28,7 +28,7 @@ program = r"""
 
 typedef int esp_err_t, esp_http_client_method_t, g3k_nextcloud_state_t;
 typedef void *esp_http_client_handle_t;
-enum { ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM, ESP_ERR_INVALID_ARG, ESP_ERR_NOT_FOUND };
+enum { ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM, ESP_ERR_INVALID_ARG, ESP_ERR_NOT_FOUND, ESP_ERR_INVALID_STATE };
 enum { HTTP_METHOD_GET, HTTP_METHOD_PROPFIND, HTTP_METHOD_DELETE, HTTP_METHOD_PUT, HTTP_METHOD_MKCOL };
 #define ESP_LOGI(...)
 #define ESP_LOGW(...)
@@ -39,6 +39,8 @@ static bool fail_index;
 #define heap_caps_calloc(n,s,c) calloc(n,s)
 #define heap_caps_realloc(p,n,c) realloc(p,n)
 #define hal_sdcard_is_mounted() true
+#define hal_sdcard_io_begin() true
+#define hal_sdcard_io_end()
 #define bsp_display_lock(t) true
 #define bsp_display_unlock()
 #define ui_shell_toast(...)

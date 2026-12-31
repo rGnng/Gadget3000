@@ -1202,8 +1202,14 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
                     break;
                 }
 
+                if (!hal_sdcard_io_begin()) {
+                    esp_http_client_close(cli);
+                    err = ESP_FAIL;
+                    break;
+                }
                 FILE *f = fopen(tmp_path, "wb");
                 if (!f) {
+                    hal_sdcard_io_end();
                     esp_http_client_close(cli);
                     err = ESP_FAIL;
                     break;
@@ -1229,6 +1235,7 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
 
                 if (!io_ok) {
                     unlink(tmp_path);
+                    hal_sdcard_io_end();
                     err = ESP_FAIL;
                     esp_http_client_close(cli);
                     continue;
@@ -1237,9 +1244,11 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
                 if (!install_download(local_path, tmp_path, bak_path, before, preserve,
                                       remote_mtime, conflict)) {
                     unlink(tmp_path);
+                    hal_sdcard_io_end();
                     err = ESP_FAIL;
                     break;
                 }
+                hal_sdcard_io_end();
 
                 ESP_LOGI(TAG, "Downloaded %s (%u B) <- HTTP 200", rel_path, (unsigned)got_total);
                 err = ESP_OK;
@@ -1269,18 +1278,25 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
     if (out_etag && out_etag_sz) out_etag[0] = '\0';
     if (!cli) return ESP_ERR_INVALID_ARG;
 
+    if (!hal_sdcard_io_begin()) return ESP_ERR_INVALID_STATE;
+
     struct stat st;
     if (stat(local_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        hal_sdcard_io_end();
         return ESP_ERR_NOT_FOUND;
     }
 
     FILE *f = fopen(local_path, "rb");
-    if (!f) return ESP_ERR_NOT_FOUND;
+    if (!f) {
+        hal_sdcard_io_end();
+        return ESP_ERR_NOT_FOUND;
+    }
 
     char *url = nc_alloc(NC_URL_MAX);
     uint8_t *chunk = nc_alloc(NC_STREAM_CHUNK);
     if (!url || !chunk) {
         free(url); free(chunk); fclose(f);
+        hal_sdcard_io_end();
         return ESP_ERR_NO_MEM;
     }
 
@@ -1350,6 +1366,7 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
     }
 
     fclose(f);
+    hal_sdcard_io_end();
     free(chunk);
     free(url);
     return err;

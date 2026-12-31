@@ -33,12 +33,55 @@
 
 static const char               *TAG           = "hal_sdcard";
 static volatile bool             s_mounted     = false;
+static volatile bool             s_unmounting  = false;
+static volatile int              s_io_active   = 0;
+static portMUX_TYPE              s_io_mux      = portMUX_INITIALIZER_UNLOCKED;
 static bool                      s_mon_started = false;
 static bool                      s_spi_inited  = false;
 static bool                      s_shutdown_reg = false;
 static sdmmc_card_t             *s_card        = NULL;
 static esp_ldo_channel_handle_t  s_ldo4        = NULL;
 static SemaphoreHandle_t         s_sd_mtx      = NULL;
+
+bool hal_sdcard_io_begin(void)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_io_mux);
+    if (s_mounted && !s_unmounting) {
+        s_io_active++;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_io_mux);
+    return ok;
+}
+
+void hal_sdcard_io_end(void)
+{
+    portENTER_CRITICAL(&s_io_mux);
+    if (s_io_active > 0) s_io_active--;
+    portEXIT_CRITICAL(&s_io_mux);
+}
+
+static void sd_drain_active_io(uint32_t timeout_ms)
+{
+    portENTER_CRITICAL(&s_io_mux);
+    s_unmounting = true;
+    s_mounted    = false;
+    portEXIT_CRITICAL(&s_io_mux);
+
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    while (1) {
+        portENTER_CRITICAL(&s_io_mux);
+        int active = s_io_active;
+        portEXIT_CRITICAL(&s_io_mux);
+        if (active == 0) break;
+        if (esp_timer_get_time() >= deadline) {
+            ESP_LOGW(TAG, "SD unmount drain timed out with %d active I/O guard(s)", active);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
 
 static void ensure_mtx(void)
 {
@@ -97,7 +140,7 @@ esp_err_t hal_sdcard_refresh_stats(void)
 /* ==================== CLEAN SDSPI + LDO4 DRIVER ==================== */
 static void sd_unmount_hw_locked(void)
 {
-    s_mounted = false;
+    sd_drain_active_io(3000);
     if (s_card) {
         esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, s_card);
         s_card = NULL;
@@ -106,6 +149,9 @@ static void sd_unmount_hw_locked(void)
         spi_bus_free(BSP_SDSPI_HOST);
         s_spi_inited = false;
     }
+    portENTER_CRITICAL(&s_io_mux);
+    s_unmounting = false;
+    portEXIT_CRITICAL(&s_io_mux);
 }
 
 static void sd_ensure_ldo_on(void)
@@ -280,7 +326,10 @@ static esp_err_t mount_internal(bool quiet_fail)
 
     if (err == ESP_OK) {
         s_mount_attempt = 0;
-        s_mounted = true;
+        portENTER_CRITICAL(&s_io_mux);
+        s_unmounting = false;
+        s_mounted    = true;
+        portEXIT_CRITICAL(&s_io_mux);
         if (!s_shutdown_reg) {
             s_shutdown_reg = true;
             esp_register_shutdown_handler(sd_shutdown_handler);
@@ -330,11 +379,17 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
                                char *out_fname, size_t fname_sz)
 {
     if (out_fname && fname_sz > 0) out_fname[0] = '\0';
-    if (!hal_sdcard_is_mounted() || !prefix || !prefix[0] || !ext || !ext[0] || !data || len == 0) {
+    if (!prefix || !prefix[0] || !ext || !ext[0] || !data || len == 0) {
+        return false;
+    }
+    if (!hal_sdcard_io_begin()) {
         return false;
     }
 
-    hal_sdcard_ensure_default_dirs();
+    /* Only ensure the DCIM target directory; never touch SSH keys during screenshot saves */
+    mkdir(G3K_DIR_CONFIG, 0775);
+    mkdir(G3K_DIR_DCIM, 0775);
+
     time_t now = 0;
     struct tm tm_now = {0};
     time(&now);
@@ -362,15 +417,20 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
             if (!f) {
                 close(fd);
                 unlink(full);
+                hal_sdcard_io_end();
                 return false;
             }
             break;
         }
         if (errno != EEXIST) {
+            hal_sdcard_io_end();
             return false;
         }
     }
-    if (!f) return false;
+    if (!f) {
+        hal_sdcard_io_end();
+        return false;
+    }
 
     bool ok = (fwrite(data, 1, len, f) == len) && (ferror(f) == 0);
     if (ok && fflush(f) != 0) ok = false;
@@ -379,12 +439,14 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
 
     if (!ok) {
         unlink(full);
+        hal_sdcard_io_end();
         return false;
     }
 
     if (out_fname && fname_sz > 0) {
         snprintf(out_fname, fname_sz, "%s", fname);
     }
+    hal_sdcard_io_end();
     return true;
 }
 
@@ -411,9 +473,7 @@ static void sdcard_monitor_task(void *arg)
                 ESP_LOGW(TAG, "SD VFS probe error (errno=%d, miss=%d/3)", perr, miss_cnt);
                 if (miss_cnt >= 3) {
                     if (xSemaphoreTakeRecursive(s_sd_mtx, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                        ESP_LOGW(TAG, "SD card offline (errno=%d), unmounting for auto-remount", perr);
-                        s_mounted = false;
-                        vTaskDelay(pdMS_TO_TICKS(100));
+                        ESP_LOGW(TAG, "SD card offline (errno=%d), draining active I/O before unmount", perr);
                         sd_unmount_hw_locked();
                         miss_cnt = 0;
                         retry_backoff_ms = 2500;

@@ -275,6 +275,27 @@ static void sd_fetch_task(void *pv)
     vTaskDeleteWithCaps(NULL);
 }
 
+static const char *reset_reason_str(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    case ESP_RST_USB:       return "USB";
+    case ESP_RST_JTAG:      return "JTAG";
+    case ESP_RST_PWR_GLITCH:return "PWR_GLITCH";
+    case ESP_RST_CPU_LOCKUP:return "CPU_LOCKUP";
+    default:                return "UNKNOWN";
+    }
+}
+
 static void handle_serial_cmd(const char *line)
 {
     while (*line == ' ' || *line == '\t') line++;
@@ -298,13 +319,15 @@ static void handle_serial_cmd(const char *line)
         g3k_state_lock();
         g3k_battery_state_t bat = g3k_state_get()->battery;
         g3k_state_unlock();
-        printf("@STAT lv=%s app=%d sram=%u psram=%u fps=%lu drop=%lu gap_ms=%lu fs=%d sig=%d jpg_us=%lu ppa_us=%lu bat=%d:%.2fV:%.0fmA:%d%%:chg%d tick=%lu\n",
+        esp_reset_reason_t rr = esp_reset_reason();
+        printf("@STAT lv=%s app=%d sram=%u psram=%u fps=%lu drop=%lu gap_ms=%lu fs=%d sig=%d jpg_us=%lu ppa_us=%lu bat=%d:%.2fV:%.0fmA:%d%%:chg%d rst=%d:%s tick=%lu\n",
                lv_ok ? "OK" : "LOCKED", (int)app,
                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                (unsigned long)vfps, (unsigned long)vdrop, (unsigned long)vgap, (int)vfs, (int)vsig,
                (unsigned long)jpg_us, (unsigned long)ppa_us,
                (int)bat.present, bat.voltage_v, bat.current_ma, bat.percent, (int)bat.charging,
+               (int)rr, reset_reason_str(rr),
                (unsigned long)lv_tick_get());
     } else if (strcasecmp(line, "hosts") == 0) {
         g3k_state_lock();

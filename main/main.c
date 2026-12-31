@@ -24,6 +24,7 @@
 #include "bsp/esp-bsp.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "esp_log.h"
 
 static const char *TAG = "gadget3000";
@@ -51,7 +52,8 @@ static void wireless_init_task(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "Starting %s %s (%s)", G3K_APP_NAME, esp_app_get_description()->version, G3K_HW_TARGET);
+    esp_reset_reason_t rr = esp_reset_reason();
+    ESP_LOGI(TAG, "Starting %s %s (%s) rst=%d", G3K_APP_NAME, esp_app_get_description()->version, G3K_HW_TARGET, (int)rr);
 
     /* 1. NVS */
     esp_err_t ret = nvs_flash_init();

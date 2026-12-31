@@ -1,5 +1,9 @@
 # Gadget3000 firmware audit
 
+## Storage audit
+
+[Storage side effects in the built-in apps](storage-side-effects.md) covers A18–A27 on `de3dc62`, with [offline reproduction checks](storage_checks.py). Start with the key generation and host record findings.
+
 ## Incident reports
 
 - [Quick delete and microSD lockup](quick-delete.md) · 2026-12-31 · High priority · Open

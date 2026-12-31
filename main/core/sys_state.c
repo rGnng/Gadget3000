@@ -126,19 +126,14 @@ esp_err_t g3k_state_init(void)
     s_state.nextcloud.status = G3K_NC_UNCONFIGURED;
     strcpy(s_state.nextcloud.last_sync_msg, "Not configured");
 
-    /* Load essential Wi-Fi credentials from NVS (works even without SD card) */
+    /* Load essential Wi-Fi credentials & hostname from NVS (works even without SD card) */
     nvs_handle_t h;
     if (nvs_open(G3K_NVS_NS_WIFI, NVS_READONLY, &h) == ESP_OK) {
         nvs_load_str(h, "ssid", s_state.wifi.ssid, sizeof(s_state.wifi.ssid), "");
         nvs_load_str(h, "pass", s_state.wifi.password, sizeof(s_state.wifi.password), "");
+        nvs_load_str(h, "host", s_state.settings.hostname, sizeof(s_state.settings.hostname), "GADGET3000");
         uint8_t en = 1;
         if (nvs_get_u8(h, "en", &en) == ESP_OK) s_state.wifi.enabled = (en != 0);
-        nvs_close(h);
-    }
-    /* Inherit Wi-Fi credentials from Tab5Launcher NVS ("tab5ui") if none saved yet */
-    if (s_state.wifi.ssid[0] == '\0' && nvs_open("tab5ui", NVS_READONLY, &h) == ESP_OK) {
-        nvs_load_str(h, "wifi_ssid", s_state.wifi.ssid, sizeof(s_state.wifi.ssid), "");
-        nvs_load_str(h, "wifi_pwd",  s_state.wifi.password, sizeof(s_state.wifi.password), "");
         nvs_close(h);
     }
     if (s_state.wifi.ssid[0] != '\0') {
@@ -198,27 +193,33 @@ static esp_err_t save_wifi_nvs_impl(void *arg)
     (void)arg;
     char ssid[sizeof(s_state.wifi.ssid)];
     char pass[sizeof(s_state.wifi.password)];
+    char host[sizeof(s_state.settings.hostname)];
     uint8_t en;
 
     g3k_state_lock();
     memcpy(ssid, s_state.wifi.ssid, sizeof(ssid));
     memcpy(pass, s_state.wifi.password, sizeof(pass));
+    memcpy(host, s_state.settings.hostname, sizeof(host));
     en = s_state.wifi.enabled ? 1 : 0;
     g3k_state_unlock();
 
-    /* Skip flash write when NVS already holds identical Wi-Fi credentials */
+    /* Skip flash write when NVS already holds identical Wi-Fi credentials & hostname */
     nvs_handle_t h;
     if (nvs_open(G3K_NVS_NS_WIFI, NVS_READONLY, &h) == ESP_OK) {
         char cur_ssid[sizeof(ssid)] = {0};
         char cur_pass[sizeof(pass)] = {0};
+        char cur_host[sizeof(host)] = {0};
         uint8_t cur_en = 2;
         size_t s_len = sizeof(cur_ssid);
         size_t p_len = sizeof(cur_pass);
+        size_t h_len = sizeof(cur_host);
         bool same = (nvs_get_str(h, "ssid", cur_ssid, &s_len) == ESP_OK) &&
                     (nvs_get_str(h, "pass", cur_pass, &p_len) == ESP_OK) &&
+                    (nvs_get_str(h, "host", cur_host, &h_len) == ESP_OK) &&
                     (nvs_get_u8(h, "en", &cur_en) == ESP_OK) &&
                     (strcmp(cur_ssid, ssid) == 0) &&
                     (strcmp(cur_pass, pass) == 0) &&
+                    (strcmp(cur_host, host) == 0) &&
                     (cur_en == en);
         nvs_close(h);
         if (same) return ESP_OK;
@@ -229,6 +230,7 @@ static esp_err_t save_wifi_nvs_impl(void *arg)
 
     nvs_set_str(h, "ssid", ssid);
     nvs_set_str(h, "pass", pass);
+    nvs_set_str(h, "host", host);
     nvs_set_u8(h, "en", en);
 
     err = nvs_commit(h);
@@ -239,6 +241,11 @@ static esp_err_t save_wifi_nvs_impl(void *arg)
 static esp_err_t save_wifi_nvs(void)
 {
     return run_nvs_on_internal_stack(save_wifi_nvs_impl, NULL);
+}
+
+esp_err_t g3k_state_sync_ota_nvs(void)
+{
+    return save_wifi_nvs();
 }
 
 static bool s_sd_loaded = false;

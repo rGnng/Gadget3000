@@ -1,7 +1,7 @@
-# Gadget3000 Partition Table (M5Stack Tab5 — 16MB Flash)
+# Gadget3000 Partition Table (M5Stack Tab5 — 16MB Flash: 1.5MB Wi-Fi OTA Stub + 14.3MB App)
 # Name,   Type, SubType, Offset,   Size, Flags
 nvs,      data, nvs,     0x9000,   0x20000,
 otadata,  data, ota,     0x29000,  0x2000,
 phy_init, data, phy,     0x2b000,  0x1000,
-factory,  app,  factory, 0x30000,  0x800000,
-storage,  data, spiffs,  0x830000, 0x100000,
+factory,  app,  factory, 0x30000,  0x180000,
+ota_0,    app,  ota_0,   0x1b0000, 0xE50000,

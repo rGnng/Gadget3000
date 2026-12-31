@@ -23,6 +23,7 @@
 #include "esp_lcd_mipi_dsi.h"
 #include "bsp/esp-bsp.h"
 #include "esp_app_desc.h"
+#include "esp_ota_ops.h"
 #include "esp_log.h"
 
 static const char *TAG = "gadget3000";
@@ -135,6 +136,9 @@ void app_main(void)
     hal_usb_init();
     hal_launcher_init();
     xTaskCreate(wireless_init_task, "g3k_net_init", 8192, NULL, 4, NULL);
+
+    /* Confirm OTA boot valid so bootloader does not roll back to factory OTA stub */
+    esp_ota_mark_app_valid_cancel_rollback();
 
     ESP_LOGI(TAG, "%s ready", G3K_APP_NAME);
 }

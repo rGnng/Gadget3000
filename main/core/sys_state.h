@@ -226,6 +226,7 @@ bool g3k_state_wifi_forget(const char *ssid);
 esp_err_t g3k_state_load_sd(void);
 bool      g3k_state_is_sd_loaded(void);
 void      g3k_state_flush_sd(void);
+esp_err_t g3k_state_sync_ota_nvs(void);
 esp_err_t g3k_state_save_settings(void);
 esp_err_t g3k_state_save_wifi(void);
 esp_err_t g3k_state_save_nextcloud(void);

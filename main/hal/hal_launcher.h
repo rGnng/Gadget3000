@@ -6,11 +6,11 @@
 extern "C" {
 #endif
 
-/* Starts a lightweight USB-CDC console listener accepting "launcher" for remote Tab5Launcher handover */
+/* Starts the lightweight USB-CDC debug/test command console */
 esp_err_t hal_launcher_init(void);
 
-/* Sets boot partition back to Tab5Launcher factory slot and restarts */
-void hal_launcher_return(void);
+/* Switches boot partition to the 1.5MB factory Wi-Fi OTA stub and restarts */
+void      hal_ota_enter_stub(void);
 
 #ifdef __cplusplus
 }

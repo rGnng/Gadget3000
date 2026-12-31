@@ -63,9 +63,18 @@ python3 tools/convert_apple_dict.py
 
 ## Build & Deploy
 
-```bash
-idf.py build
-python3 tools/deploy_tab5.py -p /dev/cu.usbmodem*
-```
+Gadget3000 uses a 16 MB Flash layout with a 1.5 MB `factory` Wi-Fi OTA recovery stub (`ota_stub/`) and a 14.3 MB `ota_0` main app partition (`partitions.csv`).
 
-`deploy_tab5.py` flashes directly via `esptool` while preserving Tab5Launcher (`--via-sd` is available as an optional fallback).
+```bash
+# Build both firmware images
+(cd ota_stub && idf.py build)
+idf.py build
+
+# Initial USB flash (bootloader + partition table + ota_stub + gadget3000)
+python3 tools/ota_flash.py --usb /dev/cu.usbmodem*
+
+# Subsequent Wi-Fi OTA updates (enter Settings -> About -> Wi-Fi OTA Update on Tab5)
+python3 tools/ota_flash.py --host <tab5-ip-or-hostname.local>
+# or via curl / Web UI at http://<tab5-ip>/
+curl -X POST --data-binary @build/gadget3000.bin http://<tab5-ip>/ota
+```

@@ -1,0 +1,387 @@
+#include "ota_ui.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bsp/esp-bsp.h"
+#include "esp_cache.h"
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_log.h"
+
+#define TAG "ota_ui"
+
+#define DISP_W 1280
+#define DISP_H 720
+#define PHYS_W 720
+#define PHYS_H 1280
+
+#define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+
+#define COL_BG      RGB565(8, 8, 8)
+#define COL_RULE    RGB565(40, 44, 52)
+#define COL_TRACK   RGB565(28, 32, 40)
+#define COL_TEXT    RGB565(236, 240, 245)
+#define COL_MUTED   RGB565(140, 148, 160)
+#define COL_DIM     RGB565(88, 96, 108)
+#define COL_ACCENT  RGB565(88, 166, 255)
+#define COL_GREEN   RGB565(63, 185, 80)
+#define COL_YELLOW  RGB565(227, 179, 65)
+#define COL_RED     RGB565(248, 81, 73)
+
+#define PAD_X       64
+#define CONTENT_W   (DISP_W - PAD_X * 2)
+#define RIGHT_X     (DISP_W - PAD_X)
+
+#define PROG_ZONE_Y 424
+#define PROG_ZONE_H 148
+#define BAR_Y       492
+#define BAR_H       10
+
+static uint16_t *s_fb    = NULL;
+static size_t    s_fb_sz = 0;
+
+/* Pure 8x8 printable ASCII bitmap font (0x20..0x7E, MSB=leftmost pixel) */
+static const uint8_t s_font8x8[95][8] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /*   */
+    {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00}, /* ! */
+    {0x66,0x66,0x24,0x00,0x00,0x00,0x00,0x00}, /* " */
+    {0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00}, /* # */
+    {0x18,0x7E,0xC0,0x7C,0x06,0xFC,0x18,0x00}, /* $ */
+    {0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00}, /* % */
+    {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00}, /* & */
+    {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00}, /* ' */
+    {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00}, /* ( */
+    {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00}, /* ) */
+    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00}, /* * */
+    {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00}, /* + */
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30}, /* , */
+    {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00}, /* - */
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00}, /* . */
+    {0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00}, /* / */
+    {0x7C,0xC6,0xCE,0xDE,0xF6,0xE6,0x7C,0x00}, /* 0 */
+    {0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00}, /* 1 */
+    {0x7C,0xC6,0x06,0x1C,0x30,0x60,0xFE,0x00}, /* 2 */
+    {0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00}, /* 3 */
+    {0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00}, /* 4 */
+    {0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00}, /* 5 */
+    {0x38,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00}, /* 6 */
+    {0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00}, /* 7 */
+    {0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00}, /* 8 */
+    {0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00}, /* 9 */
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00}, /* : */
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30}, /* ; */
+    {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00}, /* < */
+    {0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00}, /* = */
+    {0x30,0x18,0x0C,0x06,0x0C,0x18,0x30,0x00}, /* > */
+    {0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00}, /* ? */
+    {0x7C,0xC6,0xDE,0xDE,0xDE,0xC0,0x78,0x00}, /* @ */
+    {0x38,0x6C,0xC6,0xFE,0xC6,0xC6,0xC6,0x00}, /* A */
+    {0xFC,0x66,0x66,0x7C,0x66,0x66,0xFC,0x00}, /* B */
+    {0x3C,0x66,0xC0,0xC0,0xC0,0x66,0x3C,0x00}, /* C */
+    {0xF8,0x6C,0x66,0x66,0x66,0x6C,0xF8,0x00}, /* D */
+    {0xFE,0x62,0x68,0x78,0x68,0x62,0xFE,0x00}, /* E */
+    {0xFE,0x62,0x68,0x78,0x68,0x60,0xF0,0x00}, /* F */
+    {0x3C,0x66,0xC0,0xC0,0xCE,0x66,0x3E,0x00}, /* G */
+    {0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00}, /* H */
+    {0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, /* I */
+    {0x1E,0x0C,0x0C,0x0C,0xCC,0xCC,0x78,0x00}, /* J */
+    {0xE6,0x66,0x6C,0x78,0x6C,0x66,0xE6,0x00}, /* K */
+    {0xF0,0x60,0x60,0x60,0x62,0x66,0xFE,0x00}, /* L */
+    {0xC6,0xEE,0xFE,0xFE,0xD6,0xC6,0xC6,0x00}, /* M */
+    {0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00}, /* N */
+    {0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00}, /* O */
+    {0xFC,0x66,0x66,0x7C,0x60,0x60,0xF0,0x00}, /* P */
+    {0x7C,0xC6,0xC6,0xC6,0xD6,0x7C,0x0E,0x00}, /* Q */
+    {0xFC,0x66,0x66,0x7C,0x6C,0x66,0xE6,0x00}, /* R */
+    {0x7C,0xC6,0x60,0x38,0x0C,0xC6,0x7C,0x00}, /* S */
+    {0x7E,0x5A,0x18,0x18,0x18,0x18,0x3C,0x00}, /* T */
+    {0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00}, /* U */
+    {0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x10,0x00}, /* V */
+    {0xC6,0xC6,0xD6,0xFE,0xFE,0xEE,0xC6,0x00}, /* W */
+    {0xC6,0x6C,0x38,0x38,0x6C,0xC6,0xC6,0x00}, /* X */
+    {0x66,0x66,0x66,0x3C,0x18,0x18,0x3C,0x00}, /* Y */
+    {0xFE,0xC6,0x8C,0x18,0x32,0x66,0xFE,0x00}, /* Z */
+    {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00}, /* [ */
+    {0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00}, /* \ */
+    {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00}, /* ] */
+    {0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00}, /* ^ */
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF}, /* _ */
+    {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00}, /* ` */
+    {0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00}, /* a */
+    {0xE0,0x60,0x7C,0x66,0x66,0x66,0xDC,0x00}, /* b */
+    {0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00}, /* c */
+    {0x1C,0x0C,0x7C,0xCC,0xCC,0xCC,0x76,0x00}, /* d */
+    {0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00}, /* e */
+    {0x38,0x6C,0x60,0xF8,0x60,0x60,0xF0,0x00}, /* f */
+    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x78}, /* g */
+    {0xE0,0x60,0x6C,0x76,0x66,0x66,0xE6,0x00}, /* h */
+    {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00}, /* i */
+    {0x06,0x00,0x0E,0x06,0x06,0x66,0x66,0x3C}, /* j */
+    {0xE0,0x60,0x66,0x6C,0x78,0x6C,0xE6,0x00}, /* k */
+    {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, /* l */
+    {0x00,0x00,0xEC,0xFE,0xD6,0xD6,0xC6,0x00}, /* m */
+    {0x00,0x00,0xDC,0x66,0x66,0x66,0x66,0x00}, /* n */
+    {0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00}, /* o */
+    {0x00,0x00,0xDC,0x66,0x66,0x7C,0x60,0xF0}, /* p */
+    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x1E}, /* q */
+    {0x00,0x00,0xDC,0x76,0x60,0x60,0xF0,0x00}, /* r */
+    {0x00,0x00,0x7C,0xC0,0x7C,0x06,0xFC,0x00}, /* s */
+    {0x30,0x30,0xFC,0x30,0x30,0x36,0x1C,0x00}, /* t */
+    {0x00,0x00,0xCC,0xCC,0xCC,0xCC,0x76,0x00}, /* u */
+    {0x00,0x00,0xC6,0xC6,0xC6,0x6C,0x38,0x00}, /* v */
+    {0x00,0x00,0xC6,0xD6,0xD6,0xFE,0x6C,0x00}, /* w */
+    {0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00}, /* x */
+    {0x00,0x00,0xC6,0xC6,0xC6,0x7E,0x06,0x7C}, /* y */
+    {0x00,0x00,0xFE,0x0C,0x38,0x60,0xFE,0x00}, /* z */
+    {0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00}, /* { */
+    {0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00}, /* | */
+    {0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00}, /* } */
+    {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00}, /* ~ */
+};
+
+static inline void put_px(int x, int y, uint16_t col)
+{
+    if ((unsigned)x >= DISP_W || (unsigned)y >= DISP_H) return;
+    int px = y;
+    int py = (PHYS_H - 1) - x;
+    s_fb[py * PHYS_W + px] = col;
+}
+
+static void fill_rect(int x, int y, int w, int h, uint16_t col)
+{
+    if (!s_fb || w <= 0 || h <= 0) return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = (x + w > DISP_W) ? DISP_W : (x + w);
+    int y1 = (y + h > DISP_H) ? DISP_H : (y + h);
+    for (int lx = x0; lx < x1; lx++) {
+        uint16_t *row = &s_fb[((PHYS_H - 1) - lx) * PHYS_W];
+        for (int ly = y0; ly < y1; ly++) {
+            row[ly] = col;
+        }
+    }
+}
+
+static int draw_text(int x, int y, int scale, uint16_t col, const char *s)
+{
+    if (!s_fb || !s || scale < 1) return x;
+    int cx = x;
+    while (*s) {
+        if (cx + 8 * scale > RIGHT_X) break;
+        unsigned char c = (unsigned char)*s++;
+        if (c >= 0x20 && c <= 0x7E) {
+            const uint8_t *g = s_font8x8[c - 0x20];
+            for (int row = 0; row < 8; row++) {
+                uint8_t bits = g[row];
+                if (!bits) continue;
+                for (int col_i = 0; col_i < 8; col_i++) {
+                    if (bits & (0x80 >> col_i)) {
+                        int px0 = cx + col_i * scale;
+                        int py0 = y + row * scale;
+                        for (int dy = 0; dy < scale; dy++) {
+                            for (int dx = 0; dx < scale; dx++) {
+                                put_px(px0 + dx, py0 + dy, col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 8 * scale;
+    }
+    return cx;
+}
+
+static void draw_text_right(int right_x, int y, int scale, uint16_t col, const char *s)
+{
+    if (!s) return;
+    int w = (int)strlen(s) * 8 * scale;
+    draw_text(right_x - w, y, scale, col, s);
+}
+
+static void fmt_mb2(char *buf, size_t sz, uint32_t bytes)
+{
+    uint64_t c = ((uint64_t)bytes * 100ULL + (1024ULL * 512ULL)) / (1024ULL * 1024ULL);
+    snprintf(buf, sz, "%lu.%02lu", (unsigned long)(c / 100ULL), (unsigned long)(c % 100ULL));
+}
+
+static void fmt_mb1(char *buf, size_t sz, uint32_t bytes)
+{
+    uint64_t c = ((uint64_t)bytes * 10ULL + (1024ULL * 512ULL)) / (1024ULL * 1024ULL);
+    snprintf(buf, sz, "%lu.%lu", (unsigned long)(c / 10ULL), (unsigned long)(c % 10ULL));
+}
+
+static void render_progress_zone(const ota_ui_info_t *info)
+{
+    fill_rect(PAD_X, PROG_ZONE_Y, CONTENT_W, PROG_ZONE_H, COL_BG);
+
+    uint16_t scol = (info->state == OTA_UI_ERROR) ? COL_RED :
+                    (info->state == OTA_UI_DONE)  ? COL_GREEN : COL_TEXT;
+    const char *msg = info->status_msg[0] ? info->status_msg : "Ready";
+    draw_text(PAD_X, 444, 3, scol, msg);
+
+    int pct = 0;
+    bool show_pct = false;
+    if (info->state == OTA_UI_FLASHING || info->state == OTA_UI_DONE) {
+        if (info->total_bytes > 0) {
+            uint64_t p = ((uint64_t)info->written_bytes * 100ULL) / info->total_bytes;
+            pct = (p > 100) ? 100 : (int)p;
+            show_pct = true;
+        } else if (info->state == OTA_UI_DONE) {
+            pct = 100;
+            show_pct = true;
+        }
+    }
+
+    if (show_pct) {
+        char pct_s[16];
+        snprintf(pct_s, sizeof(pct_s), "%d%%", pct);
+        draw_text_right(RIGHT_X, 438, 4,
+                        (info->state == OTA_UI_DONE) ? COL_GREEN : COL_TEXT, pct_s);
+    }
+
+    /* Frameless 10px progress bar (zero border) */
+    fill_rect(PAD_X, BAR_Y, CONTENT_W, BAR_H, COL_TRACK);
+    if (pct > 0) {
+        int fw = (CONTENT_W * pct) / 100;
+        if (fw > CONTENT_W) fw = CONTENT_W;
+        fill_rect(PAD_X, BAR_Y, fw, BAR_H,
+                  (info->state == OTA_UI_DONE) ? COL_GREEN : COL_ACCENT);
+    }
+
+    if (info->written_bytes > 0 || info->total_bytes > 0) {
+        char line[96], wmb[16], tmb[16];
+        fmt_mb2(wmb, sizeof(wmb), info->written_bytes);
+        if (info->total_bytes > 0) {
+            fmt_mb2(tmb, sizeof(tmb), info->total_bytes);
+            snprintf(line, sizeof(line), "%s / %s MB  |  %lu KB/s",
+                     wmb, tmb, (unsigned long)info->speed_kbps);
+        } else {
+            snprintf(line, sizeof(line), "%s MB  |  %lu KB/s",
+                     wmb, (unsigned long)info->speed_kbps);
+        }
+        draw_text(PAD_X, 524, 2, COL_MUTED, line);
+    } else if (info->state == OTA_UI_READY) {
+        draw_text(PAD_X, 524, 2, COL_DIM, "Waiting for firmware image");
+    } else if (info->state == OTA_UI_CONNECTING) {
+        draw_text(PAD_X, 524, 2, COL_DIM, "Joining wireless network");
+    }
+
+    if (info->state == OTA_UI_FLASHING) {
+        draw_text_right(RIGHT_X, 524, 2, COL_YELLOW, "Do not power off");
+    } else if (info->state == OTA_UI_DONE) {
+        draw_text_right(RIGHT_X, 524, 2, COL_GREEN, "Rebooting");
+    }
+}
+
+void ota_ui_init(void)
+{
+    bsp_lcd_handles_t handles = {0};
+    bsp_display_config_t cfg = {
+        .dsi_bus = {
+            .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,
+            .lane_bit_rate_mbps = BSP_LCD_MIPI_DSI_LANE_BITRATE_MBPS,
+        },
+    };
+    esp_err_t err = bsp_display_new_with_handles(&cfg, &handles);
+    if (err != ESP_OK || !handles.panel) {
+        ESP_LOGE(TAG, "bsp_display_new_with_handles failed: %s", esp_err_to_name(err));
+        return;
+    }
+    void *fb = NULL;
+    if (esp_lcd_dpi_panel_get_frame_buffer(handles.panel, 1, &fb) != ESP_OK || !fb) {
+        ESP_LOGE(TAG, "esp_lcd_dpi_panel_get_frame_buffer failed");
+        return;
+    }
+    s_fb    = (uint16_t *)fb;
+    s_fb_sz = (size_t)PHYS_W * PHYS_H * sizeof(uint16_t);
+
+    fill_rect(0, 0, DISP_W, DISP_H, COL_BG);
+    esp_cache_msync(s_fb, s_fb_sz, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+
+    esp_lcd_panel_disp_on_off(handles.panel, true);
+    bsp_display_backlight_on();
+    bsp_display_brightness_set(75);
+    ESP_LOGI(TAG, "Recovery UI ready (%dx%d)", DISP_W, DISP_H);
+}
+
+void ota_ui_draw(const ota_ui_info_t *info)
+{
+    if (!s_fb || !info) return;
+
+    fill_rect(0, 0, DISP_W, DISP_H, COL_BG);
+
+    /* ---- 1. Frameless Header ---- */
+    const char *host = info->hostname[0] ? info->hostname : "GADGET3000";
+    draw_text(PAD_X, 42, 3, COL_TEXT, "RECOVERY");
+
+    fill_rect(PAD_X, 92, CONTENT_W, 1, COL_RULE);
+
+    /* ---- 2. Wi-Fi & Target Strip ---- */
+    uint16_t wdot = info->ip[0] ? COL_GREEN : (info->ssid[0] ? COL_YELLOW : COL_RED);
+    draw_text(PAD_X, 138, 2, COL_DIM, "WIFI");
+    fill_rect(PAD_X + 84, 141, 10, 10, wdot);
+    int sx = draw_text(PAD_X + 108, 134, 3, COL_TEXT,
+                       info->ssid[0] ? info->ssid : "(none)");
+    if (info->ip[0] && info->rssi < 0) {
+        char rs[24];
+        snprintf(rs, sizeof(rs), "%d dBm", (int)info->rssi);
+        draw_text(sx + 20, 138, 2, COL_MUTED, rs);
+    }
+
+    char tgt[48];
+    if (info->ota0_max_bytes > 0) {
+        char pmb[16];
+        fmt_mb1(pmb, sizeof(pmb), info->ota0_max_bytes);
+        snprintf(tgt, sizeof(tgt), "TARGET  ota_0 (%s MB)", pmb);
+    } else {
+        snprintf(tgt, sizeof(tgt), "TARGET  ota_0");
+    }
+    draw_text_right(RIGHT_X, 138, 2, COL_MUTED, tgt);
+
+    /* ---- 3. Address Hero ---- */
+    draw_text(PAD_X, 232, 2, COL_DIM, "ADDRESS");
+    if (info->ip[0]) {
+        char url[64];
+        snprintf(url, sizeof(url), "http://%s/", info->ip);
+        uint16_t ucol = (info->state == OTA_UI_READY) ? COL_ACCENT : COL_TEXT;
+        draw_text(PAD_X, 268, 5, ucol, url);
+
+        char host_l[32];
+        snprintf(host_l, sizeof(host_l), "%s", host);
+        for (size_t i = 0; host_l[i]; i++) {
+            host_l[i] = (char)tolower((unsigned char)host_l[i]);
+        }
+        char mdns_s[64];
+        snprintf(mdns_s, sizeof(mdns_s), "http://%s.local/", host_l);
+        draw_text(PAD_X, 336, 2, COL_MUTED, mdns_s);
+    } else if (info->ssid[0]) {
+        draw_text(PAD_X, 276, 4, COL_YELLOW, "Connecting...");
+    } else {
+        draw_text(PAD_X, 276, 4, COL_YELLOW, "No Wi-Fi");
+        draw_text(PAD_X, 332, 2, COL_MUTED, "USB-CDC: wifi <ssid> <password>");
+    }
+
+    /* ---- 4. Progress & Status Zone ---- */
+    render_progress_zone(info);
+
+    /* ---- 5. Quiet Footer (no bottom divider) ---- */
+    char cur[112];
+    snprintf(cur, sizeof(cur), "CURRENT  %s",
+             info->ota0_info[0] ? info->ota0_info : "empty");
+    draw_text(PAD_X, 652, 2, COL_DIM, cur);
+    if (info->state != OTA_UI_FLASHING && info->state != OTA_UI_DONE) {
+        draw_text_right(RIGHT_X, 652, 2, COL_MUTED, "ESC to quit");
+    }
+
+    esp_cache_msync(s_fb, s_fb_sz, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+}
+
+void ota_ui_draw_progress(const ota_ui_info_t *info)
+{
+    if (!s_fb || !info) return;
+    render_progress_zone(info);
+    esp_cache_msync(s_fb, s_fb_sz, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+}

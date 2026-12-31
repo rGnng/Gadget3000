@@ -957,7 +957,7 @@ static void activate_item(int idx)
         break;
     }
     case SET_TAB_ABOUT:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); hal_launcher_return(); }
+        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); ui_shell_toast("Entering Recovery..."); hal_ota_enter_stub(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); esp_restart(); }
         break;
     default:
@@ -1457,8 +1457,8 @@ static void render_panel(void)
                  (unsigned long long)((secs / 60) % 60),
                  (unsigned long long)(secs % 60));
 
-        make_opt_row(s_body, "Go to Tab5Launcher", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Reboot",       "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_opt_row(s_body, "Recovery", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_opt_row(s_body, "Reboot",   "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_info_row(s_body, "Version", esp_app_get_description()->version, G3K_COL_TEXT_MUTED, NULL);
         make_info_row(s_body, "SD Card", sd_str, G3K_COL_TEXT_MUTED, &s_live_sd_lbl);
         make_info_row(s_body, "Memory",  mem, G3K_COL_TEXT_MUTED, &s_live_mem_lbl);

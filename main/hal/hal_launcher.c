@@ -28,35 +28,36 @@
 #include <dirent.h>
 #include <unistd.h>
 
-static const char *TAG = "hal_launcher";
+static const char *TAG = "hal_ota";
 
-static void launcher_return_task(void *arg)
+static void ota_stub_switch_task(void *arg)
 {
     (void)arg;
     const esp_partition_t *factory = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
     if (factory) {
-        ESP_LOGI(TAG, "Returning to Tab5Launcher (%s @ 0x%06lx)",
+        ESP_LOGI(TAG, "Switching boot partition to Wi-Fi OTA stub (%s @ 0x%06lx)",
                  factory->label, (unsigned long)factory->address);
         esp_err_t err = esp_ota_set_boot_partition(factory);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
         }
     } else {
-        ESP_LOGW(TAG, "Factory partition not found; restarting");
+        ESP_LOGW(TAG, "Factory OTA stub partition not found");
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
 }
 
-void hal_launcher_return(void)
+void hal_ota_enter_stub(void)
 {
-    /* Must run SPI flash write (esp_ota_set_boot_partition) on an internal-SRAM stack:
-     * LVGL task runs on a PSRAM stack and triggers cache_utils assert if it writes flash directly. */
-    BaseType_t ok = xTaskCreateWithCaps(launcher_return_task, "g3k_ret_lch", 4096, NULL, 10, NULL,
+    g3k_state_flush_sd();
+    g3k_state_sync_ota_nvs();
+    /* Flash write (otadata) must run on an internal-SRAM stack (LVGL uses PSRAM stack) */
+    BaseType_t ok = xTaskCreateWithCaps(ota_stub_switch_task, "g3k_ota_sw", 4096, NULL, 10, NULL,
                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
-        ESP_LOGE(TAG, "Failed to spawn internal-SRAM task for launcher return");
+        ESP_LOGE(TAG, "Failed to spawn internal-SRAM task for OTA stub switch");
     }
 }
 
@@ -281,7 +282,7 @@ static void handle_serial_cmd(const char *line)
     if (strcasecmp(line, "ping") == 0) {
         printf("@PONG tick=%lu\n", (unsigned long)lv_tick_get());
     } else if (strcasecmp(line, "help") == 0) {
-        printf("@HELP ping|stat|streams|stream <idx>|app <0..7>|key <name>|type <txt>|reboot|launcher\n");
+        printf("@HELP ping|stat|streams|stream <idx>|app <0..7>|key <name>|type <txt>|ota|reboot\n");
     } else if (strcasecmp(line, "stat") == 0) {
         bool lv_ok = bsp_display_lock(400);
         g3k_app_id_t app = ui_shell_current_app();
@@ -530,16 +531,16 @@ static void handle_serial_cmd(const char *line)
         else if (strcasecmp(m, "sleep") == 0) { hal_power_set_state(HAL_PWR_SLEEP);  printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
         else if (strcasecmp(m, "wake") == 0)  { hal_power_note_activity();           printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
         else                                  { printf("@ERR pwr\n"); }
+    } else if (strcasecmp(line, "ota") == 0) {
+        printf("@OK entering Wi-Fi OTA stub\n");
+        fflush(stdout);
+        hal_ota_enter_stub();
     } else if (strcasecmp(line, "reboot") == 0) {
         printf("@OK rebooting\n");
         fflush(stdout);
+        g3k_state_flush_sd();
         vTaskDelay(pdMS_TO_TICKS(50));
         esp_restart();
-    } else if (strcasecmp(line, "launcher") == 0 ||
-               strcasecmp(line, "reboot launcher") == 0) {
-        printf("OK returning to Tab5Launcher\n");
-        fflush(stdout);
-        hal_launcher_return();
     } else {
         printf("@ERR unknown=%s\n", line);
     }

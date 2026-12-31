@@ -1,5 +1,11 @@
 # Gadget3000 firmware audit
 
+## Incident reports
+
+- [Quick delete and microSD lockup](quick-delete.md) · 2026-12-31 · High priority · Open
+
+## Firmware review of 2026-12-30
+
 Reviewed [880d4e5](https://github.com/rGnng/Gadget3000/commit/880d4e5781155e1ca325b85b687bb4fd93d4077d) on 2026-12-30. The [previous report](https://github.com/rGnng/Gadget3000/blob/034f4e00f1b278610d8efbc72663c23bc797846c/audit/README.md) covered 12 findings. The original A2–A11 regression cases now pass. **Seven findings remain open** including A1 and A12 from that report and five additional cases from this review.
 
 Start with **A13, A14 and A1**. Each can affect data the user intended to keep. The [offline checks](reproduce.py) reproduce all seven findings.

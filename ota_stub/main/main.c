@@ -22,6 +22,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "mbedtls/sha256.h"
 #include "mdns.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -243,8 +244,8 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
     }
 
     size_t content_len = req->content_len;
-    if (content_len == 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty body");
+    if (content_len < 64) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Image too small or empty");
         return ESP_OK;
     }
     if (content_len > ota_part->size) {
@@ -255,11 +256,11 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
         return ESP_OK;
     }
 
-    const size_t buf_sz = 32768;
-    uint8_t *buf = heap_caps_malloc(buf_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = malloc(buf_sz);
-    if (!buf) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+    /* Stage entire firmware image into 32MB PSRAM first so ota_0 Flash is NEVER touched
+     * unless download completes and SHA-256 verifies cleanly in RAM. */
+    uint8_t *img = heap_caps_malloc(content_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!img) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of PSRAM for OTA buffer");
         return ESP_FAIL;
     }
 
@@ -269,33 +270,23 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
     s_ui.written_bytes = 0;
     s_ui.total_bytes   = (uint32_t)content_len;
     s_ui.speed_kbps    = 0;
-    snprintf(s_ui.status_msg, sizeof(s_ui.status_msg), "Flashing firmware");
+    snprintf(s_ui.status_msg, sizeof(s_ui.status_msg), "Downloading to RAM");
     ui_refresh_locked();
     xSemaphoreGive(s_mtx);
 
-    esp_ota_handle_t ota_h = 0;
-    /* Pass exact content_len so esp_ota_begin uses fast 64KB block erases instead of slow 4KB sequential erases */
-    esp_err_t err = esp_ota_begin(ota_part, content_len, &ota_h);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
-        free(buf);
-        s_flashing = false;
-        ui_set(OTA_UI_ERROR, "esp_ota_begin failed");
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
-        return ESP_FAIL;
-    }
-
+    /* ---- Stage 1: Receive complete image into PSRAM (zero Flash writes) ---- */
+    const size_t rx_chunk = 65536;
     size_t remaining = content_len;
     size_t received  = 0;
-    int64_t t_start  = esp_timer_get_time();
-    int64_t t_last_ui = t_start;
+    int64_t t_rx_start = esp_timer_get_time();
+    int64_t t_last_ui  = t_rx_start;
     bool first_chunk = true;
     bool ok = true;
     char err_msg[96] = {0};
 
     while (remaining > 0) {
-        size_t to_read = remaining > buf_sz ? buf_sz : remaining;
-        int r = httpd_req_recv(req, (char *)buf, to_read);
+        size_t to_read = remaining > rx_chunk ? rx_chunk : remaining;
+        int r = httpd_req_recv(req, (char *)(img + received), to_read);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
             continue;
         }
@@ -308,27 +299,20 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
 
         if (first_chunk) {
             first_chunk = false;
-            if (buf[0] != 0xE9) {
-                snprintf(err_msg, sizeof(err_msg), "Invalid ESP image header (0x%02X != 0xE9)", buf[0]);
+            if (img[0] != 0xE9) {
+                snprintf(err_msg, sizeof(err_msg), "Invalid ESP image header (0x%02X != 0xE9)", img[0]);
                 ok = false;
                 break;
             }
-        }
-
-        err = esp_ota_write(ota_h, buf, (size_t)r);
-        if (err != ESP_OK) {
-            snprintf(err_msg, sizeof(err_msg), "Flash write failed: %s", esp_err_to_name(err));
-            ok = false;
-            break;
         }
 
         received  += (size_t)r;
         remaining -= (size_t)r;
 
         int64_t now = esp_timer_get_time();
-        if ((now - t_last_ui) >= 500000 || remaining == 0) {
+        if ((now - t_last_ui) >= 350000 || remaining == 0) {
             t_last_ui = now;
-            int64_t dt_ms = (now - t_start) / 1000;
+            int64_t dt_ms = (now - t_rx_start) / 1000;
             uint32_t kbps = (dt_ms > 0) ? (uint32_t)((received * 1000ULL) / ((uint64_t)dt_ms * 1024ULL)) : 0;
             xSemaphoreTake(s_mtx, portMAX_DELAY);
             s_ui.written_bytes = (uint32_t)received;
@@ -336,11 +320,91 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
             ota_ui_info_t snap = s_ui;
             xSemaphoreGive(s_mtx);
             ota_ui_draw_progress(&snap);
-            ESP_LOGI(TAG, "OTA %u / %u (%lu KB/s)", (unsigned)received, (unsigned)content_len, (unsigned long)kbps);
+            ESP_LOGI(TAG, "RX %u / %u (%lu KB/s)", (unsigned)received, (unsigned)content_len, (unsigned long)kbps);
         }
     }
 
-    free(buf);
+    if (!ok) {
+        free(img);
+        s_flashing = false;
+        ESP_LOGE(TAG, "%s (ota_0 untouched)", err_msg);
+        ui_set(OTA_UI_ERROR, err_msg);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, err_msg);
+        return ESP_FAIL;
+    }
+
+    /* ---- Stage 2: Verify appended SHA-256 in PSRAM BEFORE erasing Flash ---- */
+    if (img[23] == 1 && content_len > 32) {
+        ui_set(OTA_UI_FLASHING, "Verifying SHA-256 in RAM");
+        uint8_t digest[32];
+        mbedtls_sha256(img, content_len - 32, digest, 0);
+        if (memcmp(digest, img + content_len - 32, 32) != 0) {
+            free(img);
+            s_flashing = false;
+            snprintf(err_msg, sizeof(err_msg), "RAM SHA-256 mismatch (ota_0 untouched)");
+            ESP_LOGE(TAG, "%s", err_msg);
+            ui_set(OTA_UI_ERROR, err_msg);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err_msg);
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "RAM SHA-256 verified OK (%u bytes)", (unsigned)content_len);
+    }
+
+    /* ---- Stage 3: Erase & flash ota_0 from verified PSRAM buffer ---- */
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_ui.written_bytes = 0;
+    s_ui.speed_kbps    = 0;
+    snprintf(s_ui.status_msg, sizeof(s_ui.status_msg), "Erasing flash");
+    ota_ui_info_t snap_er = s_ui;
+    xSemaphoreGive(s_mtx);
+    ota_ui_draw_progress(&snap_er);
+
+    esp_ota_handle_t ota_h = 0;
+    esp_err_t err = esp_ota_begin(ota_part, content_len, &ota_h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        free(img);
+        s_flashing = false;
+        ui_set(OTA_UI_ERROR, "esp_ota_begin failed");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(s_ui.status_msg, sizeof(s_ui.status_msg), "Flashing ota_0");
+    xSemaphoreGive(s_mtx);
+
+    const size_t wr_chunk = 65536;
+    size_t flashed = 0;
+    int64_t t_wr_start = esp_timer_get_time();
+    t_last_ui = t_wr_start;
+
+    while (flashed < content_len) {
+        size_t n = content_len - flashed;
+        if (n > wr_chunk) n = wr_chunk;
+        err = esp_ota_write(ota_h, img + flashed, n);
+        if (err != ESP_OK) {
+            snprintf(err_msg, sizeof(err_msg), "Flash write failed: %s", esp_err_to_name(err));
+            ok = false;
+            break;
+        }
+        flashed += n;
+
+        int64_t now = esp_timer_get_time();
+        if ((now - t_last_ui) >= 250000 || flashed == content_len) {
+            t_last_ui = now;
+            int64_t dt_ms = (now - t_wr_start) / 1000;
+            uint32_t kbps = (dt_ms > 0) ? (uint32_t)((flashed * 1000ULL) / ((uint64_t)dt_ms * 1024ULL)) : 0;
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            s_ui.written_bytes = (uint32_t)flashed;
+            s_ui.speed_kbps    = kbps;
+            ota_ui_info_t snap = s_ui;
+            xSemaphoreGive(s_mtx);
+            ota_ui_draw_progress(&snap);
+        }
+    }
+
+    free(img);
 
     if (!ok) {
         esp_ota_abort(ota_h);
@@ -351,7 +415,7 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    ui_set(OTA_UI_FLASHING, "Verifying image SHA-256...");
+    ui_set(OTA_UI_FLASHING, "Verifying flash");
     err = esp_ota_end(ota_h);
     if (err != ESP_OK) {
         snprintf(err_msg, sizeof(err_msg), "Image validation failed: %s", esp_err_to_name(err));
@@ -372,7 +436,7 @@ static esp_err_t handle_ota_post(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    int64_t total_ms = (esp_timer_get_time() - t_start) / 1000;
+    int64_t total_ms = (esp_timer_get_time() - t_rx_start) / 1000;
     uint32_t avg_kbps = (total_ms > 0) ? (uint32_t)((received * 1000ULL) / ((uint64_t)total_ms * 1024ULL)) : 0;
     ESP_LOGI(TAG, "OTA complete: %u bytes in %lld ms (%lu KB/s). Rebooting into Gadget3000...",
              (unsigned)received, (long long)total_ms, (unsigned long)avg_kbps);

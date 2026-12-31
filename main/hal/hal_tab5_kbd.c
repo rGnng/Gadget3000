@@ -271,6 +271,12 @@ static void handle_matrix_event(uint8_t raw_ev)
     int64_t now = esp_timer_get_time();
     bool raw_active = hal_input_is_raw_kbd_active();
 
+    /* Any key press (including Ctrl/Alt/Sym/Aa) wakes from sleep/dim and resets idle timer.
+     * If waking from SLEEP, swallow this press (and its matching release won't latch). */
+    if (pressed && hal_power_wake_if_asleep()) {
+        return;
+    }
+
     /* 1. Special modifier keys (strict single-latch: tapping another modifier replaces current latch) */
     if (row == 3 && col == 0) { /* SYM (Orange LED) */
         stop_repeat();
@@ -278,8 +284,9 @@ static void handle_matrix_event(uint8_t raw_ev)
             s_sym_held       = true;
             s_sym_used_chord = false;
         } else {
+            bool was_held = s_sym_held;
             s_sym_held = false;
-            if (!raw_active && !s_sym_used_chord) {
+            if (was_held && !raw_active && !s_sym_used_chord) {
                 s_latch          = (s_latch == LATCH_SYM) ? LATCH_NONE : LATCH_SYM;
                 s_aa_last_tap_us = 0;
             }
@@ -293,8 +300,9 @@ static void handle_matrix_event(uint8_t raw_ev)
             s_aa_used_chord = false;
             s_aa_press_us   = now;
         } else {
+            bool was_held = s_aa_held;
             s_aa_held = false;
-            if (!raw_active && !s_aa_used_chord) {
+            if (was_held && !raw_active && !s_aa_used_chord) {
                 if (s_latch == LATCH_AA_ONCE) {
                     if (s_aa_last_tap_us > 0 && (s_aa_press_us - s_aa_last_tap_us) <= KBD_AA_DBL_GAP_US) {
                         s_latch = LATCH_AA_LOCK; /* Double-tap -> Caps Lock */
@@ -322,8 +330,9 @@ static void handle_matrix_event(uint8_t raw_ev)
             s_ctrl_held       = true;
             s_ctrl_used_chord = false;
         } else {
+            bool was_held = s_ctrl_held;
             s_ctrl_held = false;
-            if (!raw_active && !s_ctrl_used_chord) {
+            if (was_held && !raw_active && !s_ctrl_used_chord) {
                 s_latch          = (s_latch == LATCH_CTRL) ? LATCH_NONE : LATCH_CTRL;
                 s_aa_last_tap_us = 0;
             }
@@ -339,8 +348,9 @@ static void handle_matrix_event(uint8_t raw_ev)
             s_alt_held       = true;
             s_alt_used_chord = false;
         } else {
+            bool was_held = s_alt_held;
             s_alt_held = false;
-            if (!raw_active && !s_alt_used_chord) {
+            if (was_held && !raw_active && !s_alt_used_chord) {
                 s_latch          = (s_latch == LATCH_ALT) ? LATCH_NONE : LATCH_ALT;
                 s_aa_last_tap_us = 0;
             }

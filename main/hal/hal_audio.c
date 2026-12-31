@@ -95,76 +95,76 @@ static int map_pcm_scale(int pct)
     return 48 + (pct * 208) / 100;
 }
 
+/* Helper: write one flat-top Nokia-style piezo "du" tone segment (smooth cosine attack/release) */
+static void write_nokia_tone(int16_t *dst, uint32_t offset, uint32_t len, float freq_hz, float amp)
+{
+    const float two_pi = 6.28318530718f;
+    const float pi     = 3.14159265359f;
+    uint32_t atk = (AUDIO_SR * 25) / 10000; /* 2.5 ms cosine attack (zero click) */
+    uint32_t rel = (AUDIO_SR * 40) / 10000; /* 4.0 ms cosine release (zero pop) */
+    if (atk + rel > len) {
+        atk = len / 3;
+        rel = len / 3;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        float t = (float)i / AUDIO_SR;
+        float env = 1.0f;
+        if (i < atk) {
+            env = 0.5f * (1.0f - cosf(pi * (float)i / (float)atk));
+        } else if (i >= len - rel) {
+            env = 0.5f * (1.0f - cosf(pi * (float)(len - 1 - i) / (float)rel));
+        }
+        /* Fundamental + subtle 3rd harmonic for classic rounded Nokia piezo warmth */
+        float wt = two_pi * freq_hz * t;
+        float s  = 0.88f * sinf(wt) + 0.12f * sinf(3.0f * wt);
+        dst[offset + i] = (int16_t)(s * env * amp);
+    }
+}
+
 static void synth_all_clips(void)
 {
     const float two_pi = 6.28318530718f;
 
-    /* 1. HAL_SFX_NAV: 12 ms crisp mechanical wood/glass tick */
+    /* 1. HAL_SFX_NAV: 38 ms classic Nokia keypad "du" (1120 Hz flat-top piezo beep) */
     {
-        uint32_t n = (AUDIO_SR * 12) / 1000;
-        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint32_t n = (AUDIO_SR * 38) / 1000;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (b) {
-            for (uint32_t i = 0; i < n; i++) {
-                float t = (float)i / AUDIO_SR;
-                float env = expf(-t * 420.0f);
-                if (i < 24) env *= (float)i / 24.0f;
-                float s = 0.65f * sinf(two_pi * 1450.0f * t) + 0.35f * sinf(two_pi * 2900.0f * t);
-                b[i] = (int16_t)(s * env * 13500.0f);
-            }
+            write_nokia_tone(b, 0, n, 1120.0f, 12500.0f);
             s_clips[HAL_SFX_NAV] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
 
-    /* 2. HAL_SFX_CONFIRM: 34 ms crisp ascending two-tone chime */
+    /* 2. HAL_SFX_CONFIRM: classic Nokia crisp ascending two-tone "du-di" (1120 Hz -> 1495 Hz) */
     {
-        uint32_t n = (AUDIO_SR * 34) / 1000;
-        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint32_t n1  = (AUDIO_SR * 26) / 1000;
+        uint32_t gap = (AUDIO_SR * 6)  / 1000;
+        uint32_t n2  = (AUDIO_SR * 34) / 1000;
+        uint32_t n   = n1 + gap + n2;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (b) {
-            uint32_t split = n / 2;
-            for (uint32_t i = 0; i < n; i++) {
-                float t = (float)i / AUDIO_SR;
-                float freq = (i < split) ? 980.0f : 1470.0f;
-                float lt = (i < split) ? t : (float)(i - split) / AUDIO_SR;
-                float env = expf(-lt * 130.0f);
-                if (i < 48) env *= (float)i / 48.0f;
-                if (n - 1 - i < 96) env *= (float)(n - 1 - i) / 96.0f;
-                float s = sinf(two_pi * freq * t);
-                b[i] = (int16_t)(s * env * 15000.0f);
-            }
+            write_nokia_tone(b, 0,        n1, 1120.0f, 12500.0f);
+            write_nokia_tone(b, n1 + gap, n2, 1495.0f, 13000.0f);
             s_clips[HAL_SFX_CONFIRM] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
 
-    /* 3. HAL_SFX_BACK: 26 ms soft descending tick */
+    /* 3. HAL_SFX_BACK: 38 ms warm lower Nokia "du" (780 Hz) */
     {
-        uint32_t n = (AUDIO_SR * 26) / 1000;
-        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint32_t n = (AUDIO_SR * 38) / 1000;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (b) {
-            float phase = 0.0f;
-            for (uint32_t i = 0; i < n; i++) {
-                float frac = (float)i / (float)n;
-                float freq = 820.0f - 280.0f * frac;
-                phase += two_pi * freq / AUDIO_SR;
-                float env = expf(-frac * 3.8f);
-                if (i < 40) env *= (float)i / 40.0f;
-                if (n - 1 - i < 80) env *= (float)(n - 1 - i) / 80.0f;
-                b[i] = (int16_t)(sinf(phase) * env * 13500.0f);
-            }
+            write_nokia_tone(b, 0, n, 780.0f, 12000.0f);
             s_clips[HAL_SFX_BACK] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
 
-    /* 4. HAL_SFX_MENU: 18 ms clean ping */
+    /* 4. HAL_SFX_MENU: 32 ms crisp higher Nokia "di" (1360 Hz) */
     {
-        uint32_t n = (AUDIO_SR * 18) / 1000;
-        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint32_t n = (AUDIO_SR * 32) / 1000;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (b) {
-            for (uint32_t i = 0; i < n; i++) {
-                float t = (float)i / AUDIO_SR;
-                float env = expf(-t * 240.0f);
-                if (i < 32) env *= (float)i / 32.0f;
-                b[i] = (int16_t)(sinf(two_pi * 1180.0f * t) * env * 14000.0f);
-            }
+            write_nokia_tone(b, 0, n, 1360.0f, 12500.0f);
             s_clips[HAL_SFX_MENU] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
@@ -197,20 +197,16 @@ static void synth_all_clips(void)
         }
     }
 
-    /* 6. HAL_SFX_ERROR: 52 ms muted low double-thud */
+    /* 6. HAL_SFX_ERROR: classic Nokia low double "du-du" (440 Hz -> 350 Hz) */
     {
-        uint32_t n = (AUDIO_SR * 52) / 1000;
-        int16_t *b = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint32_t n1  = (AUDIO_SR * 42) / 1000;
+        uint32_t gap = (AUDIO_SR * 22) / 1000;
+        uint32_t n2  = (AUDIO_SR * 56) / 1000;
+        uint32_t n   = n1 + gap + n2;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (b) {
-            for (uint32_t i = 0; i < n; i++) {
-                float t_ms = (float)i * 1000.0f / AUDIO_SR;
-                float env = 0.0f;
-                if (t_ms < 18.0f) env = expf(-t_ms * 0.18f);
-                else if (t_ms >= 26.0f) env = 0.85f * expf(-(t_ms - 26.0f) * 0.18f);
-                if (i < 48) env *= (float)i / 48.0f;
-                if (n - 1 - i < 80) env *= (float)(n - 1 - i) / 80.0f;
-                b[i] = (int16_t)(sinf(two_pi * 240.0f * (t_ms / 1000.0f)) * env * 14500.0f);
-            }
+            write_nokia_tone(b, 0,        n1, 440.0f, 13500.0f);
+            write_nokia_tone(b, n1 + gap, n2, 350.0f, 13500.0f);
             s_clips[HAL_SFX_ERROR] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
@@ -319,28 +315,17 @@ static void audio_task(void *arg)
             }
         }
 
-        /* 2. Dequeue incoming UI sound requests */
+        /* 2. Dequeue incoming UI sound requests (monophonic buzzer retrigger -> zero phase beating) */
         hal_sfx_t req;
         while (xQueueReceive(s_sfx_q, &req, 0) == pdTRUE) {
             if (!s_enabled || s_volume <= 0) continue;
             if (req >= HAL_SFX_COUNT || !s_clips[req].samples) continue;
-            int slot = -1;
-            int oldest_slot = 0;
-            uint32_t oldest_pos = 0;
-            for (int v = 0; v < MAX_VOICES; v++) {
-                if (voices[v].pos >= voices[v].count) {
-                    slot = v;
-                    break;
-                }
-                if (voices[v].pos >= oldest_pos) {
-                    oldest_pos  = voices[v].pos;
-                    oldest_slot = v;
-                }
+            for (int v = 1; v < MAX_VOICES; v++) {
+                voices[v].pos = voices[v].count;
             }
-            if (slot < 0) slot = oldest_slot;
-            voices[slot].samples = s_clips[req].samples;
-            voices[slot].count   = s_clips[req].count;
-            voices[slot].pos     = 0;
+            voices[0].samples = s_clips[req].samples;
+            voices[0].count   = s_clips[req].count;
+            voices[0].pos     = 0;
             last_active_us = now;
         }
 

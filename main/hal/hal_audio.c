@@ -23,9 +23,9 @@ static const char *TAG = "hal_audio";
 #define JACK_POLL_MS          50      /* 50 ms offloaded jack poll (never blocks audio_task) */
 #define JACK_POLL_ELF_MS      200     /* Relaxed I2C poll cadence while an ELF app streams PCM */
 #define SPEAKER_DEBOUNCE_US   100000
-#define SPEAKER_IDLE_SLEEP_US 3000000 /* Auto-mute Class-D amp 3.0 s after last click -> 0 hiss */
-#define AMP_WAKE_SPK_US       45000   /* NS4150B Class-D amp hardware depop/wake-up time */
-#define AMP_WAKE_HP_US        20000   /* ES8388 DAC soft-unmute ramp time */
+#define SPEAKER_IDLE_SLEEP_US 15000000 /* Keep amp warm 15 s during active use; auto-mute when idle -> 0 hiss */
+#define AMP_WAKE_SPK_US       110000   /* NS4150B Class-D amp hardware depop/wake-up time (~90-110 ms) */
+#define AMP_WAKE_HP_US        35000    /* ES8388 DAC soft-unmute ramp time */
 #define MAX_VOICES            4
 
 typedef struct {
@@ -387,18 +387,13 @@ static void audio_task(void *arg)
             }
         }
 
-        /* 4. Hold clip playback until amp/DAC hardware wake-up completes (I2S auto_clear
-         * continuously clocks pure digital 0x0000 zeros during this wait -> zero pop). */
+        /* 4. Prime I2S with clean silence while NS4150B amp & ES8388 DAC soft-unmute complete,
+         *    so the very first 38 ms keypad beep is never swallowed or clipped at the front. */
         now = esp_timer_get_time();
         if ((any_active || has_pcm) && !want_mute && amp_ready_us > now) {
-            int64_t rem_us = amp_ready_us - now;
-            TickType_t wait_ticks = pdMS_TO_TICKS((rem_us + 999) / 1000);
-            if (wait_ticks < 1) wait_ticks = 1;
-            if (wait_ticks > pdMS_TO_TICKS(10)) wait_ticks = pdMS_TO_TICKS(10);
-            /* Use queue wait so any additional clicks arriving during wake-up are never delayed */
-            if (xQueueReceive(s_sfx_q, &req, wait_ticks) == pdTRUE) {
-                xQueueSendToFront(s_sfx_q, &req, 0);
-            }
+            memset(out, 0, sizeof(out));
+            esp_codec_dev_write(codec, out, sizeof(out));
+            need_tail_zero = false;
             continue;
         }
 

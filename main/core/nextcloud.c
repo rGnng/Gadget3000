@@ -1,5 +1,6 @@
 #include "core/nextcloud.h"
 #include "core/nc_push.h"
+#include "core/screenshot.h"
 #include "core/sys_state.h"
 #include "apps/app_elf.h"
 #include "apps/app_markdown.h"
@@ -36,6 +37,7 @@ static const char *TAG = "g3k_nc";
 #define NC_URL_MAX            1024
 #define NC_PATH_MAX           512
 #define NC_STREAM_CHUNK       8192
+#define NC_UPLOAD_SNAP_MAX    (512 * 1024)
 #define NC_MAX_DEPTH          8
 #define NC_CACHE_INIT_CAP     256
 #define NC_CACHE_HARD_MAX     16384
@@ -43,6 +45,8 @@ static const char *TAG = "g3k_nc";
 #define NC_SYNC_STATE_FILE    G3K_DIR_ROOT "/.nc_sync.tsv"
 
 #define NC_AUTO_POLL_MS       15000
+#define NC_IDLE_GATE_MS       5000U  /* Wait for 5s of user idle before auto-sync starts */
+#define NC_MID_SYNC_IDLE_MS   3000U  /* Pause between files when user becomes active mid-sync */
 #define NC_DEBOUNCE_US        (4ULL * 1000000ULL)
 #define NC_REMOTE_DEBOUNCE_US (2ULL * 1000000ULL)
 #define NC_WIFI_SETTLE_US     (3ULL * 1000000ULL)
@@ -1311,7 +1315,10 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
     return err;
 }
 
-/* Stream a local file directly via chunked-buffer PUT reusing the session TLS socket */
+/* Upload a local file via PUT reusing the session TLS socket.
+ * For files <= NC_UPLOAD_SNAP_MAX (512 KiB), snapshot into PSRAM under hal_sdcard_op_lock
+ * and immediately close the SD handle before any network I/O so uploads never contend
+ * with foreground screenshots or file operations. Larger files fall back to streaming. */
 static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
                                        nc_http_ctx_t *hctx,
                                        const g3k_nextcloud_state_t *nc,
@@ -1324,6 +1331,7 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
     if (!cli) return ESP_ERR_INVALID_ARG;
 
     if (!hal_sdcard_io_begin()) return ESP_ERR_INVALID_STATE;
+    bool io_held = true;
 
     struct stat st;
     if (stat(local_path, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -1331,17 +1339,53 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
         return ESP_ERR_NOT_FOUND;
     }
 
-    FILE *f = fopen(local_path, "rb");
-    if (!f) {
+    size_t fsize = (size_t)st.st_size;
+    uint8_t *snap = NULL;
+    bool have_snap = false;
+    FILE *f = NULL;
+
+    if (fsize == 0) {
+        have_snap = true;
         hal_sdcard_io_end();
-        return ESP_ERR_NOT_FOUND;
+        io_held = false;
+    } else if (fsize <= NC_UPLOAD_SNAP_MAX) {
+        snap = nc_alloc(fsize);
+        if (snap) {
+            if (!hal_sdcard_op_lock(5000)) {
+                free(snap);
+                hal_sdcard_io_end();
+                return ESP_ERR_INVALID_STATE;
+            }
+            FILE *sf = fopen(local_path, "rb");
+            size_t rd = sf ? fread(snap, 1, fsize, sf) : 0;
+            bool ok_rd = sf && (rd == fsize) && (ferror(sf) == 0);
+            if (sf) fclose(sf);
+            hal_sdcard_op_unlock();
+            if (!ok_rd) {
+                free(snap);
+                hal_sdcard_io_end();
+                return ESP_ERR_NOT_FOUND;
+            }
+            have_snap = true;
+            hal_sdcard_io_end();
+            io_held = false;
+        }
+    }
+
+    if (!have_snap) {
+        f = fopen(local_path, "rb");
+        if (!f) {
+            hal_sdcard_io_end();
+            return ESP_ERR_NOT_FOUND;
+        }
     }
 
     char *url = nc_alloc(NC_URL_MAX);
-    uint8_t *chunk = nc_alloc(NC_STREAM_CHUNK);
-    if (!url || !chunk) {
-        free(url); free(chunk); fclose(f);
-        hal_sdcard_io_end();
+    uint8_t *chunk = have_snap ? NULL : nc_alloc(NC_STREAM_CHUNK);
+    if (!url || (!have_snap && !chunk)) {
+        free(url); free(chunk); free(snap);
+        if (f) fclose(f);
+        if (io_held) hal_sdcard_io_end();
         return ESP_ERR_NO_MEM;
     }
 
@@ -1352,7 +1396,7 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
 
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 2; attempt++) {
-        fseek(f, 0, SEEK_SET);
+        if (f) fseek(f, 0, SEEK_SET);
         if (hctx) hctx->last_etag[0] = '\0';
         esp_http_client_set_url(cli, url);
         esp_http_client_set_method(cli, HTTP_METHOD_PUT);
@@ -1363,20 +1407,35 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
             esp_http_client_set_header(cli, "X-OC-Mtime", mtime_hdr);
         }
 
-        err = esp_http_client_open(cli, (int)st.st_size);
+        err = esp_http_client_open(cli, (int)fsize);
         if (err == ESP_OK) {
             size_t sent_total = 0;
-            while (sent_total < (size_t)st.st_size) {
-                size_t want = (size_t)st.st_size - sent_total;
+            while (sent_total < fsize) {
+                const uint8_t *src_buf = NULL;
+                size_t rd = 0;
+                size_t want = fsize - sent_total;
                 if (want > NC_STREAM_CHUNK) want = NC_STREAM_CHUNK;
-                size_t rd = fread(chunk, 1, want, f);
-                if (rd == 0) {
-                    err = ESP_FAIL;
-                    break;
+
+                if (have_snap) {
+                    src_buf = snap + sent_total;
+                    rd = want;
+                } else {
+                    if (!hal_sdcard_op_lock(5000)) {
+                        err = ESP_FAIL;
+                        break;
+                    }
+                    rd = fread(chunk, 1, want, f);
+                    hal_sdcard_op_unlock();
+                    if (rd == 0) {
+                        err = ESP_FAIL;
+                        break;
+                    }
+                    src_buf = chunk;
                 }
+
                 size_t off = 0;
                 while (off < rd) {
-                    int wr = esp_http_client_write(cli, (const char *)(chunk + off), (int)(rd - off));
+                    int wr = esp_http_client_write(cli, (const char *)(src_buf + off), (int)(rd - off));
                     if (wr <= 0) {
                         err = ESP_FAIL;
                         break;
@@ -1397,7 +1456,7 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
                         if (hctx && out_etag && out_etag_sz) {
                             snprintf(out_etag, out_etag_sz, "%s", hctx->last_etag);
                         }
-                        ESP_LOGI(TAG, "Uploaded %s (%u B) -> HTTP %d", rel_path, (unsigned)st.st_size, status);
+                        ESP_LOGI(TAG, "Uploaded %s (%u B) -> HTTP %d", rel_path, (unsigned)fsize, status);
                     } else {
                         ESP_LOGW(TAG, "Upload failed for %s: http=%d", rel_path, status);
                         err = ESP_FAIL;
@@ -1410,8 +1469,9 @@ static esp_err_t nc_upload_file_to_rel(esp_http_client_handle_t cli,
         esp_http_client_close(cli);
     }
 
-    fclose(f);
-    hal_sdcard_io_end();
+    if (f) fclose(f);
+    if (io_held) hal_sdcard_io_end();
+    free(snap);
     free(chunk);
     free(url);
     return err;
@@ -1432,7 +1492,19 @@ typedef struct {
     unsigned          conflicts;
     bool              remote_incomplete; /* True if any remote dir/entry could not be fully enumerated */
     bool              local_io_err;      /* True if any SD read/mount error occurred during sync (#33) */
+    bool              is_auto;           /* True for background auto-sync (modes 3/4): yield to user */
 } nc_sync_ctx_t;
+
+static void nc_yield_for_user_activity(const nc_sync_ctx_t *ctx)
+{
+    if (!ctx || !ctx->is_auto) return;
+    int waited_ms = 0;
+    while (waited_ms < 20000 && hal_sdcard_is_mounted() &&
+           (g3k_screenshot_is_busy() || hal_power_idle_ms() < NC_MID_SYNC_IDLE_MS)) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        waited_ms += 200;
+    }
+}
 
 /* Both capacities are powers of two. Keep the index at most half full so
  * probes always reach an empty slot. Offsets survive reallocating items. */
@@ -2013,6 +2085,7 @@ static void sync_remote_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_c
         }
 
         if (should_download) {
+            nc_yield_for_user_activity(ctx);
             int dhttp = 0;
             char *copy = nc_alloc(NC_PATH_MAX);
             struct stat nst;
@@ -2132,6 +2205,7 @@ static void sync_local_dir_recursive(const g3k_nextcloud_state_t *nc, nc_sync_ct
                 }
                 c->seen = true;
             }
+            nc_yield_for_user_activity(ctx);
             if (rel_dir && rel_dir[0]) {
                 if (!ensure_remote_dir(nc, ctx, rel_dir)) {
                     (*failed)++;
@@ -2418,9 +2492,10 @@ static void nc_worker_task(void *arg)
     } else if (job->mode == 1 || job->mode == 3 || job->mode == 4) {
         bool force = (job->mode == 1);
         nc_sync_ctx_t ctx = {
-            .cli  = session,
-            .hctx = &hctx,
-            .dirs = nc_alloc(256 * NC_DIR_CACHE_MAX),
+            .cli     = session,
+            .hctx    = &hctx,
+            .dirs    = nc_alloc(256 * NC_DIR_CACHE_MAX),
+            .is_auto = (job->mode == 3 || job->mode == 4),
         };
         if (!ctx.dirs) {
             nc_set_status(G3K_NC_ERROR, "Out of memory");
@@ -2543,12 +2618,14 @@ static esp_err_t spawn_job(int mode, const char *path)
     job->used_caps = true;
     if (path) snprintf(job->path, sizeof(job->path), "%s", path);
     s_busy = true;
-    /* The deepest supported DAV walk retains nine recursive frames during TLS I/O. */
+    /* Run background sync at the lowest worker priority (1) so foreground SD
+     * writers (screenshots, file previews, config saves) can never be preempted
+     * mid-SPI-transaction on Core 1. */
     const size_t stack_bytes = 20 * 1024;
-    if (xTaskCreatePinnedToCoreWithCaps(nc_worker_task, "g3k_nc", stack_bytes, job, 3, NULL, 1,
+    if (xTaskCreatePinnedToCoreWithCaps(nc_worker_task, "g3k_nc", stack_bytes, job, 1, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
         job->used_caps = false;
-        if (xTaskCreate(nc_worker_task, "g3k_nc", stack_bytes, job, 3, NULL) != pdTRUE) {
+        if (xTaskCreate(nc_worker_task, "g3k_nc", stack_bytes, job, 1, NULL) != pdTRUE) {
             free(job);
             s_busy = false;
             return ESP_ERR_NO_MEM;
@@ -2601,7 +2678,8 @@ static void nc_auto_task(void *arg)
             }
         }
 
-        if (!s_busy && (now - ready_since) >= (int64_t)NC_WIFI_SETTLE_US) {
+        bool user_quiet = !g3k_screenshot_is_busy() && (hal_power_idle_ms() >= NC_IDLE_GATE_MS);
+        if (!s_busy && user_quiet && (now - ready_since) >= (int64_t)NC_WIFI_SETTLE_US) {
             bool local_due  = s_dirty && (now - s_dirty_since) >= (int64_t)NC_DEBOUNCE_US;
             bool remote_due = s_remote_dirty && (now - s_remote_since) >= (int64_t)NC_REMOTE_DEBOUNCE_US;
             bool periodic_due = false;
@@ -2661,7 +2739,7 @@ esp_err_t g3k_nextcloud_init(void)
 {
     if (!s_auto_started) {
         s_auto_started = true;
-        xTaskCreatePinnedToCoreWithCaps(nc_auto_task, "g3k_nc_auto", 4096, NULL, 2, &s_auto_task_hdl, 1,
+        xTaskCreatePinnedToCoreWithCaps(nc_auto_task, "g3k_nc_auto", 4096, NULL, 1, &s_auto_task_hdl, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         g3k_nc_push_start(g3k_nextcloud_notify_remote_change);
     }

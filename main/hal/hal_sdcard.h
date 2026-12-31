@@ -20,6 +20,11 @@ void      hal_sdcard_start_monitor(void);
 bool      hal_sdcard_io_begin(void);
 void      hal_sdcard_io_end(void);
 
+/* Coarse-grained file operation lock (priority-inheriting mutex) to keep whole-file
+ * writes/fsyncs from interleaving with background sync reads or monitor probes. */
+bool      hal_sdcard_op_lock(uint32_t timeout_ms);
+void      hal_sdcard_op_unlock(void);
+
 /* Reserve a unique collision-free DCIM filename (<prefix>_YYYYMMDD_HHMMSS[_N].<ext>),
  * write and fsync all bytes, unlink partial output on error, and optionally return the filename. */
 bool      hal_sdcard_save_dcim_file(const char *prefix, const char *ext,

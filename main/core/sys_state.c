@@ -142,7 +142,7 @@ esp_err_t g3k_state_init(void)
     }
 
     if (!s_sd_save_task) {
-        xTaskCreateWithCaps(sd_save_worker, "cfg_save", 6144, NULL, 2,
+        xTaskCreateWithCaps(sd_save_worker, "cfg_save", 6144, NULL, 3,
                             &s_sd_save_task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
 

@@ -24,6 +24,7 @@ esp_err_t hal_power_update_battery(void);
 
 /* Idle dim / sleep / power-off tracking */
 void            hal_power_note_activity(void);
+uint32_t        hal_power_idle_ms(void);
 bool            hal_power_wake_if_asleep(void); /* Returns true if waking from SLEEP (consume wake event) */
 void            hal_power_set_idle_inhibit(bool inhibit);
 bool            hal_power_is_idle_inhibited(void);

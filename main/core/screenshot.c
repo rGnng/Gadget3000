@@ -173,17 +173,25 @@ static uint8_t *encode_rgb888_png(const uint8_t *rgb, uint32_t w, uint32_t h, si
 
 static void rotate_rgb565_to_rgb888(const uint16_t *dpi, uint8_t *rgb)
 {
-    /* 64x64 tile in internal SRAM: eliminates cache-thrashing strided PSRAM writes
-     * when transposing the 720x1280 portrait DPI buffer to 1280x720 landscape RGB888. */
+    /* Try 64x64 (12 KB), then 32x32 (3 KB) in internal SRAM so fragmented SRAM
+     * never degrades screenshot transpose from ~0.7s to ~2.4s. */
+    int tsz = 64;
     uint8_t *tile = heap_caps_malloc(64 * 64 * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!tile) tile = heap_caps_malloc(64 * 64 * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tile) {
+        tsz = 32;
+        tile = heap_caps_malloc(32 * 32 * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!tile) {
+        tsz = 64;
+        tile = heap_caps_malloc(64 * 64 * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
 
     if (tile) {
-        for (int ly0 = 0; ly0 < G3K_SCREEN_H; ly0 += 64) {
+        for (int ly0 = 0; ly0 < G3K_SCREEN_H; ly0 += tsz) {
             int th = G3K_SCREEN_H - ly0;
-            if (th > 64) th = 64;
-            for (int lx0 = 0; lx0 < G3K_SCREEN_W; lx0 += 64) {
-                for (int dy = 0; dy < 64; dy++) {
+            if (th > tsz) th = tsz;
+            for (int lx0 = 0; lx0 < G3K_SCREEN_W; lx0 += tsz) {
+                for (int dy = 0; dy < tsz; dy++) {
                     const int py = (G3K_SCREEN_W - 1) - (lx0 + dy);
                     const uint16_t *src = dpi + (size_t)py * G3K_SCREEN_H + ly0;
                     for (int dx = 0; dx < th; dx++) {
@@ -191,7 +199,7 @@ static void rotate_rgb565_to_rgb888(const uint16_t *dpi, uint8_t *rgb)
                         uint8_t r5 = (uint8_t)((p >> 11) & 0x1Fu);
                         uint8_t g6 = (uint8_t)((p >> 5)  & 0x3Fu);
                         uint8_t b5 = (uint8_t)( p        & 0x1Fu);
-                        uint8_t *dst = tile + ((size_t)dx * 64 + (size_t)dy) * 3;
+                        uint8_t *dst = tile + ((size_t)dx * (size_t)tsz + (size_t)dy) * 3;
                         dst[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
                         dst[1] = (uint8_t)((g6 << 2) | (g6 >> 4));
                         dst[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
@@ -199,8 +207,8 @@ static void rotate_rgb565_to_rgb888(const uint16_t *dpi, uint8_t *rgb)
                 }
                 for (int dx = 0; dx < th; dx++) {
                     memcpy(rgb + ((size_t)(ly0 + dx) * G3K_SCREEN_W + (size_t)lx0) * 3,
-                           tile + (size_t)dx * 64 * 3,
-                           64 * 3);
+                           tile + (size_t)dx * (size_t)tsz * 3,
+                           (size_t)tsz * 3);
                 }
             }
         }
@@ -274,6 +282,11 @@ static void screenshot_worker_task(void *arg)
     else           vTaskDelete(NULL);
 }
 
+bool g3k_screenshot_is_busy(void)
+{
+    return s_busy;
+}
+
 bool g3k_screenshot_take_async(void)
 {
     if (s_busy) return false;
@@ -317,10 +330,10 @@ bool g3k_screenshot_take_async(void)
     s_busy = true;
     hal_audio_play(HAL_SFX_SHUTTER);
 
-    if (xTaskCreatePinnedToCoreWithCaps(screenshot_worker_task, "g3k_scr", 16384, job, 2, NULL, 1,
+    if (xTaskCreatePinnedToCoreWithCaps(screenshot_worker_task, "g3k_scr", 16384, job, 4, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         job->used_caps = false;
-        if (xTaskCreate(screenshot_worker_task, "g3k_scr", 16384, job, 2, NULL) != pdPASS) {
+        if (xTaskCreate(screenshot_worker_task, "g3k_scr", 16384, job, 4, NULL) != pdPASS) {
             s_busy = false;
             heap_caps_free(copy);
             free(job);

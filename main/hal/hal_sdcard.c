@@ -41,6 +41,7 @@ static bool                      s_shutdown_reg = false;
 static sdmmc_card_t             *s_card        = NULL;
 static esp_ldo_channel_handle_t  s_ldo4        = NULL;
 static SemaphoreHandle_t         s_sd_mtx      = NULL;
+static SemaphoreHandle_t         s_op_mtx      = NULL;
 
 bool hal_sdcard_io_begin(void)
 {
@@ -85,6 +86,20 @@ static void sd_drain_active_io(uint32_t timeout_ms)
 static void ensure_mtx(void)
 {
     if (!s_sd_mtx) s_sd_mtx = xSemaphoreCreateRecursiveMutex();
+    if (!s_op_mtx) s_op_mtx = xSemaphoreCreateMutex();
+}
+
+bool hal_sdcard_op_lock(uint32_t timeout_ms)
+{
+    ensure_mtx();
+    if (!s_op_mtx) return true;
+    TickType_t ticks = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xSemaphoreTake(s_op_mtx, ticks) == pdTRUE;
+}
+
+void hal_sdcard_op_unlock(void)
+{
+    if (s_op_mtx) xSemaphoreGive(s_op_mtx);
 }
 
 void hal_sdcard_ensure_default_dirs(void)
@@ -220,10 +235,17 @@ static void sd_bus_flush_clocks(void)
  * Never inject raw sdmmc_get_status() onto SPI3 while other tasks do file I/O. */
 static bool sd_probe_vfs_ok(int *out_errno)
 {
+    /* Never interleave health probing while another task is actively doing SD file I/O */
+    if (!hal_sdcard_op_lock(0)) {
+        if (out_errno) *out_errno = 0;
+        return true;
+    }
+
     errno = 0;
     DIR *d = opendir(BSP_SD_MOUNT_POINT);
     if (!d) {
         int err = errno;
+        hal_sdcard_op_unlock();
         if (out_errno) *out_errno = err;
         return (err == EMFILE || err == ENFILE || err == ENOMEM);
     }
@@ -237,10 +259,12 @@ static bool sd_probe_vfs_ok(int *out_errno)
     if (stat(G3K_CONFIG_PATH, &st) != 0) {
         int err = errno;
         if (err != ENOENT && err != ENOTDIR && err != EMFILE && err != ENFILE && err != ENOMEM) {
+            hal_sdcard_op_unlock();
             if (out_errno) *out_errno = err;
             return false;
         }
     }
+    hal_sdcard_op_unlock();
     if (out_errno) *out_errno = 0;
     return true;
 }
@@ -383,6 +407,10 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
     if (!hal_sdcard_io_begin()) {
         return false;
     }
+    if (!hal_sdcard_op_lock(5000)) {
+        hal_sdcard_io_end();
+        return false;
+    }
 
     /* Only ensure the DCIM target directory; never touch SSH keys during screenshot saves */
     mkdir(G3K_DIR_CONFIG, 0775);
@@ -415,17 +443,20 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
             if (!f) {
                 close(fd);
                 unlink(full);
+                hal_sdcard_op_unlock();
                 hal_sdcard_io_end();
                 return false;
             }
             break;
         }
         if (errno != EEXIST) {
+            hal_sdcard_op_unlock();
             hal_sdcard_io_end();
             return false;
         }
     }
     if (!f) {
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
@@ -437,6 +468,7 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
 
     if (!ok) {
         unlink(full);
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
@@ -444,6 +476,7 @@ bool hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
     if (out_fname && fname_sz > 0) {
         snprintf(out_fname, fname_sz, "%s", fname);
     }
+    hal_sdcard_op_unlock();
     hal_sdcard_io_end();
     return true;
 }
@@ -529,23 +562,30 @@ bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len
 {
     if (!path || !path[0] || (!data && len > 0)) return false;
     if (!hal_sdcard_io_begin()) return false;
+    if (!hal_sdcard_op_lock(5000)) {
+        hal_sdcard_io_end();
+        return false;
+    }
 
     char tmp[320];
     int fd = -1;
     for (int seq = 0; seq < 100; seq++) {
         int n = snprintf(tmp, sizeof(tmp), "%s.g3k_tmp%d", path, seq);
         if (n < 0 || (size_t)n >= sizeof(tmp)) {
+            hal_sdcard_op_unlock();
             hal_sdcard_io_end();
             return false;
         }
         fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0664);
         if (fd >= 0) break;
         if (errno != EEXIST) {
+            hal_sdcard_op_unlock();
             hal_sdcard_io_end();
             return false;
         }
     }
     if (fd < 0) {
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
@@ -554,6 +594,7 @@ bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len
     if (!fp) {
         close(fd);
         unlink(tmp);
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
@@ -563,6 +604,7 @@ bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len
     if (fclose(fp) != 0) ok = false;
     if (!ok) {
         unlink(tmp);
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
@@ -572,6 +614,7 @@ bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len
     bool had_orig = (stat(path, &st) == 0);
     if (!had_orig && errno != ENOENT) {
         unlink(tmp);
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
@@ -588,6 +631,7 @@ bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len
         }
         if (!bak[0] || rename(path, bak) != 0) {
             unlink(tmp);
+            hal_sdcard_op_unlock();
             hal_sdcard_io_end();
             return false;
         }
@@ -598,11 +642,13 @@ bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len
         if (backed && rename(bak, path) == 0) {
             unlink(tmp);
         }
+        hal_sdcard_op_unlock();
         hal_sdcard_io_end();
         return false;
     }
 
     if (backed) unlink(bak);
+    hal_sdcard_op_unlock();
     hal_sdcard_io_end();
     return true;
 }

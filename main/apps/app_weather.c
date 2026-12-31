@@ -517,7 +517,7 @@ static void start_weather_fetch(const char *query_city)
     if (query_city && query_city[0]) snprintf(j->query_city, sizeof(j->query_city), "%s", query_city);
     s_busy = true;
     s_last_fetch_us = esp_timer_get_time();
-    if (xTaskCreatePinnedToCoreWithCaps(weather_worker, "g3k_weather", 10240, j, 3, NULL, 1,
+    if (xTaskCreatePinnedToCoreWithCaps(weather_worker, "g3k_weather", 10240, j, 1, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_busy = false;
         free(j);

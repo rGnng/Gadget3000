@@ -216,6 +216,16 @@ void hal_power_note_activity(void)
     }
 }
 
+uint32_t hal_power_idle_ms(void)
+{
+    int64_t last = s_last_act_us;
+    if (last <= 0) return 60000U;
+    int64_t diff = esp_timer_get_time() - last;
+    if (diff <= 0) return 0U;
+    int64_t ms = diff / 1000LL;
+    return (ms > (int64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)ms;
+}
+
 bool hal_power_wake_if_asleep(void)
 {
     s_last_act_us = esp_timer_get_time();

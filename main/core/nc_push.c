@@ -697,7 +697,7 @@ esp_err_t g3k_nc_push_start(g3k_nc_push_cb_t on_file_notify)
     s_on_notify = on_file_notify;
     if (s_push_task) return ESP_OK;
     /* Stack in PSRAM (8 KB) — TLS buffers live on heap only while awake & connected */
-    if (xTaskCreatePinnedToCoreWithCaps(nc_push_task, "g3k_nc_push", 8192, NULL, 2,
+    if (xTaskCreatePinnedToCoreWithCaps(nc_push_task, "g3k_nc_push", 8192, NULL, 1,
                                         &s_push_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
         if (xTaskCreate(nc_push_task, "g3k_nc_push", 8192, NULL, 2, &s_push_task) != pdTRUE) {
             return ESP_ERR_NO_MEM;

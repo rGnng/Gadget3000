@@ -340,6 +340,8 @@ def test_a7_captures():
 #define hal_sdcard_is_mounted() 1
 #define hal_sdcard_io_begin() 1
 #define hal_sdcard_io_end()
+#define hal_sdcard_op_lock(ms) 1
+#define hal_sdcard_op_unlock()
 #define hal_sdcard_ensure_default_dirs()
 #define G3K_DIR_CONFIG "."
 #define G3K_DIR_DCIM "."

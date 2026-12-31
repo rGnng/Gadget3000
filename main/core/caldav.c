@@ -1926,7 +1926,7 @@ static esp_err_t spawn_job(caldav_job_t *job)
     if (s_busy) { free(job); return ESP_ERR_INVALID_STATE; }
     s_busy = true;
     BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-        caldav_worker_task, "g3k_caldav", 12288, job, 3, NULL, 1,
+        caldav_worker_task, "g3k_caldav", 12288, job, 1, NULL, 1,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (ok != pdPASS) {
         s_busy = false;

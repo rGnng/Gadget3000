@@ -27,6 +27,8 @@ common = r"""
 #define hal_sdcard_is_mounted() true
 #define hal_sdcard_io_begin() true
 #define hal_sdcard_io_end()
+#define hal_sdcard_op_lock(ms) true
+#define hal_sdcard_op_unlock()
 #define heap_caps_calloc(n,s,c) calloc(n,s)
 #define heap_caps_malloc(n,c) malloc(n)
 static void seed(const char *p, const char *text) {

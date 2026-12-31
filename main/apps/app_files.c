@@ -1509,7 +1509,7 @@ static void request_image_preview(const char *path, size_t size, bool png)
         s_pending_image = job;
     } else {
         s_active_image = job;
-        if (xTaskCreatePinnedToCoreWithCaps(image_worker, "fm_image", 16384, job, 2, NULL, 1,
+        if (xTaskCreatePinnedToCoreWithCaps(image_worker, "fm_image", 16384, job, 3, NULL, 1,
                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
             s_active_image = NULL;
             free(job);

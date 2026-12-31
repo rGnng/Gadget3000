@@ -736,11 +736,7 @@ static void save_todo_cache(void)
     cJSON_Delete(root);
     if (!js) return;
 
-    FILE *fp = fopen(CALDAV_TODO_CACHE_PATH, "wb");
-    if (fp) {
-        fwrite(js, 1, strlen(js), fp);
-        fclose(fp);
-    }
+    hal_sdcard_write_file_atomic(CALDAV_TODO_CACHE_PATH, js, strlen(js));
     cJSON_free(js);
 }
 
@@ -776,11 +772,7 @@ static void save_cal_cache(void)
     char *js = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!js) return;
-    FILE *fp = fopen(CALDAV_CAL_CACHE_PATH, "wb");
-    if (fp) {
-        fwrite(js, 1, strlen(js), fp);
-        fclose(fp);
-    }
+    hal_sdcard_write_file_atomic(CALDAV_CAL_CACHE_PATH, js, strlen(js));
     cJSON_free(js);
 }
 
@@ -941,7 +933,8 @@ void g3k_caldav_load_cache(void)
 }
 
 /* ==================== CALDAV OPERATIONS ==================== */
-static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc)
+static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_nextcloud_state_t *nc,
+                                    bool allow_todo_autoselect)
 {
     char base[160], dav_user[96], enc_user[192], url[448];
     snprintf(base, sizeof(base), "%s", nc->url);
@@ -969,12 +962,12 @@ static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_next
     g3k_caldav_list_t *tmp = ps_calloc(G3K_CALDAV_MAX_LISTS, sizeof(g3k_caldav_list_t));
     if (!tmp) { free(body); return false; }
     size_t cnt = 0;
+    bool truncated = false;
 
     const char *p = body;
     const char *end = body + blen;
     const char *rs = NULL, *re = NULL;
-    while (cnt < G3K_CALDAV_MAX_LISTS &&
-           (p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
+    while ((p = find_xml_tag_content(p, end, "response", &rs, &re)) != NULL) {
         const char *hs = NULL, *he = NULL;
         const char *ns = NULL, *ne = NULL;
         const char *rts = NULL, *rte = NULL;
@@ -987,6 +980,11 @@ static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_next
         /* Skip scheduling inbox/outbox */
         if (buf_contains_ci(rts, (size_t)(rte - rts), "schedule-inbox") ||
             buf_contains_ci(rts, (size_t)(rte - rts), "schedule-outbox")) continue;
+
+        if (cnt >= G3K_CALDAV_MAX_LISTS) {
+            truncated = true;
+            break;
+        }
 
         g3k_caldav_list_t *item = &tmp[cnt];
         memset(item, 0, sizeof(*item));
@@ -1025,33 +1023,34 @@ static bool discover_calendars_sync(esp_http_client_handle_t cli, const g3k_next
     xSemaphoreGive(s_mtx);
     free(tmp);
 
-    /* Ensure selected ToDo list is valid:
-     * If saved href matches a discovered VTODO list -> keep it;
-     * otherwise pick the 1st VTODO list (whether 1 or 2+ exist). */
+    /* Keep event discovery independent of task settings, and never overwrite an
+     * existing saved ToDo list when discovery is truncated or unresolved (A21). */
+    if (!allow_todo_autoselect) {
+        return true;
+    }
+
     char cur_href[160];
     g3k_state_lock();
     snprintf(cur_href, sizeof(cur_href), "%s", g3k_state_get()->settings.todo_cal_href);
     g3k_state_unlock();
 
-    int matched = -1, first_vtodo = -1;
+    if (cur_href[0] || truncated) {
+        return true;
+    }
+
+    int first_vtodo = -1;
+    char pick_href[160] = "", pick_name[48] = "";
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     for (size_t i = 0; i < s_list_n; i++) {
         if (!s_lists[i].supports_vtodo) continue;
-        if (first_vtodo < 0) first_vtodo = (int)i;
-        if (cur_href[0] && strcmp(s_lists[i].href, cur_href) == 0) {
-            matched = (int)i;
-            break;
-        }
-    }
-    int pick = (matched >= 0) ? matched : first_vtodo;
-    char pick_href[160] = "", pick_name[48] = "";
-    if (pick >= 0) {
-        snprintf(pick_href, sizeof(pick_href), "%s", s_lists[pick].href);
-        snprintf(pick_name, sizeof(pick_name), "%s", s_lists[pick].name);
+        first_vtodo = (int)i;
+        snprintf(pick_href, sizeof(pick_href), "%s", s_lists[i].href);
+        snprintf(pick_name, sizeof(pick_name), "%s", s_lists[i].name);
+        break;
     }
     xSemaphoreGive(s_mtx);
 
-    if (pick >= 0 && strcmp(pick_href, cur_href) != 0) {
+    if (first_vtodo >= 0 && pick_href[0]) {
         g3k_state_lock();
         snprintf(g3k_state_get()->settings.todo_cal_href, sizeof(g3k_state_get()->settings.todo_cal_href), "%s", pick_href);
         snprintf(g3k_state_get()->settings.todo_cal_name, sizeof(g3k_state_get()->settings.todo_cal_name), "%s", pick_name);
@@ -1257,7 +1256,7 @@ static bool fetch_events_sync(esp_http_client_handle_t cli, const g3k_nextcloud_
     }
 
     if (s_list_n == 0) {
-        if (!discover_calendars_sync(cli, nc)) return false;
+        if (!discover_calendars_sync(cli, nc, false)) return false;
     }
 
     char report[512];
@@ -1705,7 +1704,7 @@ static void caldav_worker_task(void *pv)
 
     if (job->kind == JOB_SYNC_TASKS) {
         set_status("Syncing tasks...");
-        if (discover_calendars_sync(session, &nc)) {
+        if (discover_calendars_sync(session, &nc, true)) {
             if (!fetch_tasks_sync(session, &nc, job->force)) ok = false;
         } else {
             set_status("CalDAV discovery failed");
@@ -1795,7 +1794,7 @@ static void caldav_worker_task(void *pv)
         snprintf(cal_href, sizeof(cal_href), "%s", g3k_state_get()->settings.todo_cal_href);
         g3k_state_unlock();
         if (!cal_href[0]) {
-            discover_calendars_sync(session, &nc);
+            discover_calendars_sync(session, &nc, true);
             g3k_state_lock();
             snprintf(cal_href, sizeof(cal_href), "%s", g3k_state_get()->settings.todo_cal_href);
             g3k_state_unlock();

@@ -23,6 +23,7 @@ program = r"""
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ctype.h>
 typedef int g3k_theme_id_t, unsaved_act_t;
 enum { G3K_APP_MARKDOWN, G3K_THEME_GRAY, G3K_THEME_AQUA, MD_MODE_TEXT,

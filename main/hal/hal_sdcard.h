@@ -26,6 +26,10 @@ bool      hal_sdcard_save_dcim_file(const char *prefix, const char *ext,
                                     const void *data, size_t len,
                                     char *out_fname, size_t fname_sz);
 
+/* Atomically replace a file on SD using exclusive unique staging/backup names so a
+ * short write or rename failure never destroys the previous good file or user siblings. */
+bool      hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

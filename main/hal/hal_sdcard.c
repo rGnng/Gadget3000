@@ -2,7 +2,6 @@
 #include "hal/hal_power.h"
 #include "apps/app_elf.h"
 #include "core/sys_state.h"
-#include "core/ssh_key.h"
 #include "core/fonts.h"
 #include "core/theme.h"
 #include "ui/ui_shell.h"
@@ -99,7 +98,6 @@ void hal_sdcard_ensure_default_dirs(void)
     mkdir(G3K_DIR_DICT, 0775);
     mkdir(G3K_DIR_APPS, 0775);
     mkdir(G3K_DIR_FONTS, 0775);
-    g3k_ssh_key_ensure_test_key();
 }
 
 static void refresh_stats_locked(void)
@@ -493,6 +491,8 @@ static void sdcard_monitor_task(void *arg)
                     if (hal_power_get_state() == HAL_PWR_AWAKE) {
                         hal_power_apply_brightness(saved_br);
                     }
+                } else if (g3k_state_is_sd_loaded()) {
+                    g3k_state_flush_sd();
                 }
                 /* If SD fonts were unavailable at boot (late mount / card inserted), load them now */
                 if (!g3k_fonts_has_sd_ttf()) {
@@ -523,4 +523,86 @@ void hal_sdcard_start_monitor(void)
     s_mon_started = true;
     ensure_mtx();
     xTaskCreate(sdcard_monitor_task, "g3k_sdmon", 4096, NULL, 2, NULL);
+}
+
+bool hal_sdcard_write_file_atomic(const char *path, const void *data, size_t len)
+{
+    if (!path || !path[0] || (!data && len > 0)) return false;
+    if (!hal_sdcard_io_begin()) return false;
+
+    char tmp[320];
+    int fd = -1;
+    for (int seq = 0; seq < 100; seq++) {
+        int n = snprintf(tmp, sizeof(tmp), "%s.g3k_tmp%d", path, seq);
+        if (n < 0 || (size_t)n >= sizeof(tmp)) {
+            hal_sdcard_io_end();
+            return false;
+        }
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            hal_sdcard_io_end();
+            return false;
+        }
+    }
+    if (fd < 0) {
+        hal_sdcard_io_end();
+        return false;
+    }
+
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        unlink(tmp);
+        hal_sdcard_io_end();
+        return false;
+    }
+
+    bool ok = (len == 0 || fwrite(data, 1, len, fp) == len) &&
+              (ferror(fp) == 0) && (fflush(fp) == 0) && (fsync(fileno(fp)) == 0);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) {
+        unlink(tmp);
+        hal_sdcard_io_end();
+        return false;
+    }
+
+    struct stat st;
+    errno = 0;
+    bool had_orig = (stat(path, &st) == 0);
+    if (!had_orig && errno != ENOENT) {
+        unlink(tmp);
+        hal_sdcard_io_end();
+        return false;
+    }
+
+    char bak[320] = "";
+    bool backed = false;
+    if (had_orig) {
+        for (int seq = 0; seq < 100; seq++) {
+            int n = snprintf(bak, sizeof(bak), "%s.g3k_bak%d", path, seq);
+            if (n < 0 || (size_t)n >= sizeof(bak)) { bak[0] = '\0'; break; }
+            struct stat bst;
+            if (stat(bak, &bst) != 0 && errno == ENOENT) break;
+            bak[0] = '\0';
+        }
+        if (!bak[0] || rename(path, bak) != 0) {
+            unlink(tmp);
+            hal_sdcard_io_end();
+            return false;
+        }
+        backed = true;
+    }
+
+    if (rename(tmp, path) != 0) {
+        if (backed && rename(bak, path) == 0) {
+            unlink(tmp);
+        }
+        hal_sdcard_io_end();
+        return false;
+    }
+
+    if (backed) unlink(bak);
+    hal_sdcard_io_end();
+    return true;
 }

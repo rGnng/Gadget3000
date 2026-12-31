@@ -8,7 +8,9 @@
 #include <strings.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "esp_random.h"
 #include "esp_log.h"
 #include "mbedtls/pk.h"
@@ -23,6 +25,20 @@ static int hw_rng_cb(void *ctx, unsigned char *buf, size_t len)
     (void)ctx;
     esp_fill_random(buf, len);
     return 0;
+}
+
+static bool file_exists_checked(const char *path, bool *io_err)
+{
+    if (!path) return false;
+    struct stat st;
+    errno = 0;
+    if (stat(path, &st) == 0) {
+        return true;
+    }
+    if (errno != ENOENT && errno != ENOTDIR) {
+        if (io_err) *io_err = true;
+    }
+    return false;
 }
 
 static bool file_nonempty_checked(const char *path, bool *io_err)
@@ -44,15 +60,25 @@ static bool file_nonempty(const char *path)
     return file_nonempty_checked(path, NULL);
 }
 
-static esp_err_t write_text_file(const char *path, const char *text)
+static esp_err_t write_text_file_excl(const char *path, const char *text)
 {
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return ESP_FAIL;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return ESP_FAIL;
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        unlink(path);
+        return ESP_FAIL;
+    }
     size_t n = strlen(text);
     size_t w = fwrite(text, 1, n, fp);
-    fflush(fp);
-    fclose(fp);
-    return (w == n) ? ESP_OK : ESP_FAIL;
+    bool ok = (w == n) && (ferror(fp) == 0) && (fflush(fp) == 0) && (fsync(fileno(fp)) == 0);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) {
+        unlink(path);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static void put_be32(uint8_t *p, uint32_t v)
@@ -116,12 +142,16 @@ static esp_err_t generate_ecdsa_p256_on_sd(void)
     char pub_line[320];
     snprintf(pub_line, sizeof(pub_line), "%s %s gadget3000@tab5\n", ktype, (const char *)b64);
 
-    if (write_text_file(G3K_SSH_PRIVKEY_PATH, (const char *)pem) == ESP_OK &&
-        write_text_file(G3K_SSH_PUBKEY_PATH, pub_line) == ESP_OK) {
-        ESP_LOGI(TAG, "Generated ECDSA-256 SSH keypair at %s", G3K_DIR_SSH);
-        res = ESP_OK;
+    if (write_text_file_excl(G3K_SSH_PRIVKEY_PATH, (const char *)pem) == ESP_OK) {
+        if (write_text_file_excl(G3K_SSH_PUBKEY_PATH, pub_line) == ESP_OK) {
+            ESP_LOGI(TAG, "Generated ECDSA-256 SSH keypair at %s", G3K_DIR_SSH);
+            res = ESP_OK;
+        } else {
+            unlink(G3K_SSH_PRIVKEY_PATH);
+            ESP_LOGW(TAG, "Failed to write SSH public key to %s", G3K_DIR_SSH);
+        }
     } else {
-        ESP_LOGW(TAG, "Failed to write SSH keypair to %s", G3K_DIR_SSH);
+        ESP_LOGW(TAG, "Failed to write SSH private key to %s", G3K_DIR_SSH);
     }
 
 done:
@@ -143,15 +173,15 @@ esp_err_t g3k_ssh_key_ensure_test_key(void)
         goto out;
     }
 
-    /* Never overwrite if the user already has any SSH key on SD card, and never
-     * mistake an SD I/O error (EIO) for a missing key. */
+    /* Never overwrite if the user already has any SSH key (even partial/small)
+     * on SD card, and never mistake an SD I/O error (EIO) for a missing key. */
     bool io_err = false;
-    bool found = file_nonempty_checked(G3K_SSH_PRIVKEY_PATH, &io_err) ||
-                 file_nonempty_checked(G3K_SSH_PUBKEY_PATH, &io_err) ||
-                 file_nonempty_checked(G3K_DIR_SSH "/id_rsa", &io_err) ||
-                 file_nonempty_checked(G3K_DIR_SSH "/id_rsa.pub", &io_err) ||
-                 file_nonempty_checked(G3K_DIR_SSH "/id_ed25519", &io_err) ||
-                 file_nonempty_checked(G3K_DIR_SSH "/id_ed25519.pub", &io_err);
+    bool found = file_exists_checked(G3K_SSH_PRIVKEY_PATH, &io_err) ||
+                 file_exists_checked(G3K_SSH_PUBKEY_PATH, &io_err) ||
+                 file_exists_checked(G3K_DIR_SSH "/id_rsa", &io_err) ||
+                 file_exists_checked(G3K_DIR_SSH "/id_rsa.pub", &io_err) ||
+                 file_exists_checked(G3K_DIR_SSH "/id_ed25519", &io_err) ||
+                 file_exists_checked(G3K_DIR_SSH "/id_ed25519.pub", &io_err);
     if (found) {
         res = ESP_OK;
         goto out;

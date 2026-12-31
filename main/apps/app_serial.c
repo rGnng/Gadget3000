@@ -11,10 +11,13 @@
 #include "hal/hal_audio.h"
 #include "app_config.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/time.h>
@@ -217,16 +220,37 @@ static void log_session_start(void)
 {
     log_session_end();
     if (!hal_sdcard_is_mounted()) return;
-    hal_sdcard_ensure_default_dirs();
+    mkdir(G3K_DIR_CONFIG, 0775);
+    mkdir(G3K_DIR_LOGS, 0775);
 
-    char fts[32], ts[32], path[160];
+    char fts[32], ts[32], path[180];
     fmt_timestamp_ms(fts, sizeof(fts), true);
     fmt_timestamp_ms(ts, sizeof(ts), false);
-    snprintf(path, sizeof(path), "%s/serial_%s.log", G3K_DIR_LOGS, fts);
 
-    s_log_fp = fopen(path, "wb");
+    int fd = -1;
+    for (int seq = 0; seq < 100; seq++) {
+        if (seq == 0) {
+            snprintf(path, sizeof(path), "%s/serial_%s.log", G3K_DIR_LOGS, fts);
+        } else {
+            snprintf(path, sizeof(path), "%s/serial_%s_%d.log", G3K_DIR_LOGS, fts, seq);
+        }
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            ESP_LOGW(TAG, "Failed to open log '%s' (errno=%d)", path, errno);
+            return;
+        }
+    }
+    if (fd < 0) {
+        ESP_LOGW(TAG, "Failed to reserve unique log path for '%s'", fts);
+        return;
+    }
+
+    s_log_fp = fdopen(fd, "wb");
     if (!s_log_fp) {
-        ESP_LOGW(TAG, "Failed to open log '%s'", path);
+        close(fd);
+        unlink(path);
+        ESP_LOGW(TAG, "Failed to fdopen log '%s'", path);
         return;
     }
 
@@ -497,51 +521,9 @@ static void focus_tx_line(void);
 static void blur_tx_line(void);
 
 /* ==================== TX COMMAND HISTORY (OH-MY-ZSH PREFIX MATCH) ==================== */
-static void hist_ensure_loaded(void)
+static void hist_append_unique_mem(const char *cmd)
 {
-    if (!s_hist) {
-        s_hist = heap_caps_calloc(SER_HIST_MAX, SER_HIST_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_hist) s_hist = calloc(SER_HIST_MAX, SER_HIST_LEN);
-    }
-    if (!s_hist || s_hist_loaded) return;
-    s_hist_loaded = true;
-    s_hist_cnt = 0;
-
-    if (!hal_sdcard_is_mounted()) return;
-    FILE *f = fopen(SER_HIST_PATH, "rb");
-    if (!f) return;
-    char line[SER_HIST_LEN];
-    while (s_hist_cnt < SER_HIST_MAX && fgets(line, sizeof(line), f)) {
-        size_t n = strlen(line);
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-        if (n > 0) {
-            snprintf(s_hist[s_hist_cnt++], SER_HIST_LEN, "%s", line);
-        }
-    }
-    fclose(f);
-}
-
-static void hist_save_sd(void)
-{
-    if (!s_hist || !hal_sdcard_is_mounted()) return;
-    hal_sdcard_ensure_default_dirs();
-    FILE *f = fopen(SER_HIST_PATH, "wb");
-    if (!f) return;
-    for (size_t i = 0; i < s_hist_cnt; i++) {
-        fprintf(f, "%s\n", s_hist[i]);
-    }
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
-}
-
-static void hist_push(const char *cmd)
-{
-    if (!cmd || !cmd[0]) return;
-    hist_ensure_loaded();
-    if (!s_hist) return;
-
-    /* Remove existing duplicate so newest occurrence sits at top */
+    if (!s_hist || !cmd || !cmd[0]) return;
     for (size_t i = 0; i < s_hist_cnt; i++) {
         if (strcmp(s_hist[i], cmd) == 0) {
             if (i + 1 < s_hist_cnt) {
@@ -556,6 +538,109 @@ static void hist_push(const char *cmd)
         s_hist_cnt = SER_HIST_MAX - 1;
     }
     snprintf(s_hist[s_hist_cnt++], SER_HIST_LEN, "%.*s", SER_HIST_LEN - 1, cmd);
+}
+
+static bool hist_load_from_sd(bool merge_existing)
+{
+    if (!s_hist) {
+        s_hist = heap_caps_calloc(SER_HIST_MAX, SER_HIST_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_hist) s_hist = calloc(SER_HIST_MAX, SER_HIST_LEN);
+    }
+    if (!s_hist || !hal_sdcard_io_begin()) return false;
+
+    /* Preserve pending RAM entries when reloading/merging after a prior read error */
+    char (*pending)[SER_HIST_LEN] = NULL;
+    size_t pending_cnt = 0;
+    if (merge_existing && s_hist_cnt > 0) {
+        pending = malloc(s_hist_cnt * SER_HIST_LEN);
+        if (!pending) {
+            hal_sdcard_io_end();
+            return false;
+        }
+        memcpy(pending, s_hist, s_hist_cnt * SER_HIST_LEN);
+        pending_cnt = s_hist_cnt;
+    }
+
+    errno = 0;
+    FILE *f = fopen(SER_HIST_PATH, "rb");
+    if (!f) {
+        int err = errno;
+        hal_sdcard_io_end();
+        free(pending);
+        if (err == ENOENT) {
+            s_hist_loaded = true;
+            return true;
+        }
+        return false;
+    }
+
+    char (*disk_buf)[SER_HIST_LEN] = calloc(SER_HIST_MAX, SER_HIST_LEN);
+    if (!disk_buf) {
+        fclose(f);
+        hal_sdcard_io_end();
+        free(pending);
+        return false;
+    }
+    size_t dcnt = 0;
+    char line[SER_HIST_LEN];
+    while (dcnt < SER_HIST_MAX && fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (n > 0) snprintf(disk_buf[dcnt++], SER_HIST_LEN, "%s", line);
+    }
+    bool io_err = (ferror(f) != 0);
+    fclose(f);
+    hal_sdcard_io_end();
+
+    if (io_err) {
+        free(disk_buf);
+        free(pending);
+        return false;
+    }
+
+    s_hist_cnt = 0;
+    for (size_t i = 0; i < dcnt; i++) hist_append_unique_mem(disk_buf[i]);
+    for (size_t i = 0; i < pending_cnt; i++) hist_append_unique_mem(pending[i]);
+    free(disk_buf);
+    free(pending);
+    s_hist_loaded = true;
+    return true;
+}
+
+static void hist_ensure_loaded(void)
+{
+    if (s_hist_loaded) return;
+    hist_load_from_sd(true);
+}
+
+static void hist_save_sd(void)
+{
+    if (!s_hist || !hal_sdcard_is_mounted()) return;
+    /* Re-verify/merge on-disk history before replacing so a prior read failure
+     * or external sync update can never be overwritten with a partial list (A19). */
+    if (!hist_load_from_sd(true)) return;
+
+    mkdir(G3K_DIR_CONFIG, 0775);
+    size_t cap = s_hist_cnt * (SER_HIST_LEN + 1) + 1;
+    char *buf = malloc(cap);
+    if (!buf) return;
+    size_t pos = 0;
+    for (size_t i = 0; i < s_hist_cnt; i++) {
+        size_t n = strlen(s_hist[i]);
+        memcpy(buf + pos, s_hist[i], n);
+        pos += n;
+        buf[pos++] = '\n';
+    }
+    hal_sdcard_write_file_atomic(SER_HIST_PATH, buf, pos);
+    free(buf);
+}
+
+static void hist_push(const char *cmd)
+{
+    if (!cmd || !cmd[0]) return;
+    hist_ensure_loaded();
+    if (!s_hist) return;
+    hist_append_unique_mem(cmd);
     hist_save_sd();
 }
 

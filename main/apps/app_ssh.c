@@ -1610,21 +1610,33 @@ static void save_known_host(const ssh_worker_ctx_t *wctx, LIBSSH2_SESSION *sessi
     snprintf(prefix, sizeof(prefix), "%s %.48s ", host_tok, type_str);
     size_t plen = strlen(prefix);
 
-    mkdir(G3K_DIR_ROOT, 0775);
-    mkdir(G3K_DIR_SSH, 0775);
-
     char *out_buf = heap_caps_calloc(1, 32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!out_buf) { free(b64); return; }
 
     size_t opos = 0;
     bool already_exact = false;
     bool key_changed   = false;
+    bool read_ok       = false;
+    bool overflow      = false;
+
+    if (!hal_sdcard_io_begin()) {
+        free(out_buf);
+        free(b64);
+        return;
+    }
+
+    errno = 0;
     FILE *rf = fopen(SSH_KNOWN_HOSTS, "rb");
     if (rf) {
         char *line = heap_caps_malloc(3200, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (line) {
             while (fgets(line, 3200, rf)) {
                 size_t l = strlen(line);
+                /* Reject truncated/oversized line so we never corrupt or drop existing records */
+                if (l == 3199 && line[l - 1] != '\n' && !feof(rf)) {
+                    overflow = true;
+                    break;
+                }
                 while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
                 if (l == 0) continue;
                 if (strncmp(line, prefix, plen) == 0) {
@@ -1635,16 +1647,23 @@ static void save_known_host(const ssh_worker_ctx_t *wctx, LIBSSH2_SESSION *sessi
                     key_changed = true;
                     continue;
                 }
-                if (opos + l + 2 < 32000) {
-                    memcpy(out_buf + opos, line, l);
-                    opos += l;
-                    out_buf[opos++] = '\n';
+                if (opos + l + 2 >= 32768) {
+                    overflow = true;
+                    break;
                 }
+                memcpy(out_buf + opos, line, l);
+                opos += l;
+                out_buf[opos++] = '\n';
             }
+            read_ok = !overflow && (ferror(rf) == 0);
             free(line);
         }
         fclose(rf);
+    } else if (errno == ENOENT) {
+        /* Only permit creating a brand-new known_hosts when absence is confirmed (A20) */
+        read_ok = true;
     }
+    hal_sdcard_io_end();
 
     if (key_changed) {
         char wmsg[240];
@@ -1655,40 +1674,19 @@ static void save_known_host(const ssh_worker_ctx_t *wctx, LIBSSH2_SESSION *sessi
         ESP_LOGW(TAG, "SSH host key CHANGED for %s (%s)", host_tok, type_str);
     }
 
-    if (!already_exact) {
+    if (read_ok && !already_exact) {
         int add = snprintf(out_buf + opos, 32768 - opos, "%s%s\n", prefix, b64);
         if (add > 0 && opos + (size_t)add < 32768) {
             opos += (size_t)add;
-            char tmp_path[128], bak_path[128];
-            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", SSH_KNOWN_HOSTS);
-            snprintf(bak_path, sizeof(bak_path), "%s.bak", SSH_KNOWN_HOSTS);
-            FILE *wf = fopen(tmp_path, "wb");
-            if (wf) {
-                size_t wr = fwrite(out_buf, 1, opos, wf);
-                bool werr = (wr != opos) || (ferror(wf) != 0) || (fflush(wf) != 0);
-                if (!werr && fsync(fileno(wf)) != 0) werr = true;
-                if (fclose(wf) != 0) werr = true;
-                if (!werr) {
-                    struct stat st;
-                    bool had = (stat(SSH_KNOWN_HOSTS, &st) == 0);
-                    bool backed = false;
-                    if (had) {
-                        unlink(bak_path);
-                        backed = (rename(SSH_KNOWN_HOSTS, bak_path) == 0);
-                    }
-                    if (!had || backed) {
-                        if (rename(tmp_path, SSH_KNOWN_HOSTS) == 0) {
-                            if (backed) unlink(bak_path);
-                            ESP_LOGI(TAG, "Saved host key for %s (%s) to %s", host_tok, type_str, SSH_KNOWN_HOSTS);
-                        } else if (backed) {
-                            rename(bak_path, SSH_KNOWN_HOSTS);
-                        }
-                    }
-                } else {
-                    unlink(tmp_path);
-                }
+            mkdir(G3K_DIR_ROOT, 0775);
+            mkdir(G3K_DIR_CONFIG, 0775);
+            mkdir(G3K_DIR_SSH, 0775);
+            if (hal_sdcard_write_file_atomic(SSH_KNOWN_HOSTS, out_buf, opos)) {
+                ESP_LOGI(TAG, "Saved host key for %s (%s) to %s", host_tok, type_str, SSH_KNOWN_HOSTS);
             }
         }
+    } else if (!read_ok && !already_exact) {
+        ESP_LOGW(TAG, "Skipped known_hosts update to preserve existing records (overflow=%d)", (int)overflow);
     }
 
     free(out_buf);
@@ -1739,48 +1737,9 @@ static void audit_negotiated_crypto(const ssh_worker_ctx_t *wctx, LIBSSH2_SESSIO
 }
 
 /* ==================== TX COMMAND HISTORY (OH-MY-ZSH PREFIX MATCH) ==================== */
-static void hist_ensure_loaded(void)
+static void hist_append_unique_mem(const char *cmd)
 {
-    if (!s_hist) {
-        s_hist = heap_caps_calloc(SSH_HIST_MAX, SSH_HIST_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_hist) s_hist = calloc(SSH_HIST_MAX, SSH_HIST_LEN);
-    }
-    if (!s_hist || s_hist_loaded) return;
-    s_hist_loaded = true;
-    s_hist_cnt = 0;
-
-    if (!hal_sdcard_is_mounted()) return;
-    FILE *f = fopen(SSH_HIST_PATH, "rb");
-    if (!f) return;
-    char line[SSH_HIST_LEN];
-    while (s_hist_cnt < SSH_HIST_MAX && fgets(line, sizeof(line), f)) {
-        size_t n = strlen(line);
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-        if (n > 0) snprintf(s_hist[s_hist_cnt++], SSH_HIST_LEN, "%s", line);
-    }
-    fclose(f);
-}
-
-static void hist_save_sd(void)
-{
-    if (!s_hist || !hal_sdcard_is_mounted()) return;
-    hal_sdcard_ensure_default_dirs();
-    FILE *f = fopen(SSH_HIST_PATH, "wb");
-    if (!f) return;
-    for (size_t i = 0; i < s_hist_cnt; i++) {
-        fprintf(f, "%s\n", s_hist[i]);
-    }
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
-}
-
-static void hist_push(const char *cmd)
-{
-    if (!cmd || !cmd[0]) return;
-    hist_ensure_loaded();
-    if (!s_hist) return;
-
+    if (!s_hist || !cmd || !cmd[0]) return;
     for (size_t i = 0; i < s_hist_cnt; i++) {
         if (strcmp(s_hist[i], cmd) == 0) {
             if (i + 1 < s_hist_cnt) {
@@ -1795,6 +1754,108 @@ static void hist_push(const char *cmd)
         s_hist_cnt = SSH_HIST_MAX - 1;
     }
     snprintf(s_hist[s_hist_cnt++], SSH_HIST_LEN, "%.*s", SSH_HIST_LEN - 1, cmd);
+}
+
+static bool hist_load_from_sd(bool merge_existing)
+{
+    if (!s_hist) {
+        s_hist = heap_caps_calloc(SSH_HIST_MAX, SSH_HIST_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_hist) s_hist = calloc(SSH_HIST_MAX, SSH_HIST_LEN);
+    }
+    if (!s_hist || !hal_sdcard_io_begin()) return false;
+
+    char (*pending)[SSH_HIST_LEN] = NULL;
+    size_t pending_cnt = 0;
+    if (merge_existing && s_hist_cnt > 0) {
+        pending = malloc(s_hist_cnt * SSH_HIST_LEN);
+        if (!pending) {
+            hal_sdcard_io_end();
+            return false;
+        }
+        memcpy(pending, s_hist, s_hist_cnt * SSH_HIST_LEN);
+        pending_cnt = s_hist_cnt;
+    }
+
+    errno = 0;
+    FILE *f = fopen(SSH_HIST_PATH, "rb");
+    if (!f) {
+        int err = errno;
+        hal_sdcard_io_end();
+        free(pending);
+        if (err == ENOENT) {
+            s_hist_loaded = true;
+            return true;
+        }
+        return false;
+    }
+
+    char (*disk_buf)[SSH_HIST_LEN] = calloc(SSH_HIST_MAX, SSH_HIST_LEN);
+    if (!disk_buf) {
+        fclose(f);
+        hal_sdcard_io_end();
+        free(pending);
+        return false;
+    }
+    size_t dcnt = 0;
+    char line[SSH_HIST_LEN];
+    while (dcnt < SSH_HIST_MAX && fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (n > 0) snprintf(disk_buf[dcnt++], SSH_HIST_LEN, "%s", line);
+    }
+    bool io_err = (ferror(f) != 0);
+    fclose(f);
+    hal_sdcard_io_end();
+
+    if (io_err) {
+        free(disk_buf);
+        free(pending);
+        return false;
+    }
+
+    s_hist_cnt = 0;
+    for (size_t i = 0; i < dcnt; i++) hist_append_unique_mem(disk_buf[i]);
+    for (size_t i = 0; i < pending_cnt; i++) hist_append_unique_mem(pending[i]);
+    free(disk_buf);
+    free(pending);
+    s_hist_loaded = true;
+    return true;
+}
+
+static void hist_ensure_loaded(void)
+{
+    if (s_hist_loaded) return;
+    hist_load_from_sd(true);
+}
+
+static void hist_save_sd(void)
+{
+    if (!s_hist || !hal_sdcard_is_mounted()) return;
+    /* Re-verify/merge on-disk history before replacing so a prior read failure
+     * or external sync update can never be overwritten with a partial list (A19). */
+    if (!hist_load_from_sd(true)) return;
+
+    mkdir(G3K_DIR_CONFIG, 0775);
+    size_t cap = s_hist_cnt * (SSH_HIST_LEN + 1) + 1;
+    char *buf = malloc(cap);
+    if (!buf) return;
+    size_t pos = 0;
+    for (size_t i = 0; i < s_hist_cnt; i++) {
+        size_t n = strlen(s_hist[i]);
+        memcpy(buf + pos, s_hist[i], n);
+        pos += n;
+        buf[pos++] = '\n';
+    }
+    hal_sdcard_write_file_atomic(SSH_HIST_PATH, buf, pos);
+    free(buf);
+}
+
+static void hist_push(const char *cmd)
+{
+    if (!cmd || !cmd[0]) return;
+    hist_ensure_loaded();
+    if (!s_hist) return;
+    hist_append_unique_mem(cmd);
     hist_save_sd();
 }
 

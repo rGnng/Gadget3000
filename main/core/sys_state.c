@@ -1,5 +1,6 @@
 #include "core/sys_state.h"
 #include "core/sd_config.h"
+#include "hal/hal_sdcard.h"
 #include "app_config.h"
 
 #include <string.h>
@@ -253,26 +254,49 @@ static bool s_sd_loaded = false;
 static void sd_save_worker(void *arg)
 {
     (void)arg;
+    uint32_t fail_backoff_ms = 0;
+
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        TickType_t start_tick = xTaskGetTickCount();
-        uint32_t target = s_sd_save_seq;
-        while (1) {
-            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(350)) == 0) {
-                break; /* Quiet for 350ms -> commit */
-            }
-            target = s_sd_save_seq;
-            if ((xTaskGetTickCount() - start_tick) >= pdMS_TO_TICKS(1500)) {
-                break; /* Max coalesce window reached */
+        bool pending = s_sd_loaded && (s_sd_save_seq != s_sd_saved_seq);
+        TickType_t wait_ticks = (pending && fail_backoff_ms > 0)
+                                ? pdMS_TO_TICKS(fail_backoff_ms) : portMAX_DELAY;
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, wait_ticks);
+
+        /* Debounce burst edits, but skip extra debounce when waking from a failure backoff */
+        if (notified > 0) {
+            TickType_t start_tick = xTaskGetTickCount();
+            while (1) {
+                if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(350)) == 0) {
+                    break; /* Quiet for 350ms -> commit */
+                }
+                if ((xTaskGetTickCount() - start_tick) >= pdMS_TO_TICKS(1500)) {
+                    break; /* Max coalesce window reached */
+                }
             }
         }
-        if (s_sd_loaded && target != s_sd_saved_seq) {
-            if (g3k_sd_config_save() == ESP_OK) {
-                s_sd_saved_seq = target;
-            }
+
+        uint32_t target = s_sd_save_seq;
+        if (!s_sd_loaded || target == s_sd_saved_seq) {
+            fail_backoff_ms = 0;
+            continue;
+        }
+
+        if (!hal_sdcard_is_mounted()) {
+            /* Sleep indefinitely while SD is offline; hal_sdcard remount or next edit wakes us */
+            fail_backoff_ms = 0;
+            continue;
+        }
+
+        if (g3k_sd_config_save() == ESP_OK) {
+            s_sd_saved_seq  = target;
+            fail_backoff_ms = 0;
             if (s_sd_save_seq != s_sd_saved_seq) {
                 xTaskNotifyGive(s_sd_save_task);
             }
+        } else {
+            /* Back off exponentially on persistent I/O failure instead of spinning every 350ms */
+            fail_backoff_ms = (fail_backoff_ms == 0) ? 1000 : (fail_backoff_ms * 2);
+            if (fail_backoff_ms > 30000) fail_backoff_ms = 30000;
         }
     }
 }
@@ -289,6 +313,8 @@ void g3k_state_flush_sd(void)
     if (target != s_sd_saved_seq) {
         if (g3k_sd_config_save() == ESP_OK) {
             s_sd_saved_seq = target;
+        } else if (s_sd_save_task) {
+            xTaskNotifyGive(s_sd_save_task);
         }
     }
 }

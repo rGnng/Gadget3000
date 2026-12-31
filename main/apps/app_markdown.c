@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
@@ -930,8 +931,6 @@ static bool write_document(const char *name)
         ui_shell_toast("No SD card");
         return false;
     }
-    hal_sdcard_ensure_default_dirs();
-    mkdir(s_cur_dir, 0775);
 
     char dst[sizeof(s_cur_path)];
     if (!name && !s_is_new_file && s_cur_path[0]) {
@@ -985,18 +984,28 @@ static bool write_document(const char *name)
         }
     }
 
-    /* Chunked streaming write: tmp -> fsync -> safe .bak swap */
-    char tmp_path[sizeof(s_cur_path) + 8];
-    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst);
-    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
-        hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Path too long");
-        return false;
-    }
+    /* Ensure destination directory exists only after destination path is validated */
+    mkdir(G3K_DIR_NOTES, 0775);
+    mkdir(s_cur_dir, 0775);
 
-    FILE *f = fopen(tmp_path, "wb");
+    /* Chunked streaming write: exclusive unique tmp -> fsync -> unique backup swap (A22) */
+    char tmp_path[sizeof(s_cur_path) + 20];
+    int fd = -1;
+    for (int seq = 0; seq < 100; seq++) {
+        int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.g3k_tmp%d", dst, seq);
+        if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Path too long");
+            return false;
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    FILE *f = (fd >= 0) ? fdopen(fd, "wb") : NULL;
     if (!f) {
         int err_no = errno;
+        if (fd >= 0) { close(fd); unlink(tmp_path); }
         ESP_LOGE(TAG, "Save failed '%s': errno=%d (%s)", tmp_path, err_no, strerror(err_no));
         hal_audio_play(HAL_SFX_ERROR);
         char emsg[64];
@@ -1030,17 +1039,23 @@ static bool write_document(const char *name)
         return false;
     }
 
-    /* Safe FATFS-compatible replace: move original to .bak first so rename failure
-     * can restore original and never destroys both original and temporary files. */
+    /* Safe FATFS-compatible replace: move original to a unique unowned backup path first
+     * so pre-existing manual .bak files are never removed or consumed (A22). */
     struct stat st;
     bool had_orig = (stat(dst, &st) == 0);
-    char bak_path[sizeof(s_cur_path) + 8];
-    snprintf(bak_path, sizeof(bak_path), "%s.bak", dst);
+    char bak_path[sizeof(s_cur_path) + 20] = "";
 
     if (had_orig) {
-        unlink(bak_path);
-        if (rename(dst, bak_path) != 0) {
-            ESP_LOGE(TAG, "Backup rename failed '%s' -> '%s' (keeping original & tmp)", dst, bak_path);
+        for (int seq = 0; seq < 100; seq++) {
+            int bn = snprintf(bak_path, sizeof(bak_path), "%s.g3k_bak%d", dst, seq);
+            if (bn < 0 || (size_t)bn >= sizeof(bak_path)) { bak_path[0] = '\0'; break; }
+            struct stat bst;
+            if (stat(bak_path, &bst) != 0 && errno == ENOENT) break;
+            bak_path[0] = '\0';
+        }
+        if (!bak_path[0] || rename(dst, bak_path) != 0) {
+            unlink(tmp_path);
+            ESP_LOGE(TAG, "Backup rename failed '%s' -> '%s' (keeping original)", dst, bak_path);
             hal_audio_play(HAL_SFX_ERROR);
             ui_shell_toast("Save backup failed");
             return false;

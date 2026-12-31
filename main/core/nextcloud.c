@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -679,6 +680,17 @@ static bool should_skip_name(const char *name)
                      strcasecmp(name + nlen - 4, ".bak") == 0)) {
         return true;
     }
+    static const char *const k_num_ext[] = { ".g3k_tmp", ".g3k_bak", ".nc_tmp", ".nc_bak" };
+    for (size_t i = 0; i < sizeof(k_num_ext) / sizeof(k_num_ext[0]); i++) {
+        const char *p = strstr(name, k_num_ext[i]);
+        if (p && p != name) {
+            p += strlen(k_num_ext[i]);
+            if (isdigit((unsigned char)*p)) {
+                while (isdigit((unsigned char)*p)) p++;
+                if (*p == '\0') return true;
+            }
+        }
+    }
     if (strcasecmp(name, "id_ecdsa") == 0 ||
         strcasecmp(name, "id_rsa") == 0   ||
         strcasecmp(name, "id_ed25519") == 0) {
@@ -1109,6 +1121,37 @@ static bool conflict_path(const char *path, char *out, size_t cap)
     return false;
 }
 
+static bool reserve_unique_backup_path(const char *base_path, char *out, size_t out_sz)
+{
+    for (int seq = 0; seq < 100; seq++) {
+        int n = snprintf(out, out_sz, "%s.nc_bak%d", base_path, seq);
+        if (n < 0 || (size_t)n >= out_sz) return false;
+        struct stat st;
+        if (stat(out, &st) != 0 && errno == ENOENT) return true;
+    }
+    return false;
+}
+
+static FILE *open_unique_staging_file(const char *base_path, char *out, size_t out_sz)
+{
+    for (int seq = 0; seq < 100; seq++) {
+        int n = snprintf(out, out_sz, "%s.nc_tmp%d", base_path, seq);
+        if (n < 0 || (size_t)n >= out_sz) return NULL;
+        int fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) {
+            FILE *f = fdopen(fd, "wb");
+            if (!f) {
+                close(fd);
+                unlink(out);
+                return NULL;
+            }
+            return f;
+        }
+        if (errno != EEXIST) return NULL;
+    }
+    return NULL;
+}
+
 /* No network or streaming I/O under the display lock. Recheck the file at
  * installation so an intervening Save cannot be replaced by an older download. */
 static bool install_download(const char *path, const char *tmp, char *backup,
@@ -1127,7 +1170,9 @@ static bool install_download(const char *path, const char *tmp, char *backup,
     if (exists) {
         if (preserve) {
             if (!conflict_path(path, backup, NC_PATH_MAX)) goto done;
-        } else if (unlink(backup) && errno != ENOENT) goto done;
+        } else if (!reserve_unique_backup_path(path, backup, NC_PATH_MAX + 16)) {
+            goto done;
+        }
         if (rename(path, backup)) goto done;
     }
     if (rename(tmp, path)) {
@@ -1173,8 +1218,8 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
     }
 
     build_dav_url(url, NC_URL_MAX, nc, rel_path, false);
-    snprintf(tmp_path, NC_PATH_MAX + 16, "%s.nc.tmp", local_path);
-    snprintf(bak_path, NC_PATH_MAX + 16, "%s.nc.bak", local_path);
+    tmp_path[0] = '\0';
+    bak_path[0] = '\0';
 
     esp_err_t err = ESP_FAIL;
     size_t got_total = 0;
@@ -1207,7 +1252,7 @@ static esp_err_t nc_download_file_from_rel(esp_http_client_handle_t cli,
                     err = ESP_FAIL;
                     break;
                 }
-                FILE *f = fopen(tmp_path, "wb");
+                FILE *f = open_unique_staging_file(local_path, tmp_path, NC_PATH_MAX + 16);
                 if (!f) {
                     hal_sdcard_io_end();
                     esp_http_client_close(cli);

@@ -323,12 +323,8 @@ static bool parse_open_meteo(const char *json, const char *city, float lat, floa
 
 static void save_weather_cache(const char *raw_json)
 {
-    if (!hal_sdcard_is_mounted() || !raw_json) return;
-    FILE *fp = fopen(WEATHER_CACHE_PATH, "wb");
-    if (fp) {
-        fwrite(raw_json, 1, strlen(raw_json), fp);
-        fclose(fp);
-    }
+    if (!raw_json) return;
+    hal_sdcard_write_file_atomic(WEATHER_CACHE_PATH, raw_json, strlen(raw_json));
 }
 
 static void load_weather_cache(void)

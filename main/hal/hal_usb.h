@@ -14,6 +14,7 @@ typedef void (*hal_usb_uvc_frame_cb_t)(const uint8_t *mjpeg_data, size_t len, ui
 
 /* Starts USB Host (Tab5 USB-A Host) + HID + CDC-ACM/VCP + UVC class drivers */
 esp_err_t hal_usb_init(void);
+void      hal_usb_debug_dump(void);
 
 /* USB-to-RS232/TTL (CDC-ACM / CP210x / CH34x / FTDI / PL2303) */
 esp_err_t hal_usb_serial_open(uint32_t baudrate, uint8_t data_bits, uint8_t parity, uint8_t stop_bits);

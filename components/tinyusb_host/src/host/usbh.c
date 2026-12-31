@@ -2702,6 +2702,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   }
 
   if (is_enum_failed) {
+    TU_LOG1("USBH enum failed: daddr=%u state=%u res=%u\r\n",
+            (unsigned)daddr, (unsigned)state, (unsigned)(xfer ? xfer->result : 99));
     enum_failed();
   }
 }

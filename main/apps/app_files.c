@@ -535,9 +535,10 @@ static void render_del_modal_rows(void)
     if (!s_modal_list) return;
     lv_obj_clean(s_modal_list);
     lv_group_t *g = hal_input_get_group();
-    const char *labels[2] = { "Cancel", "Delete" };
+    static const char *const labels[2] = { "Cancel",  "Delete"  };
+    static const char *const rights[2] = { "N / Esc", "Del / Y" };
     for (int i = 0; i < 2; i++) {
-        lv_obj_t *row = g3k_ui_menu_row(s_modal_list, labels[i], "", i == s_del_idx, false, 48,
+        lv_obj_t *row = g3k_ui_menu_row(s_modal_list, labels[i], rights[i], i == s_del_idx, false, 48,
                                         on_del_row_click, (void *)(intptr_t)i);
         if (g) lv_group_remove_obj(row);
     }
@@ -579,12 +580,18 @@ static void text_modal_commit_cb(const char *utf8, void *ctx)
 static bool del_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
     (void)mod; (void)hid; (void)ctx;
-    if (lv_key == LV_KEY_ESC) {
+    if (lv_key == LV_KEY_ESC || lv_key == 'n' || lv_key == 'N') {
         hal_audio_play(HAL_SFX_BACK);
         close_modal();
         return true;
     }
-    if (lv_key == LV_KEY_UP || lv_key == LV_KEY_DOWN) {
+    if (lv_key == LV_KEY_DEL || lv_key == 'y' || lv_key == 'Y' || lv_key == 'd' || lv_key == 'D') {
+        s_del_idx = 1;
+        confirm_delete_modal();
+        return true;
+    }
+    if (lv_key == LV_KEY_UP || lv_key == LV_KEY_DOWN ||
+        lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV) {
         s_del_idx ^= 1;
         hal_audio_play(HAL_SFX_NAV);
         render_del_modal_rows();
@@ -756,9 +763,10 @@ static void open_delete_modal(void)
     ui_shell_set_custom_input(del_modal_key_cb, NULL, s_modal_scrim);
 
     const g3k_hint_t h[] = {
+        { "Del/Y",   "Delete" },
+        { "N/Esc",   "Cancel" },
         { "Up/Down", "Select" },
         { "Enter",   "Confirm" },
-        { "Esc",     "Cancel" },
     };
     ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
 }

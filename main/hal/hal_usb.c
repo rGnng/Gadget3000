@@ -19,6 +19,7 @@
 #include "esp_private/usb_phy.h"
 #include "tusb.h"
 #include "host/usbh_pvt.h"
+#include "host/hcd.h"
 
 static const char *TAG = "hal_usb";
 
@@ -48,18 +49,63 @@ typedef enum {
 } hid_kind_t;
 
 #define MAX_HID_SLOTS        8
+#define MAX_KBD_KEYS         16
+#define MAX_KBD_REPORTS      4
 #define HID_REPEAT_DELAY_US  380000LL
 #define HID_REPEAT_PERIOD_US  65000LL
 
 typedef struct {
-    bool       in_use;
-    uint8_t    daddr;
-    uint8_t    idx;
-    hid_kind_t kind;
-    uint8_t    prev_keys[6];
-    uint8_t    rep_mod;
-    uint8_t    rep_code;
-    int64_t    rep_next_us;
+    uint8_t  report_id;      /* 0 = no report ID byte; 1..255 = report[0] must match */
+    bool     has_mod;
+    uint16_t mod_bit_off;    /* Bit offset in payload (after report_id if any) */
+    uint8_t  mod_bit_cnt;    /* Usually 8 (usages 0xE0..0xE7) */
+    bool     has_array;      /* 6KRO / NKRO keycode array */
+    uint16_t arr_bit_off;
+    uint8_t  arr_count;
+    bool     has_bitmap;     /* NKRO 1-bit-per-key bitmap */
+    uint16_t bmp_bit_off;
+    uint16_t bmp_bit_cnt;
+    uint16_t bmp_usage_min;
+    uint16_t total_bytes;    /* Payload size in bytes (excluding report_id) */
+} g3k_hid_kbd_layout_t;
+
+typedef struct {
+    bool     valid;
+    uint8_t  report_id;      /* 0 = no report ID byte; 1..255 = report[0] must match */
+    uint16_t btn_bit_off;
+    uint8_t  btn_bit_cnt;
+    bool     has_xy;
+    uint16_t x_bit_off;
+    uint8_t  x_bit_size;
+    uint16_t y_bit_off;
+    uint8_t  y_bit_size;
+    bool     has_wheel;
+    uint16_t wheel_bit_off;
+    uint8_t  wheel_bit_size;
+    uint16_t total_bytes;    /* Payload size in bytes (excluding report_id) */
+} g3k_hid_mouse_layout_t;
+
+typedef struct {
+    bool                   in_use;
+    uint8_t                daddr;
+    uint8_t                idx;
+    hid_kind_t             kind;
+    uint8_t                itf_protocol;  /* HID_ITF_PROTOCOL_NONE / KEYBOARD / MOUSE */
+    uint8_t                protocol_mode; /* HID_PROTOCOL_BOOT (0) or HID_PROTOCOL_REPORT (1) */
+    bool                   seen_boot_kbd; /* Device sends 8-byte Boot reports even if SET_PROTOCOL stalled */
+    uint8_t                kbd_report_cnt;
+    g3k_hid_kbd_layout_t   kbd_reports[MAX_KBD_REPORTS];
+    g3k_hid_mouse_layout_t mouse_report;
+    uint8_t            prev_mod;
+    uint8_t            prev_keys[MAX_KBD_KEYS];
+    uint8_t            rep_mod;
+    uint8_t            rep_code;
+    int64_t            rep_next_us;
+    uint32_t           rx_cnt;
+    uint32_t           fail_cnt;
+    uint8_t            last_fail;
+    uint16_t           last_len;
+    uint8_t            last_raw[12];
 } hid_slot_t;
 
 static hid_slot_t s_hid_slots[MAX_HID_SLOTS];
@@ -212,6 +258,259 @@ static bool report_desc_has_keyboard(const uint8_t *desc, size_t len)
     return false;
 }
 
+static uint32_t hid_get_bits_u(const uint8_t *buf, uint16_t buf_len, uint16_t bit_off, uint8_t bit_size)
+{
+    if (!buf || bit_size == 0 || bit_size > 32) return 0;
+    uint32_t val = 0;
+    for (uint8_t i = 0; i < bit_size; i++) {
+        uint16_t b = (uint16_t)(bit_off + i);
+        uint16_t byte_i = (uint16_t)(b >> 3);
+        if (byte_i >= buf_len) break;
+        if ((buf[byte_i] >> (b & 7)) & 1u) {
+            val |= (1u << i);
+        }
+    }
+    return val;
+}
+
+static int32_t hid_get_bits_s(const uint8_t *buf, uint16_t buf_len, uint16_t bit_off, uint8_t bit_size)
+{
+    uint32_t u = hid_get_bits_u(buf, buf_len, bit_off, bit_size);
+    if (bit_size > 0 && bit_size < 32 && (u & (1u << (bit_size - 1)))) {
+        u |= (~0u << bit_size);
+    }
+    return (int32_t)u;
+}
+
+static int8_t clamp_i8(int32_t v)
+{
+    if (v > 127)  return 127;
+    if (v < -128) return -128;
+    return (int8_t)v;
+}
+
+/* Parse HID Report Descriptor to extract Report-protocol keyboard (6KRO array +
+ * NKRO bitmap, arbitrary Report IDs, optional reserved byte) and mouse layouts. */
+static void parse_hid_kbd_mouse_desc(const uint8_t *desc, uint16_t len, hid_slot_t *slot)
+{
+    if (!desc || len == 0 || !slot) return;
+
+    typedef struct {
+        uint16_t usage_page;
+        uint16_t report_size;
+        uint16_t report_count;
+        uint8_t  report_id;
+    } hid_global_t;
+
+    hid_global_t g = {0};
+    hid_global_t gstack[4];
+    int gsp = 0;
+
+    uint32_t local_usages[16];
+    uint8_t  local_usage_cnt = 0;
+    uint32_t usage_min = 0, usage_max = 0;
+    bool     has_umin = false, has_umax = false;
+
+    uint16_t coll_depth     = 0;
+    uint16_t app_usage_page = 0;
+    uint16_t app_usage      = 0;
+
+    /* Per-Report-ID running Input bit offset (Output/Feature do not advance Input offset) */
+    struct { uint8_t id; bool used; uint16_t bits; } in_off[16];
+    memset(in_off, 0, sizeof(in_off));
+
+    uint16_t pos = 0;
+    while (pos < len) {
+        uint8_t hdr = desc[pos++];
+        if (hdr == 0xFE) {
+            if (pos >= len) break;
+            uint16_t skip = (uint16_t)(2u + desc[pos]);
+            if (skip > (uint16_t)(len - pos)) break;
+            pos = (uint16_t)(pos + skip);
+            continue;
+        }
+        uint8_t sz = hdr & 0x03;
+        if (sz == 3) sz = 4;
+        uint8_t type = (hdr >> 2) & 0x03;
+        uint8_t tag  = (hdr >> 4) & 0x0F;
+        if (sz > (uint16_t)(len - pos)) break;
+
+        uint32_t uval = 0;
+        for (uint8_t i = 0; i < sz; i++) {
+            uval |= ((uint32_t)desc[pos + i]) << (8u * i);
+        }
+        pos = (uint16_t)(pos + sz);
+
+        if (type == 1) { /* Global */
+            switch (tag) {
+            case 0x0: g.usage_page   = (uint16_t)uval; break;
+            case 0x7: g.report_size  = (uint16_t)uval; break;
+            case 0x8: g.report_id    = (uint8_t)uval;  break;
+            case 0x9: g.report_count = (uint16_t)uval; break;
+            case 0xA: if (gsp < 4) gstack[gsp++] = g;  break;
+            case 0xB: if (gsp > 0) g = gstack[--gsp];  break;
+            default: break;
+            }
+        } else if (type == 2) { /* Local */
+            switch (tag) {
+            case 0x0:
+                if (local_usage_cnt < 16) local_usages[local_usage_cnt++] = uval;
+                break;
+            case 0x1: usage_min = uval; has_umin = true; break;
+            case 0x2: usage_max = uval; has_umax = true; break;
+            default: break;
+            }
+        } else if (type == 0) { /* Main */
+            if (tag == 0xA) { /* Collection */
+                if (coll_depth == 0) {
+                    uint32_t u0 = (local_usage_cnt > 0) ? local_usages[0] : (has_umin ? usage_min : 0);
+                    app_usage_page = (u0 > 0xFFFFu) ? (uint16_t)(u0 >> 16) : g.usage_page;
+                    app_usage      = (uint16_t)(u0 & 0xFFFFu);
+                }
+                coll_depth++;
+            } else if (tag == 0xC) { /* End Collection */
+                if (coll_depth > 0) coll_depth--;
+            } else if (tag == 0x8) { /* Input */
+                /* Find/create per-Report-ID Input bit offset */
+                int oi = -1;
+                for (int i = 0; i < 16; i++) {
+                    if (in_off[i].used && in_off[i].id == g.report_id) { oi = i; break; }
+                }
+                if (oi < 0) {
+                    for (int i = 0; i < 16; i++) {
+                        if (!in_off[i].used) {
+                            in_off[i].used = true;
+                            in_off[i].id   = g.report_id;
+                            in_off[i].bits = 0;
+                            oi = i;
+                            break;
+                        }
+                    }
+                }
+                uint16_t bit_off    = (oi >= 0) ? in_off[oi].bits : 0;
+                uint32_t field_bits = (uint32_t)g.report_size * (uint32_t)g.report_count;
+                bool     is_const   = (uval & 0x01u) != 0;
+                bool     is_var     = (uval & 0x02u) != 0;
+
+                if (!is_const && field_bits > 0) {
+                    uint16_t eff_page = g.usage_page;
+                    uint16_t umin16   = (uint16_t)(usage_min & 0xFFFFu);
+                    if (has_umin && usage_min > 0xFFFFu) eff_page = (uint16_t)(usage_min >> 16);
+                    else if (local_usage_cnt > 0 && local_usages[0] > 0xFFFFu) eff_page = (uint16_t)(local_usages[0] >> 16);
+
+                    /* Keyboard input items (Usage Page 0x07) */
+                    if (eff_page == 0x07) {
+                        g3k_hid_kbd_layout_t *kr = NULL;
+                        for (uint8_t i = 0; i < slot->kbd_report_cnt; i++) {
+                            if (slot->kbd_reports[i].report_id == g.report_id) {
+                                kr = &slot->kbd_reports[i];
+                                break;
+                            }
+                        }
+                        if (!kr && slot->kbd_report_cnt < MAX_KBD_REPORTS) {
+                            kr = &slot->kbd_reports[slot->kbd_report_cnt++];
+                            memset(kr, 0, sizeof(*kr));
+                            kr->report_id = g.report_id;
+                        }
+                        if (kr) {
+                            uint16_t first_u = has_umin ? umin16
+                                               : (local_usage_cnt > 0 ? (uint16_t)(local_usages[0] & 0xFFFFu) : 0);
+                            if (is_var && g.report_size == 1 && first_u == 0xE0 && g.report_count <= 8) {
+                                kr->has_mod     = true;
+                                kr->mod_bit_off = bit_off;
+                                kr->mod_bit_cnt = (uint8_t)g.report_count;
+                            } else if (is_var && g.report_size == 1 && g.report_count >= 16) {
+                                if (!kr->has_bitmap) {
+                                    kr->has_bitmap    = true;
+                                    kr->bmp_bit_off   = bit_off;
+                                    kr->bmp_bit_cnt   = g.report_count;
+                                    kr->bmp_usage_min = first_u;
+                                }
+                            } else if (!is_var && g.report_size == 8 && g.report_count >= 1) {
+                                kr->has_array   = true;
+                                kr->arr_bit_off = bit_off;
+                                kr->arr_count   = (g.report_count > MAX_KBD_KEYS) ? MAX_KBD_KEYS : (uint8_t)g.report_count;
+                            }
+                        }
+                    }
+
+                    /* Mouse input items (inside Generic Desktop Mouse collection) */
+                    if (app_usage_page == 0x01 && app_usage == 0x02) {
+                        g3k_hid_mouse_layout_t *mr = &slot->mouse_report;
+                        if (!mr->valid || mr->report_id == g.report_id) {
+                            if (!mr->valid) {
+                                memset(mr, 0, sizeof(*mr));
+                                mr->valid     = true;
+                                mr->report_id = g.report_id;
+                            }
+                            if (eff_page == 0x09 && is_var && g.report_size == 1 && mr->btn_bit_cnt == 0) {
+                                mr->btn_bit_off = bit_off;
+                                mr->btn_bit_cnt = (g.report_count > 8) ? 8 : (uint8_t)g.report_count;
+                            } else if (eff_page == 0x01 && is_var && g.report_size > 0 && g.report_size <= 32) {
+                                for (uint16_t k = 0; k < g.report_count; k++) {
+                                    uint16_t u = 0;
+                                    if (k < local_usage_cnt) {
+                                        u = (uint16_t)(local_usages[k] & 0xFFFFu);
+                                    } else if (has_umin && has_umax) {
+                                        u = (uint16_t)(umin16 + k);
+                                    } else if (local_usage_cnt > 0) {
+                                        u = (uint16_t)(local_usages[local_usage_cnt - 1] & 0xFFFFu);
+                                    }
+                                    uint16_t foff = (uint16_t)(bit_off + k * g.report_size);
+                                    if (u == 0x30) {
+                                        mr->has_xy     = true;
+                                        mr->x_bit_off  = foff;
+                                        mr->x_bit_size = (uint8_t)g.report_size;
+                                    } else if (u == 0x31) {
+                                        mr->has_xy     = true;
+                                        mr->y_bit_off  = foff;
+                                        mr->y_bit_size = (uint8_t)g.report_size;
+                                    } else if (u == 0x38) {
+                                        mr->has_wheel      = true;
+                                        mr->wheel_bit_off  = foff;
+                                        mr->wheel_bit_size = (uint8_t)g.report_size;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (oi >= 0) {
+                    uint32_t nb = (uint32_t)in_off[oi].bits + field_bits;
+                    in_off[oi].bits = (nb > 0xFFFFu) ? 0xFFFFu : (uint16_t)nb;
+                }
+            }
+
+            /* Main items clear Local state (HID 1.11 6.2.2.8) */
+            local_usage_cnt = 0;
+            usage_min = usage_max = 0;
+            has_umin = has_umax = false;
+        }
+    }
+
+    /* Finalize total_bytes for parsed keyboard & mouse reports */
+    for (uint8_t i = 0; i < slot->kbd_report_cnt; i++) {
+        for (int j = 0; j < 16; j++) {
+            if (in_off[j].used && in_off[j].id == slot->kbd_reports[i].report_id) {
+                slot->kbd_reports[i].total_bytes = (uint16_t)((in_off[j].bits + 7u) / 8u);
+                break;
+            }
+        }
+    }
+    if (slot->mouse_report.valid) {
+        for (int j = 0; j < 16; j++) {
+            if (in_off[j].used && in_off[j].id == slot->mouse_report.report_id) {
+                slot->mouse_report.total_bytes = (uint16_t)((in_off[j].bits + 7u) / 8u);
+                break;
+            }
+        }
+        if (!slot->mouse_report.has_xy && slot->mouse_report.btn_bit_cnt == 0) {
+            slot->mouse_report.valid = false;
+        }
+    }
+}
+
 static void update_hid_counts(void)
 {
     uint8_t kbd = 0, scn = 0, mse = 0, pad = 0;
@@ -306,7 +605,7 @@ static void hid_repeat_task(void *arg)
             int64_t next = slot->rep_next_us;
             if (code != 0 && next > 0 && now >= next) {
                 bool still_held = false;
-                for (int k = 0; k < 6; k++) {
+                for (int k = 0; k < MAX_KBD_KEYS; k++) {
                     if (slot->prev_keys[k] == code) { still_held = true; break; }
                 }
                 if (still_held) {
@@ -465,14 +764,35 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *desc_report,
     }
 
     memset(slot, 0, sizeof(*slot));
-    slot->in_use = true;
-    slot->daddr  = dev_addr;
-    slot->idx    = idx;
-    slot->kind   = kind;
+    slot->in_use        = true;
+    slot->daddr         = dev_addr;
+    slot->idx           = idx;
+    slot->kind          = kind;
+    slot->itf_protocol  = proto;
+    slot->protocol_mode = tuh_hid_get_protocol(dev_addr, idx);
 
-    ESP_LOGI(TAG, "HID mounted: daddr=%u idx=%u VID=0x%04X PID=0x%04X proto=%u kind=%d",
+    if (desc_report && desc_len > 0 &&
+        (kind == HID_KIND_KEYBOARD || kind == HID_KIND_SCANNER || kind == HID_KIND_MOUSE)) {
+        parse_hid_kbd_mouse_desc(desc_report, desc_len, slot);
+    }
+
+    ESP_LOGI(TAG, "HID mounted: daddr=%u idx=%u VID=0x%04X PID=0x%04X proto=%u mode=%s kind=%d kbd_reps=%u mse_rep=%d(id=%u,sz=%u)",
              (unsigned)dev_addr, (unsigned)idx, (unsigned)vid, (unsigned)pid,
-             (unsigned)proto, (int)kind);
+             (unsigned)proto,
+             slot->protocol_mode == HID_PROTOCOL_BOOT ? "BOOT" : "REPORT",
+             (int)kind, (unsigned)slot->kbd_report_cnt,
+             (int)slot->mouse_report.valid,
+             (unsigned)slot->mouse_report.report_id,
+             (unsigned)slot->mouse_report.total_bytes);
+    for (uint8_t r = 0; r < slot->kbd_report_cnt; r++) {
+        const g3k_hid_kbd_layout_t *kr = &slot->kbd_reports[r];
+        ESP_LOGI(TAG, "  kbd_rep[%u]: id=0x%02X mod=%d@%u arr=%d(%u@%u) bmp=%d(%u@%u umin=0x%02X) bytes=%u",
+                 (unsigned)r, (unsigned)kr->report_id,
+                 (int)kr->has_mod, (unsigned)kr->mod_bit_off,
+                 (int)kr->has_array, (unsigned)kr->arr_count, (unsigned)kr->arr_bit_off,
+                 (int)kr->has_bitmap, (unsigned)kr->bmp_bit_cnt, (unsigned)kr->bmp_bit_off,
+                 (unsigned)kr->bmp_usage_min, (unsigned)kr->total_bytes);
+    }
     update_hid_counts();
 
     if (kind == HID_KIND_GAMEPAD) {
@@ -526,6 +846,151 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t idx)
     }
 }
 
+static bool decode_kbd_report(hid_slot_t *slot, const uint8_t *report, uint16_t len,
+                              uint8_t *mod_out, uint8_t keys_out[MAX_KBD_KEYS], int *key_cnt_out,
+                              bool *rollover_out)
+{
+    uint8_t mod = 0;
+    int     cnt = 0;
+    bool    rollover = false;
+
+    /* 1. Standard 8-byte Boot Protocol keyboard report (either confirmed BOOT mode,
+     *    or a Boot-subclass keyboard that already sent an 8-byte Boot report despite
+     *    stalling SET_PROTOCOL(BOOT), e.g. Keychron Ultra-Link 8K) */
+    if (len == 8 && (slot->protocol_mode == HID_PROTOCOL_BOOT || slot->seen_boot_kbd)) {
+        mod = report[0];
+        bool all_ro = true;
+        for (int k = 0; k < 6; k++) {
+            uint8_t code = report[2 + k];
+            if (code != 1) all_ro = false;
+            if (code >= 4 && cnt < MAX_KBD_KEYS) keys_out[cnt++] = code;
+        }
+        rollover = all_ro;
+        *mod_out      = mod;
+        *key_cnt_out  = cnt;
+        *rollover_out = rollover;
+        return true;
+    }
+
+    /* 2. Parsed Report-protocol keyboard descriptor (supports arbitrary Report IDs,
+     *    6KRO without reserved byte, multi-KRO arrays, and NKRO bitmaps) */
+    if (slot->kbd_report_cnt > 0) {
+        const g3k_hid_kbd_layout_t *kr = NULL;
+        const uint8_t *payload = report;
+        uint16_t       pay_len = len;
+
+        /* First match explicit non-zero Report ID (requiring expected payload length) */
+        for (uint8_t i = 0; i < slot->kbd_report_cnt; i++) {
+            uint16_t min_len = (slot->kbd_reports[i].total_bytes > 0)
+                               ? (uint16_t)(1u + slot->kbd_reports[i].total_bytes) : 2u;
+            if (slot->kbd_reports[i].report_id != 0 &&
+                slot->kbd_reports[i].report_id == report[0] && len >= min_len) {
+                kr      = &slot->kbd_reports[i];
+                payload = report + 1;
+                pay_len = (uint16_t)(len - 1);
+                break;
+            }
+        }
+        /* Otherwise match report_id == 0 (no Report ID prefix) */
+        if (!kr) {
+            for (uint8_t i = 0; i < slot->kbd_report_cnt; i++) {
+                if (slot->kbd_reports[i].report_id == 0) {
+                    kr      = &slot->kbd_reports[i];
+                    payload = report;
+                    pay_len = len;
+                    break;
+                }
+            }
+        }
+        /* Some Boot-subclass wireless receivers stall SET_PROTOCOL(BOOT) yet still emit
+         * standard 8-byte Boot keyboard reports [mod, 0x00, k0..k5] with no Report ID. */
+        if (!kr && len == 8 && slot->itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
+            slot->seen_boot_kbd = true;
+            mod = report[0];
+            bool all_ro = true;
+            for (int k = 0; k < 6; k++) {
+                uint8_t code = report[2 + k];
+                if (code != 1) all_ro = false;
+                if (code >= 4 && cnt < MAX_KBD_KEYS) keys_out[cnt++] = code;
+            }
+            *mod_out      = mod;
+            *key_cnt_out  = cnt;
+            *rollover_out = all_ro;
+            return true;
+        }
+        if (!kr) {
+            /* Non-keyboard report on a shared HID interface (e.g. Consumer Control ID 0x0C) */
+            return false;
+        }
+
+        if (kr->has_mod) {
+            mod = (uint8_t)hid_get_bits_u(payload, pay_len, kr->mod_bit_off, kr->mod_bit_cnt);
+        }
+        if (kr->has_array) {
+            bool all_ro = (kr->arr_count > 0);
+            for (uint8_t k = 0; k < kr->arr_count; k++) {
+                uint8_t code = (uint8_t)hid_get_bits_u(payload, pay_len,
+                                                       (uint16_t)(kr->arr_bit_off + k * 8u), 8);
+                if (code != 1) all_ro = false;
+                if (code >= 4 && cnt < MAX_KBD_KEYS) keys_out[cnt++] = code;
+            }
+            if (all_ro) rollover = true;
+        }
+        if (kr->has_bitmap) {
+            for (uint16_t b = 0; b < kr->bmp_bit_cnt; b++) {
+                uint16_t bit = (uint16_t)(kr->bmp_bit_off + b);
+                uint16_t bi  = (uint16_t)(bit >> 3);
+                if (bi >= pay_len) break;
+                if ((payload[bi] >> (bit & 7)) & 1u) {
+                    uint16_t usage = (uint16_t)(kr->bmp_usage_min + b);
+                    if (!kr->has_mod && usage >= 0xE0 && usage <= 0xE7) {
+                        mod |= (uint8_t)(1u << (usage - 0xE0));
+                    } else if (usage >= 4 && usage <= 0xFF && cnt < MAX_KBD_KEYS) {
+                        keys_out[cnt++] = (uint8_t)usage;
+                    }
+                }
+            }
+        }
+
+        *mod_out      = mod;
+        *key_cnt_out  = cnt;
+        *rollover_out = rollover;
+        return true;
+    }
+
+    /* 3. Legacy fallback if Report Descriptor was unavailable */
+    if (len < 8) return false;
+    const uint8_t *rep = (len == 9 && report[0] >= 1 && report[0] <= 4) ? (report + 1) : report;
+    mod = rep[0];
+    bool all_ro = true;
+    for (int k = 0; k < 6; k++) {
+        uint8_t code = rep[2 + k];
+        if (code != 1) all_ro = false;
+        if (code >= 4 && cnt < MAX_KBD_KEYS) keys_out[cnt++] = code;
+    }
+    *mod_out      = mod;
+    *key_cnt_out  = cnt;
+    *rollover_out = all_ro;
+    return true;
+}
+
+void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t idx, xfer_result_t result)
+{
+    hid_slot_t *slot = find_hid_slot(dev_addr, idx);
+    if (slot) {
+        slot->fail_cnt++;
+        slot->last_fail = (uint8_t)result;
+    }
+    ESP_LOGW(TAG, "HID report failed: daddr=%u idx=%u res=%d",
+             (unsigned)dev_addr, (unsigned)idx, (int)result);
+    if (result != XFER_RESULT_STALLED && result != XFER_RESULT_ABORTED) {
+        if (!tuh_hid_receive_report(dev_addr, idx)) {
+            ESP_LOGW(TAG, "HID re-arm after fail failed: daddr=%u idx=%u",
+                     (unsigned)dev_addr, (unsigned)idx);
+        }
+    }
+}
+
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report, uint16_t len)
 {
     hid_slot_t *slot = find_hid_slot(dev_addr, idx);
@@ -534,22 +999,50 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
         return;
     }
 
-    if ((slot->kind == HID_KIND_KEYBOARD || slot->kind == HID_KIND_SCANNER) && len >= 8) {
-        const uint8_t *rep = (len == 9 && report[0] >= 1 && report[0] <= 4) ? (report + 1) : report;
-        uint8_t mod = rep[0];
+    slot->rx_cnt++;
+    slot->last_len = len;
+    uint16_t cp = (len < sizeof(slot->last_raw)) ? len : (uint16_t)sizeof(slot->last_raw);
+    memcpy(slot->last_raw, report, cp);
+
+    if (slot->kind == HID_KIND_KEYBOARD || slot->kind == HID_KIND_SCANNER) {
+        uint8_t mod = 0;
+        uint8_t cur_keys[MAX_KBD_KEYS];
+        memset(cur_keys, 0, sizeof(cur_keys));
+        int  cur_cnt  = 0;
+        bool rollover = false;
+
+        if (!decode_kbd_report(slot, report, len, &mod, cur_keys, &cur_cnt, &rollover)) {
+            ESP_LOGD(TAG, "HID kbd ignored: idx=%u len=%u b0=0x%02X b1=0x%02X",
+                     (unsigned)idx, (unsigned)len, (unsigned)report[0],
+                     (unsigned)(len > 1 ? report[1] : 0));
+            tuh_hid_receive_report(dev_addr, idx);
+            return;
+        }
+        if (rollover) {
+            tuh_hid_receive_report(dev_addr, idx);
+            return;
+        }
+
+        /* Wake Tab5 if a modifier key is newly pressed while asleep */
+        if ((mod & ~slot->prev_mod) != 0) {
+            hal_power_wake_if_asleep();
+        }
+        slot->prev_mod = mod;
 
         /* Reserve Alt+Z (menu), Alt+Q (exit), and Alt+P / PrintScreen (screenshot) even during raw capture */
         bool has_local_chord = false;
         bool has_alt = (mod & (HAL_MOD_LALT | HAL_MOD_RALT)) != 0;
-        for (int k = 0; k < 6; k++) {
-            uint8_t kc = rep[2 + k];
+        for (int k = 0; k < cur_cnt; k++) {
+            uint8_t kc = cur_keys[k];
             if (kc == 0x46 || (has_alt && (kc == 0x1D || kc == 0x14 || kc == 0x13))) {
                 has_local_chord = true;
                 break;
             }
         }
-        if (!has_local_chord && hal_input_dispatch_raw_kbd(mod, &rep[2], false)) {
-            memcpy(slot->prev_keys, &rep[2], 6);
+        uint8_t raw6[6] = {0};
+        for (int k = 0; k < cur_cnt && k < 6; k++) raw6[k] = cur_keys[k];
+        if (!has_local_chord && hal_input_dispatch_raw_kbd(mod, raw6, false)) {
+            memcpy(slot->prev_keys, cur_keys, MAX_KBD_KEYS);
             slot->rep_code    = 0;
             slot->rep_next_us = 0;
             tuh_hid_receive_report(dev_addr, idx);
@@ -559,12 +1052,12 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
         uint8_t newest_code = 0;
         bool rep_still_down = false;
 
-        for (int k = 0; k < 6; k++) {
-            uint8_t code = rep[2 + k];
+        for (int k = 0; k < cur_cnt; k++) {
+            uint8_t code = cur_keys[k];
             if (code == 0 || code == 1) continue;
             if (code == slot->rep_code) rep_still_down = true;
             bool was_down = false;
-            for (int p = 0; p < 6; p++) {
+            for (int p = 0; p < MAX_KBD_KEYS; p++) {
                 if (slot->prev_keys[p] == code) {
                     was_down = true;
                     break;
@@ -575,7 +1068,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
                 newest_code = code;
             }
         }
-        memcpy(slot->prev_keys, &rep[2], 6);
+        memcpy(slot->prev_keys, cur_keys, MAX_KBD_KEYS);
 
         if (slot->kind == HID_KIND_KEYBOARD) {
             if (newest_code != 0) {
@@ -590,10 +1083,45 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
             }
         }
     } else if (slot->kind == HID_KIND_MOUSE && len >= 3) {
-        uint8_t btns = report[0] & 0x07;
-        int8_t dx = (int8_t)report[1];
-        int8_t dy = (int8_t)report[2];
-        int8_t wh = (len >= 4) ? (int8_t)report[3] : 0;
+        const g3k_hid_mouse_layout_t *mr = &slot->mouse_report;
+        bool use_report_desc = false;
+        if (mr->valid) {
+            if (slot->protocol_mode == HID_PROTOCOL_REPORT) {
+                if (mr->report_id == 0 || (len >= 2 && report[0] == mr->report_id)) {
+                    use_report_desc = true;
+                } else {
+                    /* Ignore unrelated Report IDs on a shared mouse interface */
+                    tuh_hid_receive_report(dev_addr, idx);
+                    return;
+                }
+            } else if (mr->report_id != 0 && report[0] == mr->report_id &&
+                       len > 4 && len == (uint16_t)(1u + mr->total_bytes)) {
+                /* Some receivers send an initial Report-protocol packet even after SET_PROTOCOL(BOOT) */
+                use_report_desc = true;
+            }
+        }
+
+        uint8_t btns = 0;
+        int8_t  dx = 0, dy = 0, wh = 0;
+        if (use_report_desc) {
+            const uint8_t *pay = (mr->report_id != 0) ? (report + 1) : report;
+            uint16_t       plen = (mr->report_id != 0) ? (uint16_t)(len - 1) : len;
+            if (mr->btn_bit_cnt > 0) {
+                btns = (uint8_t)(hid_get_bits_u(pay, plen, mr->btn_bit_off, mr->btn_bit_cnt) & 0x07u);
+            }
+            if (mr->has_xy) {
+                dx = clamp_i8(hid_get_bits_s(pay, plen, mr->x_bit_off, mr->x_bit_size));
+                dy = clamp_i8(hid_get_bits_s(pay, plen, mr->y_bit_off, mr->y_bit_size));
+            }
+            if (mr->has_wheel) {
+                wh = clamp_i8(hid_get_bits_s(pay, plen, mr->wheel_bit_off, mr->wheel_bit_size));
+            }
+        } else {
+            btns = report[0] & 0x07;
+            dx   = (int8_t)report[1];
+            dy   = (int8_t)report[2];
+            wh   = (len >= 4) ? (int8_t)report[3] : 0;
+        }
         if (!hal_input_dispatch_raw_mouse(btns, dx, dy, wh)) {
             hal_input_push_mouse(dx, dy, (btns & 0x01) != 0, wh);
         }
@@ -816,6 +1344,34 @@ esp_err_t hal_usb_uvc_start(uint16_t width, uint16_t height, uint8_t fps, hal_us
 void hal_usb_uvc_stop(void)
 {
     tusb_uvc_stop();
+}
+
+void hal_usb_debug_dump(void)
+{
+    bool conn = hcd_port_connect_status(G3K_TUH_RHPORT);
+    tusb_speed_t sp = hcd_port_speed_get(G3K_TUH_RHPORT);
+    printf("@USB rhport=%d conn=%d speed=%s\n", G3K_TUH_RHPORT, (int)conn, speed_str(sp));
+    for (uint8_t d = 1; d <= CFG_TUH_DEVICE_MAX; d++) {
+        if (tuh_mounted(d)) {
+            uint16_t vid = 0, pid = 0;
+            tuh_vid_pid_get(d, &vid, &pid);
+            printf("@USB_DEV daddr=%u VID=0x%04X PID=0x%04X\n", (unsigned)d, (unsigned)vid, (unsigned)pid);
+        }
+    }
+    for (int i = 0; i < MAX_HID_SLOTS; i++) {
+        const hid_slot_t *s = &s_hid_slots[i];
+        if (!s->in_use) continue;
+        printf("@USB_HID slot=%d daddr=%u idx=%u kind=%d mode=%s ready=%d rx=%lu fail=%lu(%u) last_len=%u raw=%02X %02X %02X %02X %02X %02X %02X %02X\n",
+               i, (unsigned)s->daddr, (unsigned)s->idx, (int)s->kind,
+               s->protocol_mode == HID_PROTOCOL_BOOT ? "BOOT" : "REPORT",
+               (int)tuh_hid_receive_ready(s->daddr, s->idx),
+               (unsigned long)s->rx_cnt, (unsigned long)s->fail_cnt, (unsigned)s->last_fail,
+               (unsigned)s->last_len,
+               (unsigned)s->last_raw[0], (unsigned)s->last_raw[1],
+               (unsigned)s->last_raw[2], (unsigned)s->last_raw[3],
+               (unsigned)s->last_raw[4], (unsigned)s->last_raw[5],
+               (unsigned)s->last_raw[6], (unsigned)s->last_raw[7]);
+    }
 }
 
 /* ==================== TinyUSB Host Task & Master Init ==================== */

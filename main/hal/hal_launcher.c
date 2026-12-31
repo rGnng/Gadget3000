@@ -2,6 +2,7 @@
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
 #include "hal/hal_bt.h"
+#include "hal/hal_usb.h"
 #include "ui/ui_shell.h"
 #include "apps/app_video.h"
 #include "apps/app_ssh.h"
@@ -531,6 +532,8 @@ static void handle_serial_cmd(const char *line)
         else if (strcasecmp(m, "sleep") == 0) { hal_power_set_state(HAL_PWR_SLEEP);  printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
         else if (strcasecmp(m, "wake") == 0)  { hal_power_note_activity();           printf("@OK pwr=%d inh=%d\n", (int)hal_power_get_state(), (int)hal_power_is_idle_inhibited()); }
         else                                  { printf("@ERR pwr\n"); }
+    } else if (strcasecmp(line, "usb") == 0) {
+        hal_usb_debug_dump();
     } else if (strcasecmp(line, "ota") == 0) {
         printf("@OK entering Wi-Fi OTA stub\n");
         fflush(stdout);

@@ -254,7 +254,9 @@ static void render_all(void)
             (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT_MUTED), 0);
 
         lv_label_set_text(s_row_sum[i], t->summary[0] ? t->summary : "(Untitled)");
-        lv_obj_set_style_text_font(s_row_sum[i], foc ? f->ui_bold_sm : f->ui_sm, 0);
+        const lv_font_t *sum_font = foc ? f->ui_bold_sm : f->ui_sm;
+        lv_obj_set_style_text_font(s_row_sum[i], sum_font, 0);
+        lv_obj_set_height(s_row_sum[i], lv_font_get_line_height(sum_font) + 2);
         lv_obj_set_style_text_color(s_row_sum[i], foc ? (t->pending ? G3K_COL_FOCUS_MUTED : G3K_COL_FOCUS_FG) :
             (dim ? G3K_COL_TEXT_DIM : G3K_COL_TEXT), 0);
 
@@ -570,6 +572,14 @@ void app_todo_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_lbl_empty, f->mono_sm, 0);
     lv_obj_set_style_text_color(s_lbl_empty, G3K_COL_TEXT_DIM, 0);
 
+    int32_t chk_w = lv_font_get_glyph_width(f->mono_sm, '[', 0)
+                  + lv_font_get_glyph_width(f->mono_sm, 'x', 0)
+                  + lv_font_get_glyph_width(f->mono_sm, ']', 0);
+    if (chk_w < 30) chk_w = 30;
+    int32_t sum_x = 14 + chk_w + 14;
+    int32_t sum_w = 530 - sum_x;
+    if (sum_w < 200) sum_w = 200;
+
     for (int i = 0; i < TODO_VIS_ROWS; i++) {
         lv_obj_t *row = lv_obj_create(list_vp);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
@@ -596,9 +606,9 @@ void app_todo_create(lv_obj_t *parent)
         lv_obj_set_style_text_font(chk, f->mono_sm, 0);
 
         lv_obj_t *sum = lv_label_create(row);
-        lv_label_set_long_mode(sum, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(sum, 470);
-        lv_obj_align(sum, LV_ALIGN_LEFT_MID, 54, 0);
+        lv_label_set_long_mode(sum, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_size(sum, sum_w, lv_font_get_line_height(f->ui_sm) + 2);
+        lv_obj_align(sum, LV_ALIGN_LEFT_MID, sum_x, 0);
         lv_obj_set_style_text_font(sum, f->ui_sm, 0);
 
         lv_obj_t *due = lv_label_create(row);
@@ -649,8 +659,8 @@ void app_todo_create(lv_obj_t *parent)
     lv_obj_set_style_text_color(s_det_title, G3K_COL_TEXT, 0);
 
     s_det_meta = lv_label_create(hero);
-    lv_obj_set_width(s_det_meta, LV_PCT(100));
-    lv_label_set_long_mode(s_det_meta, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(s_det_meta, LV_PCT(100), lv_font_get_line_height(f->mono_sm) + 2);
+    lv_label_set_long_mode(s_det_meta, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_det_meta, f->mono_sm, 0);
     lv_obj_set_style_text_color(s_det_meta, G3K_COL_TEXT_MUTED, 0);
 

@@ -42,6 +42,7 @@ typedef enum {
 
 typedef enum {
     EDIT_NONE = 0,
+    EDIT_HOSTNAME,
     EDIT_WIFI_ADD_SSID,
     EDIT_WIFI_CONNECT_PASS,
     EDIT_DT_DATE,
@@ -122,7 +123,7 @@ static void close_edit_modal(void);
 static int item_count(settings_tab_t tab)
 {
     switch (tab) {
-    case SET_TAB_NETWORK:   return 3 + (int)s_wifi_saved_n + (int)s_wifi_ap_n;
+    case SET_TAB_NETWORK:   return 4 + (int)s_wifi_saved_n + (int)s_wifi_ap_n;
     case SET_TAB_DATETIME:  return 6;
     case SET_TAB_DISPLAY:   return 7;
     case SET_TAB_SOUND:     return 3;
@@ -528,6 +529,36 @@ static void confirm_edit_modal(void)
     close_edit_modal();
 
     switch (field) {
+    case EDIT_HOSTNAME: {
+        char *p = val;
+        while (*p && isspace((unsigned char)*p)) p++;
+        size_t len = strlen(p);
+        while (len > 0 && isspace((unsigned char)p[len - 1])) p[--len] = '\0';
+        if (len == 0) {
+            snprintf(val, sizeof(val), "GADGET3000");
+            p = val;
+            len = strlen(p);
+        }
+        bool ok = (len <= 31);
+        for (size_t i = 0; i < len && ok; i++) {
+            unsigned char c = (unsigned char)p[i];
+            if (!(isalnum(c) || c == '-' || c == '_')) ok = false;
+        }
+        if (!ok) {
+            hal_audio_play(HAL_SFX_ERROR);
+            ui_shell_toast("Use A-Z, 0-9, - or _ (max 31)");
+            break;
+        }
+        g3k_state_lock();
+        snprintf(g3k_state_get()->settings.hostname, sizeof(g3k_state_get()->settings.hostname), "%s", p);
+        g3k_state_unlock();
+        g3k_state_save_settings();
+        hal_wifi_set_hostname(p);
+        ui_shell_refresh_hostname();
+        hal_audio_play(HAL_SFX_CONFIRM);
+        ui_shell_toast("Hostname updated");
+        break;
+    }
     case EDIT_WIFI_ADD_SSID:
         if (!val[0]) {
             hal_audio_play(HAL_SFX_ERROR);
@@ -681,6 +712,11 @@ static void open_edit_modal(set_edit_field_t field)
     g3k_state_lock();
     g3k_state_t *st = g3k_state_get();
     switch (field) {
+    case EDIT_HOSTNAME:
+        snprintf(title, sizeof(title), "HOSTNAME");
+        ph = "GADGET3000";
+        snprintf(init_val, sizeof(init_val), "%s", st->settings.hostname[0] ? st->settings.hostname : "GADGET3000");
+        break;
     case EDIT_WIFI_ADD_SSID:
         snprintf(title, sizeof(title), "ADD WI-FI");
         ph = "SSID";
@@ -805,13 +841,15 @@ static void activate_item(int idx)
 {
     switch (s_tab) {
     case SET_TAB_NETWORK: {
-        int add_idx  = 1 + (int)s_wifi_saved_n;
+        int add_idx  = 2 + (int)s_wifi_saved_n;
         int scan_idx = add_idx + 1;
         if (idx == 0) {
             hal_audio_play(HAL_SFX_NAV);
             toggle_wifi();
-        } else if (idx >= 1 && idx < add_idx) {
-            const g3k_wifi_cred_t *c = &s_wifi_saved[idx - 1];
+        } else if (idx == 1) {
+            open_edit_modal(EDIT_HOSTNAME);
+        } else if (idx >= 2 && idx < add_idx) {
+            const g3k_wifi_cred_t *c = &s_wifi_saved[idx - 2];
             if (!c->ssid[0]) return;
             hal_audio_play(HAL_SFX_CONFIRM);
             hal_wifi_connect(c->ssid, c->password);
@@ -919,8 +957,8 @@ static void activate_item(int idx)
         break;
     }
     case SET_TAB_ABOUT:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); hal_launcher_return(); }
-        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); esp_restart(); }
+        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); hal_launcher_return(); }
+        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); esp_restart(); }
         break;
     default:
         break;
@@ -1132,6 +1170,9 @@ static void render_panel(void)
     case SET_TAB_NETWORK: {
         g3k_state_lock();
         g3k_wifi_state_t w = g3k_state_get()->wifi;
+        char host[32];
+        snprintf(host, sizeof(host), "%s",
+                 g3k_state_get()->settings.hostname[0] ? g3k_state_get()->settings.hostname : "GADGET3000");
         g3k_state_unlock();
 
         s_last_wifi_conn = w.connected;
@@ -1140,8 +1181,9 @@ static void render_panel(void)
         char w_val[40];
         fmt_wifi_val(&w, w_val, sizeof(w_val));
 
-        /* Top Wi-Fi power switch */
+        /* Top Wi-Fi power switch + Hostname */
         make_opt_row(s_body, "Wi-Fi", w_val, foc && s_idx == 0, on_row_click, (void *)0, &s_live_wifi_lbl);
+        make_opt_row(s_body, "Hostname", host, foc && s_idx == 1, on_row_click, (void *)1, NULL);
 
         /* Section 1: SAVED */
         char shdr[32];
@@ -1156,12 +1198,12 @@ static void render_panel(void)
             } else if (w.enabled && strcmp(w.ssid, s_wifi_saved[i].ssid) == 0) {
                 tag = "Active";
             }
-            int ridx = (int)(1 + i);
+            int ridx = (int)(2 + i);
             make_opt_row(s_body, s_wifi_saved[i].ssid, tag,
                          foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
         }
 
-        int add_idx = 1 + (int)s_wifi_saved_n;
+        int add_idx = 2 + (int)s_wifi_saved_n;
         make_opt_row(s_body, "+ Add Network", "",
                      foc && s_idx == add_idx, on_row_click, (void *)(intptr_t)add_idx, NULL);
 
@@ -1606,7 +1648,7 @@ bool app_settings_embed_has_modal(void)  { return s_edit_scrim != NULL; }
 void app_settings_embed_update_hints(void)
 {
     if (s_edit_scrim) return;
-    if (s_tab == SET_TAB_NETWORK && s_idx >= 1 && s_idx <= (int)s_wifi_saved_n) {
+    if (s_tab == SET_TAB_NETWORK && s_idx >= 2 && s_idx < 2 + (int)s_wifi_saved_n) {
         const g3k_hint_t h[] = {
             { "Up/Down", "Select" },
             { "Enter",   "Connect" },
@@ -1665,9 +1707,9 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
     }
 
     if (lv_key == LV_KEY_DEL && s_tab == SET_TAB_NETWORK &&
-        s_idx >= 1 && s_idx <= (int)s_wifi_saved_n) {
+        s_idx >= 2 && s_idx < 2 + (int)s_wifi_saved_n) {
         char target[64];
-        snprintf(target, sizeof(target), "%s", s_wifi_saved[s_idx - 1].ssid);
+        snprintf(target, sizeof(target), "%s", s_wifi_saved[s_idx - 2].ssid);
         g3k_state_lock();
         bool was_active = (strcmp(g3k_state_get()->wifi.ssid, target) == 0);
         g3k_state_unlock();

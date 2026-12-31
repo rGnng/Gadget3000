@@ -404,6 +404,9 @@ static bool read_entry_meta(FILE *fp, const dict_handle_t *dh, uint32_t idx, g3k
         size_t n = rh->title_len < title_sz - 1 ? rh->title_len : title_sz - 1;
         memcpy(title_out, buf + rh->key_len, n);
         title_out[n] = '\0';
+        for (size_t i = 0; i < n; i++) {
+            if (title_out[i] == '\r' || title_out[i] == '\n') title_out[i] = ' ';
+        }
     }
     return true;
 }
@@ -890,6 +893,7 @@ static void render_list_slots(void)
             ? (foc ? s_jp_fonts.ui_bold_sm : s_jp_fonts.ui_sm)
             : (foc ? f->ui_bold_sm : f->ui_sm);
         lv_obj_set_style_text_font(s_row_title[i], row_font, 0);
+        lv_obj_set_height(s_row_title[i], lv_font_get_line_height(row_font) + 2);
         lv_obj_set_style_text_color(s_row_title[i], foc ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
 
         lv_label_set_text(s_row_tag[i], s_dicts[h->dict_idx].hdr.short_name);
@@ -1583,8 +1587,8 @@ void app_dict_create(lv_obj_t *parent)
         lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
 
         lv_obj_t *tl = lv_label_create(row);
-        lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(tl, 250);
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_size(tl, 250, lv_font_get_line_height(f->ui_sm) + 2);
         lv_obj_align(tl, LV_ALIGN_LEFT_MID, 14, 0);
         lv_obj_set_style_text_font(tl, f->ui_sm, 0);
 

@@ -65,6 +65,7 @@ void         ui_shell_set_status_right(const char *text);
 
 /* Override top-left title (e.g. "Markdown" / "note.md"); pass NULL to restore default */
 void         ui_shell_set_top_title(const char *primary, const char *secondary);
+void         ui_shell_refresh_hostname(void);
 
 /* Hide/show top status bar & bottom keybar for true 1280x720 fullscreen (auto-reset on app exit) */
 void         ui_shell_set_fullscreen(bool fullscreen);

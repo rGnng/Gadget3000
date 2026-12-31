@@ -85,6 +85,7 @@ typedef struct {
 } g3k_nextcloud_state_t;
 
 typedef struct {
+    char hostname[32];   /* Device hostname (default "GADGET3000", shown top-left & DHCP) */
     char timezone[48];   /* POSIX TZ string, default "UTC0" or "CST-8" */
     bool ntp_enabled;
     bool use_24h;
@@ -224,6 +225,7 @@ bool g3k_state_wifi_forget(const char *ssid);
 /* Persistence: all config on SD (/sdcard/Gadget3000/config.json); Wi-Fi also mirrored in NVS */
 esp_err_t g3k_state_load_sd(void);
 bool      g3k_state_is_sd_loaded(void);
+void      g3k_state_flush_sd(void);
 esp_err_t g3k_state_save_settings(void);
 esp_err_t g3k_state_save_wifi(void);
 esp_err_t g3k_state_save_nextcloud(void);

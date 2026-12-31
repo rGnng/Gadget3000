@@ -24,6 +24,7 @@ static volatile bool      s_user_disconnect = false;
 static int                s_reconn_attempt  = 0;
 static TaskHandle_t       s_reconn_task     = NULL;
 static esp_timer_handle_t s_reconn_tmr      = NULL;
+static esp_netif_t       *s_sta_netif       = NULL;
 static hal_wifi_ap_t      s_scan_list[HAL_WIFI_MAX_APS];
 static size_t             s_scan_count      = 0;
 
@@ -290,7 +291,14 @@ esp_err_t hal_wifi_init(void)
     err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
 
-    esp_netif_create_default_wifi_sta();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    {
+        char host[32];
+        g3k_state_lock();
+        snprintf(host, sizeof(host), "%s", g3k_state_get()->settings.hostname);
+        g3k_state_unlock();
+        hal_wifi_set_hostname(host[0] ? host : "GADGET3000");
+    }
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&cfg);
@@ -323,6 +331,17 @@ esp_err_t hal_wifi_init(void)
         if (esp_wifi_start() == ESP_OK) s_started = true;
     }
     return ESP_OK;
+}
+
+esp_err_t hal_wifi_set_hostname(const char *hostname)
+{
+    if (!hostname || !hostname[0]) hostname = "GADGET3000";
+    if (!s_sta_netif) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = esp_netif_set_hostname(s_sta_netif, hostname);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Hostname set to '%s'", hostname);
+    }
+    return err;
 }
 
 esp_err_t hal_wifi_set_enabled(bool enable)

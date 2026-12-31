@@ -202,6 +202,10 @@ esp_err_t g3k_sd_config_load(void)
 
     const cJSON *set = cJSON_GetObjectItemCaseSensitive(root, "settings");
     if (cJSON_IsObject(set)) {
+        copy_json_str(set, "hostname", s->settings.hostname, sizeof(s->settings.hostname));
+        if (!s->settings.hostname[0]) {
+            snprintf(s->settings.hostname, sizeof(s->settings.hostname), "GADGET3000");
+        }
         copy_json_str(set, "timezone", s->settings.timezone, sizeof(s->settings.timezone));
         copy_json_str(set, "language", s->settings.language, sizeof(s->settings.language));
         s->settings.ntp_enabled   = get_json_bool(set, "ntp_enabled", s->settings.ntp_enabled);
@@ -459,6 +463,7 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddNumberToObject(root, "version", 1);
 
     cJSON *set = cJSON_AddObjectToObject(root, "settings");
+    cJSON_AddStringToObject(set, "hostname", snap->settings.hostname);
     cJSON_AddStringToObject(set, "timezone", snap->settings.timezone);
     cJSON_AddBoolToObject(set,   "ntp_enabled", snap->settings.ntp_enabled);
     cJSON_AddBoolToObject(set,   "use_24h", snap->settings.use_24h);

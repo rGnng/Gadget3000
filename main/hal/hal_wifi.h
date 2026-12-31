@@ -18,6 +18,7 @@ typedef struct {
 } hal_wifi_ap_t;
 
 esp_err_t hal_wifi_init(void);
+esp_err_t hal_wifi_set_hostname(const char *hostname);
 esp_err_t hal_wifi_set_enabled(bool enable);
 esp_err_t hal_wifi_connect(const char *ssid, const char *password);
 esp_err_t hal_wifi_disconnect(void);

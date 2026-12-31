@@ -66,8 +66,9 @@ static bool   s_ble_connecting   = false;
 static bool   s_user_disconnected = false;
 static int64_t s_next_reconn_us  = 0;
 static int    s_last_peer_bat    = -1;
-static size_t s_baud_idx       = 4; /* 115200 */
-static int    s_eol_idx        = 1; /* 0=CR, 1=CRLF, 2=LF, 3=None */
+static size_t s_baud_idx         = 4; /* 115200 */
+static size_t s_baud_applied_idx = 4;
+static int    s_eol_idx          = 1; /* 0=CR, 1=CRLF, 2=LF, 3=None */
 static int    s_rx_esc_state   = 0; /* 0=normal, 1=got ESC, 2=in CSI */
 static int    s_csi_param      = 0;
 
@@ -1206,6 +1207,7 @@ static void toggle_connect(void)
         hal_usb_serial_set_rx_cb(rx_push, NULL);
         if (hal_usb_serial_open(s_bauds[s_baud_idx], 8, 0, 0) == ESP_OK) {
             s_connected = true;
+            s_baud_applied_idx = s_baud_idx;
             log_session_start();
             update_chrome();
             ui_shell_toast("USB Serial Connected");
@@ -1230,6 +1232,21 @@ static void toggle_connect(void)
         /* No saved BLE device yet -> open scan picker */
         open_ble_scan_modal();
     }
+}
+
+static void apply_usb_baud_if_changed(void)
+{
+    if (s_trans == SER_TRANS_USB && s_connected && s_baud_idx != s_baud_applied_idx) {
+        if (hal_usb_serial_open(s_bauds[s_baud_idx], 8, 0, 0) == ESP_OK) {
+            s_baud_applied_idx = s_baud_idx;
+        }
+    }
+}
+
+static void on_serial_ctx_close(void *ud)
+{
+    (void)ud;
+    apply_usb_baud_if_changed();
 }
 
 static void step_baud(int delta)
@@ -1275,7 +1292,7 @@ static void toggle_live_mode(void)
 static void ctx_conn(void *ud)  { (void)ud; toggle_connect(); }
 static void ctx_scan(void *ud)  { (void)ud; open_ble_scan_modal(); }
 static void ctx_live(void *ud)  { (void)ud; toggle_live_mode(); }
-static void ctx_baud(void *ud)  { (void)ud; step_baud(1); apply_input_mode_ui(); }
+static void ctx_baud(void *ud)  { (void)ud; step_baud(1); apply_usb_baud_if_changed(); apply_input_mode_ui(); }
 static void ctx_blep(void *ud)  { (void)ud; step_ble_profile(1); apply_input_mode_ui(); }
 static void ctx_hex(void *ud)   { (void)ud; s_hex_mode = !s_hex_mode; save_serial_prefs(); update_chrome(); apply_input_mode_ui(); }
 static void ctx_eol(void *ud)   { (void)ud; s_eol_idx = (s_eol_idx + 1) % EOL_COUNT; save_serial_prefs(); update_chrome(); apply_input_mode_ui(); }
@@ -1351,6 +1368,7 @@ static void open_serial_ctx(void)
             { "Clear Screen", "",                                               ctx_clear, NULL, NULL },
         };
         ui_shell_open_ctx("USB SERIAL", items, sizeof(items) / sizeof(items[0]));
+        ui_shell_set_ctx_close_cb(on_serial_ctx_close, NULL);
     } else {
         const g3k_ctx_item_t items[] = {
             { (s_connected || s_ble_connecting) ? "Disconnect" : "Connect", "", ctx_conn,  NULL, NULL },
@@ -1565,6 +1583,7 @@ void app_serial_create(lv_obj_t *parent)
         hal_usb_serial_set_rx_cb(rx_push, NULL);
         if (hal_usb_serial_open(s_bauds[s_baud_idx], 8, 0, 0) == ESP_OK) {
             s_connected = true;
+            s_baud_applied_idx = s_baud_idx;
             log_session_start();
         } else {
             hal_usb_serial_set_rx_cb(NULL, NULL);
@@ -1584,6 +1603,7 @@ void app_serial_create(lv_obj_t *parent)
 
 void app_serial_destroy(void)
 {
+    ui_shell_set_ctx_close_cb(NULL, NULL);
     close_scan_modal();
     blur_tx_line();
     ui_shell_clear_custom_input(s_term_pane);

@@ -17,6 +17,11 @@ static const char *TAG = "g3k_state";
 
 static g3k_state_t s_state;
 static SemaphoreHandle_t s_mutex = NULL;
+static TaskHandle_t      s_sd_save_task = NULL;
+static volatile uint32_t s_sd_save_seq  = 0;
+static volatile uint32_t s_sd_saved_seq = 0;
+
+static void sd_save_worker(void *arg);
 
 static void nvs_load_str(nvs_handle_t h, const char *key, char *dst, size_t max_len, const char *def)
 {
@@ -94,6 +99,7 @@ esp_err_t g3k_state_init(void)
     s_state.settings.md_render     = true;
     s_state.settings.ntp_enabled = true;
     s_state.settings.use_24h = true;
+    strcpy(s_state.settings.hostname, "GADGET3000");
     strcpy(s_state.settings.timezone, "UTC0");
     strcpy(s_state.settings.language, "en");
     s_state.settings.serial_baud       = 115200;
@@ -137,6 +143,11 @@ esp_err_t g3k_state_init(void)
     }
     if (s_state.wifi.ssid[0] != '\0') {
         g3k_state_wifi_remember(s_state.wifi.ssid, s_state.wifi.password);
+    }
+
+    if (!s_sd_save_task) {
+        xTaskCreateWithCaps(sd_save_worker, "cfg_save", 6144, NULL, 2,
+                            &s_sd_save_task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
 
     ESP_LOGI(TAG, "State initialized (WiFi SSID='%s', config primary=%s)",
@@ -232,14 +243,57 @@ static esp_err_t save_wifi_nvs(void)
 
 static bool s_sd_loaded = false;
 
+static void sd_save_worker(void *arg)
+{
+    (void)arg;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        TickType_t start_tick = xTaskGetTickCount();
+        uint32_t target = s_sd_save_seq;
+        while (1) {
+            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(350)) == 0) {
+                break; /* Quiet for 350ms -> commit */
+            }
+            target = s_sd_save_seq;
+            if ((xTaskGetTickCount() - start_tick) >= pdMS_TO_TICKS(1500)) {
+                break; /* Max coalesce window reached */
+            }
+        }
+        if (s_sd_loaded && target != s_sd_saved_seq) {
+            if (g3k_sd_config_save() == ESP_OK) {
+                s_sd_saved_seq = target;
+            }
+            if (s_sd_save_seq != s_sd_saved_seq) {
+                xTaskNotifyGive(s_sd_save_task);
+            }
+        }
+    }
+}
+
 bool g3k_state_is_sd_loaded(void)
 {
     return s_sd_loaded;
 }
 
+void g3k_state_flush_sd(void)
+{
+    if (!s_sd_loaded) return;
+    uint32_t target = s_sd_save_seq;
+    if (target != s_sd_saved_seq) {
+        if (g3k_sd_config_save() == ESP_OK) {
+            s_sd_saved_seq = target;
+        }
+    }
+}
+
 static esp_err_t save_sd_if_ready(void)
 {
     if (!s_sd_loaded) return ESP_ERR_INVALID_STATE;
+    if (s_sd_save_task) {
+        s_sd_save_seq++;
+        xTaskNotifyGive(s_sd_save_task);
+        return ESP_OK;
+    }
     return g3k_sd_config_save();
 }
 

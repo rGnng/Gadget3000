@@ -1116,11 +1116,32 @@ void ui_shell_set_status_right(const char *text)
     lv_label_set_text(s_key_right, text ? text : "");
 }
 
+static bool s_top_title_overridden = false;
+
+static void shell_get_hostname(char *out, size_t sz)
+{
+    g3k_state_lock();
+    snprintf(out, sz, "%s", g3k_state_get()->settings.hostname);
+    g3k_state_unlock();
+    if (!out[0]) snprintf(out, sz, "GADGET3000");
+}
+
+void ui_shell_refresh_hostname(void)
+{
+    if (!s_lbl_brand || s_top_title_overridden) return;
+    char host[32];
+    shell_get_hostname(host, sizeof(host));
+    lv_label_set_text(s_lbl_brand, host);
+}
+
 void ui_shell_set_top_title(const char *primary, const char *secondary)
 {
     if (!s_lbl_brand || !s_lbl_sep || !s_lbl_app) return;
     if (!primary || !primary[0]) {
-        lv_label_set_text(s_lbl_brand, "GADGET3000");
+        s_top_title_overridden = false;
+        char host[32];
+        shell_get_hostname(host, sizeof(host));
+        lv_label_set_text(s_lbl_brand, host);
         if (s_cur_app == G3K_APP_LAUNCHER) {
             lv_obj_add_flag(s_lbl_sep, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_lbl_app, LV_OBJ_FLAG_HIDDEN);
@@ -1131,6 +1152,7 @@ void ui_shell_set_top_title(const char *primary, const char *secondary)
         }
         return;
     }
+    s_top_title_overridden = true;
     lv_label_set_text(s_lbl_brand, primary);
     if (secondary && secondary[0]) {
         lv_label_set_text(s_lbl_app, secondary);
@@ -1454,7 +1476,10 @@ static void log_mem_stats(const char *where)
 
 static void update_breadcrumb(g3k_app_id_t app_id)
 {
-    lv_label_set_text(s_lbl_brand, "GADGET3000");
+    s_top_title_overridden = false;
+    char host[32];
+    shell_get_hostname(host, sizeof(host));
+    lv_label_set_text(s_lbl_brand, host);
     if (app_id == G3K_APP_LAUNCHER) {
         lv_obj_add_flag(s_lbl_sep, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_lbl_app, LV_OBJ_FLAG_HIDDEN);
@@ -2232,7 +2257,11 @@ void ui_shell_init(void)
     if (grp) lv_group_remove_obj(s_btn_back);
 
     s_lbl_brand = lv_label_create(s_btn_back);
-    lv_label_set_text(s_lbl_brand, "GADGET3000");
+    {
+        char host[32];
+        shell_get_hostname(host, sizeof(host));
+        lv_label_set_text(s_lbl_brand, host);
+    }
 
     s_lbl_sep = lv_label_create(s_btn_back);
     lv_label_set_text(s_lbl_sep, "/");

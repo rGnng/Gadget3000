@@ -22,6 +22,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "hal/wdt_hal.h"
 #include "mbedtls/sha256.h"
 #include "mdns.h"
 #include "nvs.h"
@@ -137,11 +138,33 @@ static esp_err_t boot_into_ota0(void)
     return ESP_OK;
 }
 
+static void clean_system_restart(void)
+{
+    /* Quiesce ESP-Hosted SDIO before reset and trigger a full HP digital core reset
+     * via LP_WDT so ESP32-P4 never leaves its AHB-to-AXI bus bridge wedged across reboot. */
+    esp_wifi_stop();
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    wdt_hal_context_t rwdt = RWDT_HAL_CONTEXT_DEFAULT();
+    wdt_hal_init(&rwdt, WDT_RWDT, 0, false);
+    wdt_hal_write_protect_disable(&rwdt);
+    wdt_hal_config_stage(&rwdt, WDT_STAGE0, 3000, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_config_stage(&rwdt, WDT_STAGE1, 9000, WDT_STAGE_ACTION_RESET_RTC);
+    wdt_hal_set_flashboot_en(&rwdt, true);
+    wdt_hal_enable(&rwdt);
+    wdt_hal_write_protect_enable(&rwdt);
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 static void delayed_restart_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
+    clean_system_restart();
 }
 
 /* ==================== HTTP OTA SERVER ==================== */
@@ -701,7 +724,7 @@ static void kbd_task(void *arg)
                     if (boot_into_ota0() == ESP_OK) {
                         ui_set(OTA_UI_DONE, "Booting Gadget3000...");
                         vTaskDelay(pdMS_TO_TICKS(250));
-                        esp_restart();
+                        clean_system_restart();
                     } else {
                         ui_set(OTA_UI_ERROR, "No valid firmware in ota_0");
                     }
@@ -750,7 +773,7 @@ static void cli_task(void *arg)
                 printf("@OK booting ota_0\n");
                 fflush(stdout);
                 vTaskDelay(pdMS_TO_TICKS(100));
-                esp_restart();
+                clean_system_restart();
             } else {
                 printf("@ERR no valid firmware in ota_0\n");
             }
@@ -758,7 +781,7 @@ static void cli_task(void *arg)
             printf("@OK rebooting\n");
             fflush(stdout);
             vTaskDelay(pdMS_TO_TICKS(100));
-            esp_restart();
+            clean_system_restart();
         } else if (strncasecmp(p, "wifi ", 5) == 0) {
             char *a = p + 5;
             while (*a == ' ') a++;

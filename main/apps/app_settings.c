@@ -981,7 +981,7 @@ static void activate_item(int idx)
     }
     case SET_TAB_ABOUT:
         if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); ui_shell_toast("Entering Recovery..."); hal_ota_enter_stub(); }
-        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); esp_restart(); }
+        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); hal_system_restart(true); }
         break;
     default:
         break;

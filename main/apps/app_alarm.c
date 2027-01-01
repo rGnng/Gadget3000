@@ -566,18 +566,18 @@ static void update_hints(void)
 {
     if (s_day_edit) {
         static const g3k_hint_t hd[] = {
-            { "Left/Right", "Day" }, { "Space", "Toggle" }, { "Enter/Esc", "Done" },
+            { "Left/Right", "Day" }, { "Space", "Toggle" }, { "Enter", "Done" },
         };
         ui_shell_set_hints(hd, sizeof(hd) / sizeof(hd[0]));
     } else if (s_editing && s_col == 5) {
         static const g3k_hint_t hl[] = {
-            { "Type", "Label" }, { "Left/Right", "Col" }, { "Enter/Esc", "Done" },
+            { "Type", "Label" }, { "Left/Right", "Col" }, { "Enter", "Done" },
         };
         ui_shell_set_hints(hl, sizeof(hl) / sizeof(hl[0]));
     } else if (s_editing) {
         static const g3k_hint_t he[] = {
             { "Left/Right", "Col" }, { "Up/Down", "Adjust" }, { "0-9", "Time" },
-            { "W", "Days" }, { "Enter/Esc", "Done" },
+            { "W", "Days" }, { "Enter", "Done" },
         };
         ui_shell_set_hints(he, sizeof(he) / sizeof(he[0]));
     } else {

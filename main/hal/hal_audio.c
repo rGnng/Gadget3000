@@ -1,4 +1,5 @@
 #include "hal/hal_audio.h"
+#include "hal/hal_launcher.h"
 #include "hal/hal_power.h"
 #include "apps/app_elf.h"
 #include "core/sys_state.h"
@@ -15,6 +16,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_attr.h"
 
 static const char *TAG = "hal_audio";
 
@@ -51,6 +53,9 @@ static esp_io_expander_handle_t s_exp0 = NULL;
 static SemaphoreHandle_t  s_pcm_mtx = NULL;
 static hal_audio_pcm_cb_t s_pcm_cb  = NULL;
 static void              *s_pcm_ctx = NULL;
+
+#define AHB_RECOVER_MAGIC 0xA4B0C1EAu
+static RTC_NOINIT_ATTR uint32_t s_ahb_recover_magic;
 
 /* Offload shared-I2C0 headphone-jack polling to a low-priority task on Core 1 so
  * audio_task (prio 19, Core 0) never blocks on I2C contention with battery/touch. */
@@ -126,7 +131,7 @@ static void write_nokia_tone(int16_t *dst, uint32_t offset, uint32_t len, float 
     }
 }
 
-static void synth_all_clips(void)
+static void synth_ui_clips(void)
 {
     const float two_pi = 6.28318530718f;
 
@@ -215,6 +220,19 @@ static void synth_all_clips(void)
             s_clips[HAL_SFX_ERROR] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
+}
+
+static void publish_clip(hal_sfx_t idx, int16_t *samples, uint32_t count)
+{
+    s_clips[idx].count = count;
+    __sync_synchronize();
+    s_clips[idx].samples = samples;
+}
+
+static void synth_alarm_clips_task(void *arg)
+{
+    (void)arg;
+    const float two_pi = 6.28318530718f;
 
     /* 7. HAL_SFX_ALARM_CHIME: warm ascending C5-E5-G5-C6 chime with gentle bell decay (~820ms) */
     {
@@ -240,7 +258,7 @@ static void synth_all_clips(void)
                     b[start + i] = (int16_t)v;
                 }
             }
-            s_clips[HAL_SFX_ALARM_CHIME] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_ALARM_CHIME, b, n);
         }
     }
 
@@ -254,7 +272,7 @@ static void synth_all_clips(void)
             for (int k = 0; k < 3; k++) {
                 write_nokia_tone(b, (uint32_t)k * (on + gap), on, 1568.0f, 16000.0f);
             }
-            s_clips[HAL_SFX_ALARM_BEEP] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_ALARM_BEEP, b, n);
         }
     }
 
@@ -282,7 +300,7 @@ static void synth_all_clips(void)
                     b[start + i] = (int16_t)v;
                 }
             }
-            s_clips[HAL_SFX_ALARM_BELL] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_ALARM_BELL, b, n);
         }
     }
 
@@ -297,7 +315,7 @@ static void synth_all_clips(void)
             for (int k = 0; k < 3; k++) {
                 write_nokia_tone(b, (uint32_t)k * (on + gap), on, freqs[k], 16500.0f);
             }
-            s_clips[HAL_SFX_ALARM_PULSE] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_ALARM_PULSE, b, n);
         }
     }
 
@@ -311,7 +329,7 @@ static void synth_all_clips(void)
         if (b) {
             write_nokia_tone(b, 0,        n1, 660.0f, 13500.0f);
             write_nokia_tone(b, n1 + gap, n2, 880.0f, 14500.0f);
-            s_clips[HAL_SFX_PHASE_WORK] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_PHASE_WORK, b, n);
         }
     }
 
@@ -325,7 +343,7 @@ static void synth_all_clips(void)
         if (b) {
             write_nokia_tone(b, 0,        n1, 880.0f, 13500.0f);
             write_nokia_tone(b, n1 + gap, n2, 660.0f, 13500.0f);
-            s_clips[HAL_SFX_PHASE_REST] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_PHASE_REST, b, n);
         }
     }
 
@@ -335,9 +353,11 @@ static void synth_all_clips(void)
         int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (b) {
             write_nokia_tone(b, 0, n, 880.0f, 11500.0f);
-            s_clips[HAL_SFX_TICK] = (sfx_clip_t){ .samples = b, .count = n };
+            publish_clip(HAL_SFX_TICK, b, n);
         }
     }
+
+    vTaskDelete(NULL);
 }
 
 static void audio_task(void *arg)
@@ -410,11 +430,27 @@ static void audio_task(void *arg)
     int16_t out[AUDIO_BLOCK_FRAMES * 2];
     memset(out, 0, sizeof(out));
 
-    /* Start muted with zeroed DMA buffers until a sound plays */
+    /* Start muted with zeroed DMA buffers until a sound plays.
+     * Also serves as a hardware liveness check: if a prior SW_CPU_RESET left ESP32-P4's
+     * HP AHB-to-AXI bus bridge wedged (stalling both I2S AHB_PDMA and SDMMC), trigger a
+     * one-shot full LP_WDT digital system reset to clear the bus matrix cleanly. */
     esp_codec_dev_set_out_mute(codec, true);
     codec_muted = true;
+    int boot_wrc = ESP_CODEC_DEV_OK;
     for (int k = 0; k < 2; k++) {
-        esp_codec_dev_write(codec, out, sizeof(out));
+        boot_wrc = esp_codec_dev_write(codec, out, sizeof(out));
+        if (boot_wrc != ESP_CODEC_DEV_OK) break;
+    }
+    if (boot_wrc != ESP_CODEC_DEV_OK) {
+        if (s_ahb_recover_magic != AHB_RECOVER_MAGIC) {
+            s_ahb_recover_magic = AHB_RECOVER_MAGIC;
+            ESP_LOGW(TAG, "I2S1 AHB DMA stalled (rc=%d) — forcing full HP system reset to clear bus deadlock", boot_wrc);
+            hal_system_restart(false);
+        } else {
+            ESP_LOGE(TAG, "I2S1 AHB DMA still stalled after recovery reset (rc=%d)", boot_wrc);
+        }
+    } else {
+        s_ahb_recover_magic = 0;
     }
 
     ESP_LOGI(TAG, "Tab5 ES8388 UI audio ready (48kHz stereo, prio 19 + offloaded jack poll)");
@@ -587,7 +623,8 @@ esp_err_t hal_audio_init(void)
     s_volume  = g3k_state_get()->settings.sound_volume;
     g3k_state_unlock();
 
-    synth_all_clips();
+    synth_ui_clips();
+    xTaskCreatePinnedToCore(synth_alarm_clips_task, "g3k_sfx_gen", 4096, NULL, 2, NULL, 1);
     s_pcm_mtx = xSemaphoreCreateMutex();
     s_sfx_q = xQueueCreate(16, sizeof(hal_sfx_t));
     if (!s_sfx_q) return ESP_ERR_NO_MEM;

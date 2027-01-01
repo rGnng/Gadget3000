@@ -107,10 +107,13 @@ static void test_countdown_and_badge(void) {
     assert(s_wake_count == 1);
     assert(s_sfx_plays[HAL_SFX_ALARM_CHIME] == 1);
 
-    /* Repeat ringtone after 2.2s */
-    s_now_us += 2300000LL;
-    g3k_timer_svc_tick_at(s_now_us, 0);
-    assert(s_sfx_plays[HAL_SFX_ALARM_CHIME] == 2);
+    /* Repeat ringtone every 2.2s, stop audio after exactly 8 rings while alert stays visible */
+    for (int i = 0; i < 12; i++) {
+        s_now_us += 2300000LL;
+        g3k_timer_svc_tick_at(s_now_us, 0);
+    }
+    assert(s_sfx_plays[HAL_SFX_ALARM_CHIME] == 8);
+    assert(g3k_timer_svc_get_alert(&al) == true);
 
     /* Dismiss resets timer & stops audio */
     g3k_timer_svc_dismiss();

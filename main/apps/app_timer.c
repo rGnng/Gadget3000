@@ -511,8 +511,12 @@ static void refresh_ui(void)
     if (s_meta_l && strcmp(lv_label_get_text(s_meta_l), ml) != 0) lv_label_set_text(s_meta_l, ml);
     if (s_meta_r && strcmp(lv_label_get_text(s_meta_r), mr) != 0) lv_label_set_text(s_meta_r, mr);
     if (s_prog_bar) {
-        lv_bar_set_value(s_prog_bar, prog, LV_ANIM_OFF);
-        lv_obj_set_style_bg_color(s_prog_bar, bar_col, LV_PART_INDICATOR);
+        bool show_bar = (vis_st != G3K_TMR_READY);
+        lv_obj_set_style_opa(s_prog_bar, show_bar ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        if (show_bar) {
+            lv_bar_set_value(s_prog_bar, prog, LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(s_prog_bar, bar_col, LV_PART_INDICATOR);
+        }
     }
 }
 

@@ -40,7 +40,7 @@ static int64_t svc_now_us(void) { return g3k_test_now_us(); }
 #endif
 
 #define RING_REPEAT_US     2200000LL   /* Repeat ringtone every 2.2 s */
-#define RING_MAX_AUDIO_US  120000000LL /* Auto-silence audio after 2 min (visual stays) */
+#define RING_MAX_COUNT     8           /* Stop audio after 8 rings; keep alert overlay */
 
 typedef struct {
     g3k_timer_mode_t  mode;
@@ -62,8 +62,8 @@ typedef struct {
 
     /* Global ringing alert state */
     g3k_timer_alert_t alert;
-    int64_t           ring_started_us;
     int64_t           next_ring_us;
+    int               ring_played;
 
     /* Snooze target */
     bool              snooze_active;
@@ -220,8 +220,8 @@ static void trigger_alert_locked(int64_t now_us, bool is_alarm, g3k_timer_mode_t
     snprintf(s_ctx.alert.title, sizeof(s_ctx.alert.title), "%s", title ? title : "ALERT");
     snprintf(s_ctx.alert.subtitle, sizeof(s_ctx.alert.subtitle), "%s", subtitle ? subtitle : "");
     s_ctx.alert.seq++;
-    s_ctx.ring_started_us = now_us;
     s_ctx.next_ring_us    = now_us; /* Ring immediately on this tick */
+    s_ctx.ring_played     = 0;
 }
 
 void g3k_timer_svc_tick_at(int64_t now_us, time_t wall_now)
@@ -370,14 +370,14 @@ void g3k_timer_svc_tick_at(int64_t now_us, time_t wall_now)
         }
     }
 
-    /* 4. Drive repeating ringtone while alert is active */
+    /* 4. Drive repeating ringtone while alert is active (stop after 8 rings, keep overlay) */
     if (s_ctx.alert.active && s_ctx.alert.ringtone != G3K_RING_SILENT) {
-        if ((now_us - s_ctx.ring_started_us) < RING_MAX_AUDIO_US &&
-            now_us >= s_ctx.next_ring_us) {
+        if (s_ctx.ring_played < RING_MAX_COUNT && now_us >= s_ctx.next_ring_us) {
             hal_sfx_t rsfx = ringtone_to_sfx(s_ctx.alert.ringtone);
             if (rsfx < HAL_SFX_COUNT) {
                 sfx_to_play = rsfx;
             }
+            s_ctx.ring_played++;
             s_ctx.next_ring_us = now_us + RING_REPEAT_US;
         }
     }

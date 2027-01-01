@@ -23,13 +23,40 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_system.h"
+#include "esp_wifi.h"
 #include "esp_log.h"
+#include "hal/wdt_hal.h"
 #include "bsp/esp-bsp.h"
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
 
 static const char *TAG = "hal_ota";
+
+void hal_system_restart(bool quiesce_wifi)
+{
+    bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+    if (quiesce_wifi) {
+        esp_wifi_stop();
+    }
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    /* Full HP digital core reset via LP_WDT (resets AHB/AXI bridge + SDMMC + AHB_PDMA
+     * cleanly, unlike SW_CPU_RESET which leaves wedged AHB masters stuck across reboots). */
+    wdt_hal_context_t rwdt = RWDT_HAL_CONTEXT_DEFAULT();
+    wdt_hal_init(&rwdt, WDT_RWDT, 0, false);
+    wdt_hal_write_protect_disable(&rwdt);
+    wdt_hal_config_stage(&rwdt, WDT_STAGE0, 3000, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_config_stage(&rwdt, WDT_STAGE1, 9000, WDT_STAGE_ACTION_RESET_RTC);
+    wdt_hal_set_flashboot_en(&rwdt, true);
+    wdt_hal_enable(&rwdt);
+    wdt_hal_write_protect_enable(&rwdt);
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
 
 static void ota_stub_switch_task(void *arg)
 {
@@ -46,8 +73,8 @@ static void ota_stub_switch_task(void *arg)
     } else {
         ESP_LOGW(TAG, "Factory OTA stub partition not found");
     }
-    vTaskDelay(pdMS_TO_TICKS(100));
-    esp_restart();
+    vTaskDelay(pdMS_TO_TICKS(60));
+    hal_system_restart(true);
 }
 
 void hal_ota_enter_stub(void)
@@ -565,8 +592,7 @@ static void handle_serial_cmd(const char *line)
         printf("@OK rebooting\n");
         fflush(stdout);
         g3k_state_flush_sd();
-        vTaskDelay(pdMS_TO_TICKS(50));
-        esp_restart();
+        hal_system_restart(true);
     } else {
         printf("@ERR unknown=%s\n", line);
     }

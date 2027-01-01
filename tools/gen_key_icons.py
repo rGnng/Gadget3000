@@ -299,6 +299,94 @@ ICONS = [
         '  <path d="M13.5 5.5 L8.5 14.5" '
         'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
     ),
+    (
+        "num_1_4", 36, 22,
+        keycap_frame(0, 36) +
+        # Geometric 1 - 4 (matching 1-9 36x22)
+        '  <path d="M7 7.5 L9 6 V14 M7 14 H11" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        '  <path d="M15.5 10 H20.5" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        '  <path d="M29 14 V6 L24.5 11.5 H30.5" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "num_0_9", 36, 22,
+        keycap_frame(0, 36) +
+        # Geometric 0 - 9 (matching 1-9 36x22)
+        '  <rect x="6.2" y="6" width="5.0" height="8" fill="none" '
+        'stroke="currentColor" stroke-width="1.4"/>\n'
+        '  <path d="M15.5 10 H20.5" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+        '  <path d="M29.5 10 H24.5 V6 H29.5 V14 H24.5" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>\n'
+    ),
+    (
+        "zero", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric 0 (22x22)
+        '  <rect x="8.2" y="6" width="5.6" height="8" fill="none" '
+        'stroke="currentColor" stroke-width="1.55"/>\n'
+    ),
+    (
+        "a", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric A (22x22)
+        '  <path d="M7.5 14 L11 6 L14.5 14 M8.6 11.4 H13.4" '
+        'stroke="currentColor" stroke-width="1.55" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "e", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric E (22x22)
+        '  <path d="M14.5 6 H8 V14 H14.5 M8 10 H13.5" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
+    ),
+    (
+        "l", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric L (22x22)
+        '  <path d="M8.5 6 V14 H14.5" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>\n'
+    ),
+    (
+        "w", 22, 22,
+        keycap_frame(0, 22) +
+        # Geometric W (22x22)
+        '  <path d="M6.2 6 L8.2 14 L11 8.5 L13.8 14 L15.8 6" '
+        'stroke="currentColor" stroke-width="1.45" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "bksp", 32, 22,
+        keycap_frame(0, 32) +
+        # Crisp geometric Backspace arrow + X glyph
+        '  <path d="M12 6 H24 V14 H12 L8 10 Z M15.5 8 L20.5 12 M20.5 8 L15.5 12" '
+        'stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "type", 36, 22,
+        keycap_frame(0, 36) +
+        # Geometric A - Z (36x22)
+        '  <path d="M6 14 L8.5 6 L11 14 M6.8 11.6 H10.2" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+        '  <path d="M15.5 10 H20.5" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square"/>\n'
+        '  <path d="M24.5 6 H30 L24.5 14 H30" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
+    (
+        "shift_up_down", 64, 22,
+        keycap_frame(0, 20) + keycap_frame(22, 20) + keycap_frame(44, 20) +
+        # Shift up-hollow arrow in left keycap (center x=10)
+        '  <path d="M10 5.5 L5.8 10.2 H8.3 V14.2 H11.7 V10.2 H14.2 Z" '
+        'stroke="currentColor" stroke-width="1.35" stroke-linejoin="miter"/>\n'
+        # Up arrow in middle keycap (center x=32)
+        '  <path d="M32 14.5 V5.5 M28.5 9 L32 5.5 L35.5 9" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+        # Down arrow in right keycap (center x=54)
+        '  <path d="M54 5.5 V14.5 M50.5 11 L54 14.5 L57.5 11" '
+        'stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/>\n'
+    ),
     # ==================== GAMEPAD BUTTON SVG ICONS ====================
     (
         "gp_up_down", 22, 22,
@@ -643,6 +731,16 @@ def main():
         "    if (strcasecmp(key, \"Alt+Q\") == 0)         return &g3k_key_icon_alt_q;\n"
         "    if (strcasecmp(key, \"Ctrl+S\") == 0)        return &g3k_key_icon_ctrl_s;\n"
         "    if (strcasecmp(key, \"1-6 / 9\") == 0 || strcasecmp(key, \"1-9\") == 0) return &g3k_key_icon_num;\n"
+        "    if (strcasecmp(key, \"1-4\") == 0)           return &g3k_key_icon_num_1_4;\n"
+        "    if (strcasecmp(key, \"0-9\") == 0)           return &g3k_key_icon_num_0_9;\n"
+        "    if (strcasecmp(key, \"0\") == 0)             return &g3k_key_icon_zero;\n"
+        "    if (strcasecmp(key, \"A\") == 0)             return &g3k_key_icon_a;\n"
+        "    if (strcasecmp(key, \"E\") == 0)             return &g3k_key_icon_e;\n"
+        "    if (strcasecmp(key, \"L\") == 0)             return &g3k_key_icon_l;\n"
+        "    if (strcasecmp(key, \"W\") == 0)             return &g3k_key_icon_w;\n"
+        "    if (strcasecmp(key, \"Bksp\") == 0 || strcasecmp(key, \"Backspace\") == 0) return &g3k_key_icon_bksp;\n"
+        "    if (strcasecmp(key, \"Type\") == 0 || strcasecmp(key, \"A-Z\") == 0) return &g3k_key_icon_type;\n"
+        "    if (strcasecmp(key, \"Shift+Up/Dn\") == 0 || strcasecmp(key, \"Shift+Up/Down\") == 0) return &g3k_key_icon_shift_up_down;\n"
         "    if (strcasecmp(key, \"[/]\") == 0 || strcasecmp(key, \"[ ]\") == 0) return &g3k_key_icon_brackets;\n"
         "    if (strcasecmp(key, \"Ctrl+[/]\") == 0 || strcasecmp(key, \"Ctrl+[]\") == 0) return &g3k_key_icon_ctrl_brackets;\n"
         "    if (strcasecmp(key, \"Alt+[/]\") == 0 || strcasecmp(key, \"Alt+[]\") == 0) return &g3k_key_icon_alt_brackets;\n"

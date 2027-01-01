@@ -71,6 +71,10 @@ typedef struct {
 bool g3k_fonts_create_jp_set_from_buf(g3k_jp_fonts_t *out, uint8_t *ttf_buf, size_t ttf_size);
 void g3k_fonts_destroy_jp_set(g3k_jp_fonts_t *set);
 
+/* On-demand large JetBrains Mono display font (e.g. 92px for Timer/Clock hero readout). */
+lv_font_t *g3k_fonts_create_mono_px(int px, size_t cache_bytes);
+void       g3k_fonts_destroy_font(lv_font_t *font);
+
 #ifdef __cplusplus
 }
 #endif

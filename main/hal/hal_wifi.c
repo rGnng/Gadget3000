@@ -21,6 +21,7 @@ static volatile bool      s_inited          = false;
 static volatile bool      s_started         = false;
 static volatile bool      s_scanning        = false;
 static volatile bool      s_user_disconnect = false;
+static volatile bool      s_sleep_paused    = false;
 static int                s_reconn_attempt  = 0;
 static TaskHandle_t       s_reconn_task     = NULL;
 static esp_timer_handle_t s_reconn_tmr      = NULL;
@@ -45,7 +46,7 @@ static void cancel_reconnect(void)
 
 static void schedule_reconnect(uint32_t delay_ms)
 {
-    if (!s_reconn_tmr || !s_started || s_user_disconnect || s_scanning) return;
+    if (!s_reconn_tmr || !s_started || s_user_disconnect || s_sleep_paused || s_scanning) return;
     esp_timer_stop(s_reconn_tmr);
     esp_timer_start_once(s_reconn_tmr, (uint64_t)delay_ms * 1000ULL);
 }
@@ -55,13 +56,48 @@ static void wifi_reconn_task(void *arg)
     (void)arg;
     while (1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (!s_inited || !s_started || s_user_disconnect || s_scanning) continue;
+        if (!s_inited) continue;
+
+        /* Handle asynchronous Wi-Fi sleep / wake transitions off the UI & power tasks
+         * while leaving the shared ESP32-C6 co-processor and Bluetooth completely active. */
+        if (s_sleep_paused) {
+            cancel_reconnect();
+            if (esp_sntp_enabled()) esp_sntp_stop();
+            if (s_started) {
+                s_scanning = false;
+                esp_wifi_disconnect();
+                esp_wifi_stop();
+                s_started = false;
+                g3k_state_lock();
+                g3k_state_get()->wifi.connected = false;
+                g3k_state_get()->wifi.ip_str[0] = '\0';
+                g3k_state_get()->wifi.rssi      = 0;
+                g3k_state_unlock();
+                ESP_LOGI(TAG, "Wi-Fi stopped for screen sleep (Bluetooth kept active)");
+            }
+            continue;
+        }
 
         g3k_state_lock();
+        bool wifi_en      = g3k_state_get()->wifi.enabled;
         bool already_conn = g3k_state_get()->wifi.connected;
         char ssid[64];
         snprintf(ssid, sizeof(ssid), "%s", g3k_state_get()->wifi.ssid);
         g3k_state_unlock();
+
+        if (!wifi_en || s_user_disconnect || s_scanning) continue;
+
+        if (!s_started) {
+            s_reconn_attempt = 0;
+            esp_err_t serr = esp_wifi_start();
+            if (serr == ESP_OK) {
+                s_started = true;
+                ESP_LOGI(TAG, "Wi-Fi restarted on wake");
+            } else {
+                ESP_LOGW(TAG, "esp_wifi_start on wake failed (%s)", esp_err_to_name(serr));
+            }
+            continue;
+        }
 
         if (already_conn || ssid[0] == '\0') continue;
 
@@ -70,8 +106,7 @@ static void wifi_reconn_task(void *arg)
         esp_err_t err = esp_wifi_connect();
         if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
             ESP_LOGW(TAG, "esp_wifi_connect failed (%s)", esp_err_to_name(err));
-            uint32_t delay_ms = (hal_power_get_state() == HAL_PWR_SLEEP) ? 30000 : 5000;
-            schedule_reconnect(delay_ms);
+            schedule_reconnect(5000);
         }
     }
 }
@@ -168,6 +203,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             s_user_disconnect = false;
             s_reconn_attempt  = 0;
             ESP_LOGI(TAG, "Wi-Fi STA started");
+            if (s_sleep_paused) {
+                if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
+                return;
+            }
             g3k_state_lock();
             char ssid[64], pass[64];
             snprintf(ssid, sizeof(ssid), "%s", g3k_state_get()->wifi.ssid);
@@ -200,17 +239,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             bool has_ssid = (g3k_state_get()->wifi.ssid[0] != '\0');
             g3k_state_unlock();
 
-            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u, user=%d, scan=%d)",
-                     (unsigned)reason, (int)s_user_disconnect, (int)s_scanning);
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u, user=%d, sleep=%d, scan=%d)",
+                     (unsigned)reason, (int)s_user_disconnect, (int)s_sleep_paused, (int)s_scanning);
 
-            if (s_started && !s_user_disconnect && !s_scanning && has_ssid) {
+            if (s_started && !s_user_disconnect && !s_sleep_paused && !s_scanning && has_ssid) {
                 static const uint32_t k_backoff_ms[5] = { 2000, 3000, 5000, 10000, 15000 };
                 int idx = s_reconn_attempt < 5 ? s_reconn_attempt : 4;
-                uint32_t delay_ms = k_backoff_ms[idx];
-                if (hal_power_get_state() == HAL_PWR_SLEEP && delay_ms < 30000) {
-                    delay_ms = 30000;
-                }
-                schedule_reconnect(delay_ms);
+                schedule_reconnect(k_backoff_ms[idx]);
             }
         } else if (id == WIFI_EVENT_SCAN_DONE) {
             uint16_t num = HAL_WIFI_MAX_APS;
@@ -252,7 +287,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             g3k_state_lock();
             bool need_reconn = !g3k_state_get()->wifi.connected && g3k_state_get()->wifi.ssid[0] != '\0';
             g3k_state_unlock();
-            if (need_reconn && s_started && !s_user_disconnect) {
+            if (need_reconn && s_started && !s_user_disconnect && !s_sleep_paused) {
                 schedule_reconnect(1500);
             }
         }
@@ -428,13 +463,36 @@ void hal_wifi_set_power_save(bool deep_ps)
                  mode == WIFI_PS_MAX_MODEM ? "MAX_MODEM" :
                  (mode == WIFI_PS_MIN_MODEM ? "MIN_MODEM" : "NONE"));
     }
-    if (!deep_ps && !s_user_disconnect && !s_scanning) {
+    if (!deep_ps && !s_user_disconnect && !s_sleep_paused && !s_scanning) {
         g3k_state_lock();
         bool need_reconn = !g3k_state_get()->wifi.connected && g3k_state_get()->wifi.ssid[0] != '\0';
         g3k_state_unlock();
         if (need_reconn) {
             s_reconn_attempt = 0;
             schedule_reconnect(300);
+        }
+    }
+}
+
+void hal_wifi_set_sleep(bool sleeping)
+{
+    if (!s_inited) {
+        s_sleep_paused = sleeping;
+        return;
+    }
+    if (sleeping) {
+        if (!s_sleep_paused) {
+            s_sleep_paused = true;
+            cancel_reconnect();
+            if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
+        }
+    } else {
+        bool was_paused = s_sleep_paused;
+        s_sleep_paused = false;
+        if (was_paused) {
+            if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
+        } else {
+            hal_wifi_set_power_save(false);
         }
     }
 }

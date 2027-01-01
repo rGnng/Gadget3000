@@ -31,6 +31,8 @@
 #define G3K_MAX_SSH_HOSTS     12
 #define G3K_MAX_TELNET_HOSTS  12
 #define G3K_MAX_STREAMS       12
+#define G3K_MAX_ALARMS        6
+#define G3K_MAX_WORLD_CITIES  12
 
 /* Tab5 Hardware I2C Addresses & Ext.Port1 Pins */
 #define G3K_RTC_RX8130_ADDR   0x32
@@ -75,5 +77,8 @@ typedef enum {
     G3K_APP_UTILITY  = 14,
     G3K_APP_NETDIAG  = 15,
     G3K_APP_ELF_APPS = 16,
-    G3K_APP_TELNET   = 17,
+    G3K_APP_TELNET     = 17,
+    G3K_APP_TIMER      = 18,
+    G3K_APP_ALARM      = 19,
+    G3K_APP_WORLDCLOCK = 20,
 } g3k_app_id_t;

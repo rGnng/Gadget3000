@@ -45,6 +45,8 @@ static bool fail_index;
 #define hal_sdcard_op_lock(ms) true
 #define hal_sdcard_op_unlock()
 #define hal_power_idle_ms() 10000U
+#define HAL_PWR_SLEEP 2
+#define hal_power_get_state() 0
 #define g3k_screenshot_is_busy() false
 #define vTaskDelay(t)
 #define pdMS_TO_TICKS(ms) (ms)

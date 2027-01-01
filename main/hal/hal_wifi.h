@@ -34,6 +34,10 @@ void      hal_wifi_sync_ntp(void);
 /* Power save mode (false = MIN_MODEM awake, true = MAX_MODEM sleep) */
 void      hal_wifi_set_power_save(bool deep_ps);
 
+/* Disconnect & stop Wi-Fi STA radio on screen sleep (without affecting BT or saved settings),
+ * and automatically restart & reconnect when waking back up. */
+void      hal_wifi_set_sleep(bool sleeping);
+
 #ifdef __cplusplus
 }
 #endif

@@ -4,6 +4,7 @@
 #include "core/theme.h"
 #include "core/nextcloud.h"
 #include "hal/hal_sdcard.h"
+#include "hal/hal_power.h"
 #include "hal/hal_input.h"
 #include "hal/hal_audio.h"
 #include "app_config.h"
@@ -1960,6 +1961,7 @@ static bool files_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 static void sd_poll_cb(lv_timer_t *t)
 {
     (void)t;
+    if (hal_power_get_state() == HAL_PWR_SLEEP) return;
     bool mnt = hal_sdcard_is_mounted();
     if (mnt != s_last_sd_mnt) {
         s_last_sd_mnt = mnt;

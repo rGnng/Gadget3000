@@ -157,13 +157,13 @@ static void set_pwr_state(hal_pwr_state_t next)
 
     if (next == HAL_PWR_AWAKE) {
         hal_power_apply_brightness(user_br);
-        hal_wifi_set_power_save(false);
+        hal_wifi_set_sleep(false);
     } else if (next == HAL_PWR_DIMMED) {
         /* Keep hardware PWM at flicker-free 50% floor; display flush renders dim monochrome */
         bsp_display_brightness_set(HAL_BACKLIGHT_PWM_MIN);
     } else if (next == HAL_PWR_SLEEP) {
         bsp_display_brightness_set(0);
-        hal_wifi_set_power_save(true);
+        hal_wifi_set_sleep(true);
     }
 
     if (s_pwr_state_cb) {
@@ -350,8 +350,9 @@ static void battery_monitor_task(void *arg)
         }
 
         if (pack_present) {
-            /* Throttle INA226 + IOExp1 I2C reads to every 5 s during ELF apps */
-            if (!app_elf_is_running() || (++elf_bat_div >= 5)) {
+            /* Throttle INA226 + IOExp1 I2C reads to every 10 s during sleep and 5 s during ELF apps */
+            int bat_div = (s_pwr_state == HAL_PWR_SLEEP) ? 10 : (app_elf_is_running() ? 5 : 1);
+            if (bat_div <= 1 || (++elf_bat_div >= bat_div)) {
                 elf_bat_div = 0;
                 hal_power_update_battery();
                 g3k_state_lock();

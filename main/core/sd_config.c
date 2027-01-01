@@ -328,6 +328,69 @@ esp_err_t g3k_sd_config_load(void)
         if (cJSON_IsNumber(jlon)) s->settings.weather_lon = (float)jlon->valuedouble;
     }
 
+    const cJSON *t_cfg = cJSON_GetObjectItemCaseSensitive(root, "timer");
+    if (cJSON_IsObject(t_cfg)) {
+        int cd = get_json_int(t_cfg, "cd_sec", (int)s->settings.timer_cd_sec);
+        if (cd >= 5 && cd <= 35999) s->settings.timer_cd_sec = cd;
+        int pw = get_json_int(t_cfg, "pomo_work", (int)s->settings.timer_pomo_work);
+        if (pw >= 5 && pw <= 60) s->settings.timer_pomo_work = pw;
+        int pb = get_json_int(t_cfg, "pomo_brk", (int)s->settings.timer_pomo_brk);
+        if (pb >= 1 && pb <= 30) s->settings.timer_pomo_brk = pb;
+        int pr = get_json_int(t_cfg, "pomo_rounds", (int)s->settings.timer_pomo_rounds);
+        if (pr >= 1 && pr <= 8) s->settings.timer_pomo_rounds = pr;
+        int iw = get_json_int(t_cfg, "int_work", (int)s->settings.timer_int_work);
+        if (iw >= 5 && iw <= 300) s->settings.timer_int_work = iw;
+        int ir = get_json_int(t_cfg, "int_rest", (int)s->settings.timer_int_rest);
+        if (ir >= 0 && ir <= 180) s->settings.timer_int_rest = ir;
+        int in = get_json_int(t_cfg, "int_rounds", (int)s->settings.timer_int_rounds);
+        if (in >= 1 && in <= 30) s->settings.timer_int_rounds = in;
+        int rt = get_json_int(t_cfg, "ringtone", (int)s->settings.timer_ringtone);
+        if (rt >= 0 && rt < G3K_RING_COUNT) s->settings.timer_ringtone = (uint8_t)rt;
+    }
+
+    const cJSON *alarms = cJSON_GetObjectItemCaseSensitive(root, "alarms");
+    if (cJSON_IsArray(alarms)) {
+        s->alarm_count = 0;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, alarms) {
+            if (!cJSON_IsObject(item) || s->alarm_count >= G3K_MAX_ALARMS) break;
+            g3k_alarm_t *al = &s->alarms[s->alarm_count];
+            memset(al, 0, sizeof(*al));
+            al->enabled = get_json_bool(item, "enabled", false);
+            int hh = get_json_int(item, "hour", 7);
+            int mm = get_json_int(item, "minute", 0);
+            int rm = get_json_int(item, "repeat_mask", G3K_ALARM_REPEAT_DAILY);
+            int rt = get_json_int(item, "ringtone", G3K_RING_CHIME);
+            if (hh < 0 || hh > 23) hh = 7;
+            if (mm < 0 || mm > 59) mm = 0;
+            if (rt < 0 || rt >= G3K_RING_COUNT) rt = G3K_RING_CHIME;
+            al->hour        = (uint8_t)hh;
+            al->minute      = (uint8_t)mm;
+            al->repeat_mask = (uint8_t)(rm & 0x7F);
+            al->ringtone    = (uint8_t)rt;
+            copy_json_str(item, "label", al->label, sizeof(al->label));
+            s->alarm_count++;
+        }
+    }
+
+    const cJSON *wcs = cJSON_GetObjectItemCaseSensitive(root, "world_clocks");
+    if (cJSON_IsArray(wcs)) {
+        s->world_city_count = 0;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, wcs) {
+            if (!cJSON_IsObject(item) || s->world_city_count >= G3K_MAX_WORLD_CITIES) break;
+            g3k_world_city_t *wc = &s->world_cities[s->world_city_count];
+            memset(wc, 0, sizeof(*wc));
+            copy_json_str(item, "city", wc->city, sizeof(wc->city));
+            copy_json_str(item, "tz",   wc->tz,   sizeof(wc->tz));
+            int off = get_json_int(item, "offset_min", 0);
+            if (off < -720) off = -720;
+            if (off > 840)  off = 840;
+            wc->utc_offset_min = (int16_t)off;
+            if (wc->city[0]) s->world_city_count++;
+        }
+    }
+
     const cJSON *wifi = cJSON_GetObjectItemCaseSensitive(root, "wifi");
     if (cJSON_IsObject(wifi)) {
         s->wifi.enabled = get_json_bool(wifi, "enabled", s->wifi.enabled);
@@ -539,6 +602,38 @@ esp_err_t g3k_sd_config_save(void)
     cJSON_AddStringToObject(w_cfg, "city", snap->settings.weather_city);
     cJSON_AddNumberToObject(w_cfg, "lat",  snap->settings.weather_lat);
     cJSON_AddNumberToObject(w_cfg, "lon",  snap->settings.weather_lon);
+
+    cJSON *t_cfg = cJSON_AddObjectToObject(root, "timer");
+    cJSON_AddNumberToObject(t_cfg, "cd_sec",      snap->settings.timer_cd_sec);
+    cJSON_AddNumberToObject(t_cfg, "pomo_work",   snap->settings.timer_pomo_work);
+    cJSON_AddNumberToObject(t_cfg, "pomo_brk",    snap->settings.timer_pomo_brk);
+    cJSON_AddNumberToObject(t_cfg, "pomo_rounds", snap->settings.timer_pomo_rounds);
+    cJSON_AddNumberToObject(t_cfg, "int_work",    snap->settings.timer_int_work);
+    cJSON_AddNumberToObject(t_cfg, "int_rest",    snap->settings.timer_int_rest);
+    cJSON_AddNumberToObject(t_cfg, "int_rounds",  snap->settings.timer_int_rounds);
+    cJSON_AddNumberToObject(t_cfg, "ringtone",    snap->settings.timer_ringtone);
+
+    cJSON *alarms = cJSON_AddArrayToObject(root, "alarms");
+    for (size_t i = 0; i < snap->alarm_count && i < G3K_MAX_ALARMS; i++) {
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddBoolToObject(it,   "enabled",     snap->alarms[i].enabled);
+        cJSON_AddNumberToObject(it, "hour",        snap->alarms[i].hour);
+        cJSON_AddNumberToObject(it, "minute",      snap->alarms[i].minute);
+        cJSON_AddNumberToObject(it, "repeat_mask", snap->alarms[i].repeat_mask);
+        cJSON_AddNumberToObject(it, "ringtone",    snap->alarms[i].ringtone);
+        cJSON_AddStringToObject(it, "label",       snap->alarms[i].label);
+        cJSON_AddItemToArray(alarms, it);
+    }
+
+    cJSON *wcs = cJSON_AddArrayToObject(root, "world_clocks");
+    for (size_t i = 0; i < snap->world_city_count && i < G3K_MAX_WORLD_CITIES; i++) {
+        if (!snap->world_cities[i].city[0]) continue;
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddStringToObject(it, "city",       snap->world_cities[i].city);
+        cJSON_AddStringToObject(it, "tz",         snap->world_cities[i].tz);
+        cJSON_AddNumberToObject(it, "offset_min", snap->world_cities[i].utc_offset_min);
+        cJSON_AddItemToArray(wcs, it);
+    }
 
     cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
     cJSON_AddBoolToObject(wifi,   "enabled", snap->wifi.enabled);

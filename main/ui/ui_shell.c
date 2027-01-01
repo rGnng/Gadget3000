@@ -16,8 +16,12 @@
 #include "apps/app_weather.h"
 #include "apps/app_calendar.h"
 #include "apps/app_netdiag.h"
+#include "apps/app_timer.h"
+#include "apps/app_alarm.h"
+#include "apps/app_worldclock.h"
 #include "apps/app_elf.h"
 #include "core/sys_state.h"
+#include "core/timer_svc.h"
 #include "core/fonts.h"
 #include "core/ime.h"
 #include "core/theme.h"
@@ -63,6 +67,18 @@ static lv_obj_t *s_lbl_brand  = NULL;
 static lv_obj_t *s_lbl_sep    = NULL;
 static lv_obj_t *s_lbl_app    = NULL;
 static lv_obj_t *s_lbl_clock       = NULL;
+static lv_obj_t *s_btn_tmr         = NULL;
+static lv_obj_t *s_lbl_tmr         = NULL;
+static lv_obj_t *s_btn_alm         = NULL;
+static lv_obj_t *s_lbl_alm         = NULL;
+static lv_obj_t *s_tmr_alert_scrim = NULL;
+static lv_obj_t *s_tmr_alert_card  = NULL;
+static lv_obj_t *s_tmr_alert_hdr   = NULL;
+static lv_obj_t *s_tmr_alert_title = NULL;
+static lv_obj_t *s_tmr_alert_sub   = NULL;
+static lv_obj_t *s_tmr_alert_snz   = NULL;
+static uint32_t  s_tmr_alert_seq   = 0;
+static bool      s_tmr_alert_flash = false;
 static lv_obj_t   *s_img_nc        = NULL;
 static lv_timer_t *s_nc_spin_tmr   = NULL;
 static uint8_t     s_nc_spin_frame = 0;
@@ -179,9 +195,12 @@ static const char *app_title(g3k_app_id_t id)
     case G3K_APP_DICT:     return "Dictionary";
     case G3K_APP_CALC:     return "Calculator";
     case G3K_APP_WEATHER:  return "Weather";
-    case G3K_APP_CALENDAR: return "Calendar";
-    case G3K_APP_NETDIAG:  return "NetDiag";
-    case G3K_APP_ELF_APPS: return "ELF App";
+    case G3K_APP_CALENDAR:   return "Calendar";
+    case G3K_APP_NETDIAG:    return "NetDiag";
+    case G3K_APP_TIMER:      return "Timer";
+    case G3K_APP_ALARM:      return "Alarm Clock";
+    case G3K_APP_WORLDCLOCK: return "World Clock";
+    case G3K_APP_ELF_APPS:   return "ELF App";
     case G3K_APP_SETTINGS: return "Settings";
     default:               return "";
     }
@@ -1188,6 +1207,8 @@ void ui_shell_set_fullscreen(bool fullscreen)
     }
 }
 
+static void close_tmr_alert_overlay(void);
+
 /* ==================== GLOBAL KEYBOARD ROUTING ==================== */
 static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
@@ -1204,6 +1225,28 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
             g3k_screenshot_take_async();
         }
         return true;
+    }
+
+    /* 0b. Global Timer / RTC Alarm ringing overlay intercepts keys first */
+    if (s_tmr_alert_scrim) {
+        g3k_timer_alert_t al;
+        bool act = g3k_timer_svc_get_alert(&al);
+        if (!act) {
+            close_tmr_alert_overlay();
+        } else {
+            if (al.is_alarm && !ctrl && !alt && (lv_key == 's' || lv_key == 'S')) {
+                g3k_timer_svc_snooze(5);
+                close_tmr_alert_overlay();
+                ui_shell_toast("Alarm snoozed 5 min");
+                return true;
+            }
+            if (lv_key == LV_KEY_ENTER || lv_key == LV_KEY_ESC || lv_key == ' ') {
+                g3k_timer_svc_dismiss();
+                close_tmr_alert_overlay();
+                return true;
+            }
+            return true; /* Swallow other keys while ringing modal is up */
+        }
     }
 
     /* 0. Global IME switch shortcuts:
@@ -1404,6 +1447,9 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
         s_cur_app != G3K_APP_KVM &&
         s_cur_app != G3K_APP_DICT &&
         s_cur_app != G3K_APP_CALC &&
+        s_cur_app != G3K_APP_TIMER &&
+        s_cur_app != G3K_APP_ALARM &&
+        s_cur_app != G3K_APP_WORLDCLOCK &&
         s_cur_app != G3K_APP_ELF_APPS) {
         if (s_exit_guard_cb && s_exit_guard_cb(s_exit_guard_ctx)) {
             return true;
@@ -1455,9 +1501,12 @@ static void destroy_current_app(void)
     case G3K_APP_DICT:     app_dict_destroy(); break;
     case G3K_APP_CALC:     app_calc_destroy(); break;
     case G3K_APP_WEATHER:  app_weather_destroy(); break;
-    case G3K_APP_CALENDAR: app_calendar_destroy(); break;
-    case G3K_APP_NETDIAG:  app_netdiag_destroy(); break;
-    case G3K_APP_ELF_APPS: app_elf_destroy(); break;
+    case G3K_APP_CALENDAR:   app_calendar_destroy(); break;
+    case G3K_APP_NETDIAG:    app_netdiag_destroy(); break;
+    case G3K_APP_TIMER:      app_timer_destroy(); break;
+    case G3K_APP_ALARM:      app_alarm_destroy(); break;
+    case G3K_APP_WORLDCLOCK: app_worldclock_destroy(); break;
+    case G3K_APP_ELF_APPS:   app_elf_destroy(); break;
     default: break;
     }
 
@@ -1538,9 +1587,12 @@ static void open_app_now(g3k_app_id_t app_id, const char *md_path)
     case G3K_APP_DICT:     app_dict_create(s_content); break;
     case G3K_APP_CALC:     app_calc_create(s_content); break;
     case G3K_APP_WEATHER:  app_weather_create(s_content); break;
-    case G3K_APP_CALENDAR: app_calendar_create(s_content); break;
-    case G3K_APP_NETDIAG:  app_netdiag_create(s_content); break;
-    case G3K_APP_ELF_APPS: app_elf_create(s_content, md_path); break;
+    case G3K_APP_CALENDAR:   app_calendar_create(s_content); break;
+    case G3K_APP_NETDIAG:    app_netdiag_create(s_content); break;
+    case G3K_APP_TIMER:      app_timer_create(s_content); break;
+    case G3K_APP_ALARM:      app_alarm_create(s_content); break;
+    case G3K_APP_WORLDCLOCK: app_worldclock_create(s_content); break;
+    case G3K_APP_ELF_APPS:   app_elf_create(s_content, md_path); break;
     default:
         ui_launcher_create(s_content);
         s_cur_app = G3K_APP_LAUNCHER;
@@ -1738,6 +1790,12 @@ static void apply_shell_styles(void)
     if (s_lbl_clock) {
         lv_obj_set_style_text_font(s_lbl_clock, f->ui_bold_md, 0);
         lv_obj_set_style_text_color(s_lbl_clock, G3K_COL_BAR_MUTED, 0);
+    }
+    if (s_lbl_tmr) {
+        lv_obj_set_style_text_font(s_lbl_tmr, f->mono_sm, 0);
+    }
+    if (s_lbl_alm) {
+        lv_obj_set_style_text_font(s_lbl_alm, f->mono_sm, 0);
     }
     if (s_lbl_periph_plus) {
         lv_obj_set_style_text_font(s_lbl_periph_plus, f->mono_sm, 0);
@@ -2023,6 +2081,149 @@ static void status_icon(lv_obj_t *obj, const lv_image_dsc_t *src, lv_color_t col
     if (lv_obj_get_style_image_opa(obj, 0) != opa) lv_obj_set_style_image_opa(obj, opa, 0);
 }
 
+static void on_status_tmr_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_sd_missing_active) return;
+    hal_audio_play(HAL_SFX_NAV);
+    g3k_timer_snap_t sn;
+    g3k_timer_svc_get_snap(&sn);
+    app_timer_set_next_tab((app_timer_tab_t)sn.mode);
+    ui_shell_open_app(G3K_APP_TIMER);
+}
+
+static void on_status_alm_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_sd_missing_active) return;
+    hal_audio_play(HAL_SFX_NAV);
+    ui_shell_open_app(G3K_APP_ALARM);
+}
+
+static void close_tmr_alert_overlay(void)
+{
+    if (s_tmr_alert_scrim) {
+        lv_obj_delete(s_tmr_alert_scrim);
+        s_tmr_alert_scrim = NULL;
+    }
+    s_tmr_alert_card = s_tmr_alert_hdr = s_tmr_alert_title = s_tmr_alert_sub = s_tmr_alert_snz = NULL;
+}
+
+static void on_tmr_alert_dismiss_click(lv_event_t *e)
+{
+    (void)e;
+    g3k_timer_svc_dismiss();
+    close_tmr_alert_overlay();
+}
+
+static void on_tmr_alert_snooze_click(lv_event_t *e)
+{
+    (void)e;
+    g3k_timer_svc_snooze(5);
+    close_tmr_alert_overlay();
+    ui_shell_toast("Alarm snoozed 5 min");
+}
+
+static void sync_timer_alert_overlay(void)
+{
+    g3k_timer_alert_t al;
+    bool active = g3k_timer_svc_get_alert(&al);
+    if (!active) {
+        close_tmr_alert_overlay();
+        return;
+    }
+
+    if (!s_tmr_alert_scrim || s_tmr_alert_seq != al.seq) {
+        close_tmr_alert_overlay();
+        s_tmr_alert_seq = al.seq;
+        const g3k_fonts_t *f = g3k_fonts_get();
+        lv_group_t *grp = hal_input_get_group();
+
+        s_tmr_alert_scrim = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(s_tmr_alert_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
+        lv_obj_align(s_tmr_alert_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_remove_flag(s_tmr_alert_scrim, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(s_tmr_alert_scrim, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s_tmr_alert_scrim, LV_OPA_60, 0);
+        lv_obj_set_style_border_width(s_tmr_alert_scrim, 0, 0);
+        lv_obj_set_style_radius(s_tmr_alert_scrim, 0, 0);
+
+        s_tmr_alert_card = lv_obj_create(s_tmr_alert_scrim);
+        lv_obj_set_size(s_tmr_alert_card, 560, 260);
+        lv_obj_center(s_tmr_alert_card);
+        lv_obj_remove_flag(s_tmr_alert_card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(s_tmr_alert_card, G3K_COL_CTX_BG, 0);
+        lv_obj_set_style_bg_opa(s_tmr_alert_card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(s_tmr_alert_card, G3K_COL_DANGER, 0);
+        lv_obj_set_style_border_width(s_tmr_alert_card, 3, 0);
+        lv_obj_set_style_radius(s_tmr_alert_card, 0, 0);
+        lv_obj_set_style_pad_all(s_tmr_alert_card, 0, 0);
+        lv_obj_set_flex_flow(s_tmr_alert_card, LV_FLEX_FLOW_COLUMN);
+
+        s_tmr_alert_hdr = lv_obj_create(s_tmr_alert_card);
+        lv_obj_set_size(s_tmr_alert_hdr, LV_PCT(100), 44);
+        lv_obj_remove_flag(s_tmr_alert_hdr, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(s_tmr_alert_hdr, G3K_COL_DANGER, 0);
+        lv_obj_set_style_bg_opa(s_tmr_alert_hdr, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_tmr_alert_hdr, 0, 0);
+        lv_obj_set_style_radius(s_tmr_alert_hdr, 0, 0);
+        lv_obj_set_style_pad_hor(s_tmr_alert_hdr, 18, 0);
+        lv_obj_set_flex_flow(s_tmr_alert_hdr, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(s_tmr_alert_hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *hl = lv_label_create(s_tmr_alert_hdr);
+        lv_label_set_text(hl, al.is_alarm ? "ALARM" : "DONE");
+        lv_obj_set_style_text_font(hl, f->mono_md, 0);
+        lv_obj_set_style_text_color(hl, lv_color_white(), 0);
+
+        lv_obj_t *body = lv_obj_create(s_tmr_alert_card);
+        lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_flex_grow(body, 1);
+        lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(body, 0, 0);
+        lv_obj_set_style_pad_all(body, 22, 0);
+        lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(body, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        s_tmr_alert_title = lv_label_create(body);
+        lv_label_set_text(s_tmr_alert_title, al.title);
+        lv_obj_set_style_text_font(s_tmr_alert_title, f->ui_xl, 0);
+        lv_obj_set_style_text_color(s_tmr_alert_title, G3K_COL_TEXT, 0);
+
+        s_tmr_alert_sub = lv_label_create(body);
+        lv_label_set_text(s_tmr_alert_sub, al.subtitle);
+        lv_obj_set_style_text_font(s_tmr_alert_sub, f->ui_md, 0);
+        lv_obj_set_style_text_color(s_tmr_alert_sub, G3K_COL_TEXT_MUTED, 0);
+
+        lv_obj_t *btns = lv_obj_create(body);
+        lv_obj_set_size(btns, LV_PCT(100), 46);
+        lv_obj_remove_flag(btns, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_opa(btns, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(btns, 0, 0);
+        lv_obj_set_style_pad_all(btns, 0, 0);
+        lv_obj_set_flex_flow(btns, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(btns, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(btns, 16, 0);
+
+        lv_obj_t *bdis = g3k_ui_btn(btns, "Dismiss  [Enter / Space]", G3K_COL_DANGER, on_tmr_alert_dismiss_click, NULL);
+        lv_obj_set_height(bdis, 42);
+        if (grp) lv_group_remove_obj(bdis);
+
+        s_tmr_alert_snz = NULL;
+        if (al.is_alarm) {
+            s_tmr_alert_snz = g3k_ui_btn_outline(btns, "Snooze 5m  [S]", on_tmr_alert_snooze_click, NULL);
+            lv_obj_set_height(s_tmr_alert_snz, 42);
+            if (grp) lv_group_remove_obj(s_tmr_alert_snz);
+        }
+    }
+
+    s_tmr_alert_flash = !s_tmr_alert_flash;
+    lv_color_t hc = s_tmr_alert_flash ? G3K_COL_DANGER : G3K_COL_WARN;
+    if (s_tmr_alert_card) lv_obj_set_style_border_color(s_tmr_alert_card, hc, 0);
+    if (s_tmr_alert_hdr)  lv_obj_set_style_bg_color(s_tmr_alert_hdr, hc, 0);
+}
+
 static void status_timer_cb(lv_timer_t *t)
 {
     if (t && s_cur_app == G3K_APP_ELF_APPS) elf_exited_async_cb(NULL);
@@ -2034,7 +2235,12 @@ static void status_timer_cb(lv_timer_t *t)
     }
 
     /* Status bar live update */
-    sync_sleep_overlay(hal_power_get_state());
+    hal_pwr_state_t pwr_st = hal_power_get_state();
+    sync_sleep_overlay(pwr_st);
+    if (pwr_st == HAL_PWR_SLEEP) {
+        nc_spin_set_active(false);
+        return;
+    }
     sync_sd_missing_state(hal_sdcard_is_mounted(), false);
 
     time_t now = 0;
@@ -2062,6 +2268,40 @@ static void status_timer_cb(lv_timer_t *t)
         snprintf(clk, sizeof(clk), "%d:%02d %s", h, tm_now.tm_min, tm_now.tm_hour >= 12 ? "PM" : "AM");
     }
     if (strcmp(lv_label_get_text(s_lbl_clock), clk)) lv_label_set_text(s_lbl_clock, clk);
+
+    /* Global Timer & RTC Alarm status bar indicators + ringing overlay */
+    sync_timer_alert_overlay();
+
+    if (s_btn_tmr && s_lbl_tmr) {
+        char tbadge[28];
+        g3k_timer_state_t tstate = G3K_TMR_READY;
+        g3k_timer_svc_format_badge(tbadge, sizeof(tbadge), &tstate);
+        bool show_tmr = (tstate != G3K_TMR_READY && tbadge[0] != '\0');
+        lv_obj_set_hidden(s_btn_tmr, !show_tmr);
+        if (show_tmr) {
+            if (strcmp(lv_label_get_text(s_lbl_tmr), tbadge)) lv_label_set_text(s_lbl_tmr, tbadge);
+            lv_color_t tc = G3K_COL_ACCENT;
+            if (tstate == G3K_TMR_PAUSED)       tc = G3K_COL_WARN;
+            else if (tstate == G3K_TMR_RINGING) tc = s_tmr_alert_flash ? G3K_COL_DANGER : G3K_COL_WARN;
+            lv_obj_set_style_border_color(s_btn_tmr, tc, 0);
+            lv_obj_set_style_text_color(s_lbl_tmr, tc, 0);
+        }
+    }
+
+    if (s_btn_alm && s_lbl_alm) {
+        g3k_next_alarm_t na;
+        bool has_alm = g3k_timer_svc_get_next_alarm(&na);
+        lv_obj_set_hidden(s_btn_alm, !has_alm);
+        if (has_alm) {
+            char ab[20];
+            snprintf(ab, sizeof(ab), "%s %02u:%02u", na.is_snooze ? "SNZ" : "ALM",
+                     (unsigned)na.hour, (unsigned)na.minute);
+            if (strcmp(lv_label_get_text(s_lbl_alm), ab)) lv_label_set_text(s_lbl_alm, ab);
+            lv_color_t ac = na.is_snooze ? G3K_COL_WARN : G3K_COL_BAR_MUTED;
+            lv_obj_set_style_border_color(s_btn_alm, na.is_snooze ? G3K_COL_WARN : G3K_COL_BORDER_STRONG, 0);
+            lv_obj_set_style_text_color(s_lbl_alm, ac, 0);
+        }
+    }
 
     nc_spin_set_active(nc_stat == G3K_NC_SYNCING);
     bool show_nc = true;
@@ -2270,7 +2510,45 @@ void ui_shell_init(void)
     lv_obj_set_style_pad_all(right, 0, 0);
     lv_obj_set_flex_flow(right, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(right, 17, 0);
+    lv_obj_set_style_pad_column(right, 15, 0);
+
+    /* Global active Timer pill (clickable -> opens Timer app on active tab) */
+    s_btn_tmr = lv_button_create(right);
+    lv_obj_set_size(s_btn_tmr, LV_SIZE_CONTENT, 28);
+    lv_obj_remove_flag(s_btn_tmr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(s_btn_tmr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(s_btn_tmr, G3K_COL_ACCENT, 0);
+    lv_obj_set_style_border_width(s_btn_tmr, 1, 0);
+    lv_obj_set_style_radius(s_btn_tmr, 0, 0);
+    lv_obj_set_style_pad_hor(s_btn_tmr, 8, 0);
+    lv_obj_set_style_pad_ver(s_btn_tmr, 0, 0);
+    lv_obj_set_style_shadow_width(s_btn_tmr, 0, 0);
+    lv_obj_add_event_cb(s_btn_tmr, on_status_tmr_click, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_btn_tmr, LV_OBJ_FLAG_HIDDEN);
+    if (grp) lv_group_remove_obj(s_btn_tmr);
+
+    s_lbl_tmr = lv_label_create(s_btn_tmr);
+    lv_label_set_text(s_lbl_tmr, "");
+    lv_obj_center(s_lbl_tmr);
+
+    /* Global armed RTC Alarm pill (clickable -> opens Timer app on Alarm tab) */
+    s_btn_alm = lv_button_create(right);
+    lv_obj_set_size(s_btn_alm, LV_SIZE_CONTENT, 28);
+    lv_obj_remove_flag(s_btn_alm, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(s_btn_alm, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(s_btn_alm, G3K_COL_BORDER_STRONG, 0);
+    lv_obj_set_style_border_width(s_btn_alm, 1, 0);
+    lv_obj_set_style_radius(s_btn_alm, 0, 0);
+    lv_obj_set_style_pad_hor(s_btn_alm, 8, 0);
+    lv_obj_set_style_pad_ver(s_btn_alm, 0, 0);
+    lv_obj_set_style_shadow_width(s_btn_alm, 0, 0);
+    lv_obj_add_event_cb(s_btn_alm, on_status_alm_click, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_btn_alm, LV_OBJ_FLAG_HIDDEN);
+    if (grp) lv_group_remove_obj(s_btn_alm);
+
+    s_lbl_alm = lv_label_create(s_btn_alm);
+    lv_label_set_text(s_lbl_alm, "");
+    lv_obj_center(s_lbl_alm);
 
     s_img_nc = lv_image_create(right);
     lv_image_set_src(s_img_nc, &g3k_st_icon_cloud);
@@ -2434,7 +2712,7 @@ void ui_shell_init(void)
     apply_shell_styles();
 
     s_last_ui_scale5 = hal_power_get_contrast_scale5();
-    lv_timer_create(status_timer_cb, 1000, NULL);
+    lv_timer_create(status_timer_cb, 500, NULL);
     status_timer_cb(NULL);
 
     /* Transparent full-screen wake shield (active only in SLEEP so first touch wakes cleanly) */

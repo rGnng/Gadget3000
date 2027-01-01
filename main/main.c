@@ -5,6 +5,7 @@
 #include "core/theme.h"
 #include "core/nextcloud.h"
 #include "core/httpd_cfg.h"
+#include "core/timer_svc.h"
 #include "hal/hal_power.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_sdcard.h"
@@ -134,6 +135,7 @@ void app_main(void)
     /* 4. Hardware peripherals */
     hal_power_init();
     hal_audio_init();
+    g3k_timer_svc_init();
     hal_tab5_kbd_init();
     hal_usb_init();
     hal_launcher_init();

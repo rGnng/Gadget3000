@@ -1500,6 +1500,7 @@ static void render_panel(void)
 static void settings_poll_cb(lv_timer_t *t)
 {
     (void)t;
+    if (hal_power_get_state() == HAL_PWR_SLEEP) return;
     if (!s_body) return;
     lv_obj_t *par = lv_obj_get_parent(s_body);
     if (par && lv_obj_has_flag(par, LV_OBJ_FLAG_HIDDEN)) return;

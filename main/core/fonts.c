@@ -451,3 +451,24 @@ void g3k_fonts_destroy_jp_set(g3k_jp_fonts_t *set)
     free(set->ttf_buf);
     memset(set, 0, sizeof(*set));
 }
+
+lv_font_t *g3k_fonts_create_mono_px(int px, size_t cache_bytes)
+{
+    if (px < 12) px = 12;
+    if (px > 180) px = 180;
+    if (cache_bytes < 16 * 1024) cache_bytes = 32 * 1024;
+    const emb_font_buf_t ttf_jb_mono = get_emb_font(_binary_JetBrainsMono_Regular_ttf_start,
+                                                    _binary_JetBrainsMono_Regular_ttf_end);
+    if (!ttf_jb_mono.data || ttf_jb_mono.size == 0) return s_fonts.mono_md;
+    lv_font_t *f = lv_tiny_ttf_create_data_ex(ttf_jb_mono.data, ttf_jb_mono.size,
+                                              px, LV_FONT_KERNING_NORMAL, cache_bytes);
+    if (!f) return s_fonts.mono_md;
+    f->fallback = s_fonts.mono_md;
+    return f;
+}
+
+void g3k_fonts_destroy_font(lv_font_t *font)
+{
+    if (!font || font == s_fonts.mono_md || is_fallback_font(font)) return;
+    lv_tiny_ttf_destroy(font);
+}

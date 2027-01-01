@@ -490,6 +490,9 @@ static void sdcard_monitor_task(void *arg)
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(s_mounted ? 5000 : retry_backoff_ms));
+        if (hal_power_get_state() == HAL_PWR_SLEEP) {
+            continue;
+        }
         ensure_mtx();
 
         if (s_mounted) {

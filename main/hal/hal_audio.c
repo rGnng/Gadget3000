@@ -1,4 +1,5 @@
 #include "hal/hal_audio.h"
+#include "hal/hal_power.h"
 #include "apps/app_elf.h"
 #include "core/sys_state.h"
 
@@ -58,6 +59,10 @@ static void jack_monitor_task(void *arg)
     (void)arg;
     int last = -1;
     while (1) {
+        if (hal_power_get_state() == HAL_PWR_SLEEP && !s_pcm_cb && !app_elf_is_running()) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
         if (s_exp0) {
             uint32_t pins = 0;
             if (esp_io_expander_get_level(s_exp0, HEADPHONE_DETECT_PIN, &pins) == ESP_OK) {
@@ -210,6 +215,129 @@ static void synth_all_clips(void)
             s_clips[HAL_SFX_ERROR] = (sfx_clip_t){ .samples = b, .count = n };
         }
     }
+
+    /* 7. HAL_SFX_ALARM_CHIME: warm ascending C5-E5-G5-C6 chime with gentle bell decay (~820ms) */
+    {
+        static const float notes[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
+        uint32_t step = (AUDIO_SR * 145) / 1000;
+        uint32_t tail = (AUDIO_SR * 380) / 1000;
+        uint32_t n = step * 3 + tail;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            for (int k = 0; k < 4; k++) {
+                uint32_t start = (uint32_t)k * step;
+                uint32_t dur   = (k == 3) ? tail : ((AUDIO_SR * 260) / 1000);
+                uint32_t atk   = (AUDIO_SR * 6) / 1000;
+                for (uint32_t i = 0; i < dur && (start + i) < n; i++) {
+                    float t = (float)i / AUDIO_SR;
+                    float env = expf(-t * (k == 3 ? 7.5f : 11.0f));
+                    if (i < atk) env *= (float)i / (float)atk;
+                    float wt = two_pi * notes[k] * t;
+                    float s = 0.78f * sinf(wt) + 0.18f * sinf(2.0f * wt) + 0.04f * sinf(3.0f * wt);
+                    int32_t v = (int32_t)b[start + i] + (int32_t)(s * env * 14500.0f);
+                    if (v > 30000) v = 30000;
+                    if (v < -30000) v = -30000;
+                    b[start + i] = (int16_t)v;
+                }
+            }
+            s_clips[HAL_SFX_ALARM_CHIME] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 8. HAL_SFX_ALARM_BEEP: crisp digital triple-beep (1568 Hz x3, ~560ms) */
+    {
+        uint32_t on  = (AUDIO_SR * 110) / 1000;
+        uint32_t gap = (AUDIO_SR * 80)  / 1000;
+        uint32_t n   = on * 3 + gap * 2;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            for (int k = 0; k < 3; k++) {
+                write_nokia_tone(b, (uint32_t)k * (on + gap), on, 1568.0f, 16000.0f);
+            }
+            s_clips[HAL_SFX_ALARM_BEEP] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 9. HAL_SFX_ALARM_BELL: resonant double metallic bell strike (~880ms) */
+    {
+        uint32_t strike2 = (AUDIO_SR * 340) / 1000;
+        uint32_t dur     = (AUDIO_SR * 540) / 1000;
+        uint32_t n       = strike2 + dur;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            uint32_t atk = (AUDIO_SR * 3) / 1000;
+            for (int k = 0; k < 2; k++) {
+                uint32_t start = (k == 0) ? 0 : strike2;
+                uint32_t len   = (k == 0) ? ((AUDIO_SR * 360) / 1000) : dur;
+                for (uint32_t i = 0; i < len && (start + i) < n; i++) {
+                    float t = (float)i / AUDIO_SR;
+                    float env = expf(-t * 7.2f);
+                    if (i < atk) env *= (float)i / (float)atk;
+                    float s = 0.62f * sinf(two_pi * 1046.5f * t)
+                            + 0.25f * sinf(two_pi * 2093.0f * t) * expf(-t * 5.0f)
+                            + 0.13f * sinf(two_pi * 2960.0f * t) * expf(-t * 10.0f);
+                    int32_t v = (int32_t)b[start + i] + (int32_t)(s * env * 17500.0f);
+                    if (v > 30000) v = 30000;
+                    if (v < -30000) v = -30000;
+                    b[start + i] = (int16_t)v;
+                }
+            }
+            s_clips[HAL_SFX_ALARM_BELL] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 10. HAL_SFX_ALARM_PULSE: rising urgency pulse (880 -> 1320 -> 1760 Hz, ~560ms) */
+    {
+        static const float freqs[3] = { 880.0f, 1320.0f, 1760.0f };
+        uint32_t on  = (AUDIO_SR * 130) / 1000;
+        uint32_t gap = (AUDIO_SR * 65)  / 1000;
+        uint32_t n   = on * 3 + gap * 2;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            for (int k = 0; k < 3; k++) {
+                write_nokia_tone(b, (uint32_t)k * (on + gap), on, freqs[k], 16500.0f);
+            }
+            s_clips[HAL_SFX_ALARM_PULSE] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 11. HAL_SFX_PHASE_WORK: ascending 2-note chime (660 -> 880 Hz) */
+    {
+        uint32_t n1 = (AUDIO_SR * 85) / 1000;
+        uint32_t gap = (AUDIO_SR * 30) / 1000;
+        uint32_t n2 = (AUDIO_SR * 130) / 1000;
+        uint32_t n = n1 + gap + n2;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            write_nokia_tone(b, 0,        n1, 660.0f, 13500.0f);
+            write_nokia_tone(b, n1 + gap, n2, 880.0f, 14500.0f);
+            s_clips[HAL_SFX_PHASE_WORK] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 12. HAL_SFX_PHASE_REST: descending 2-note chime (880 -> 660 Hz) */
+    {
+        uint32_t n1 = (AUDIO_SR * 85) / 1000;
+        uint32_t gap = (AUDIO_SR * 30) / 1000;
+        uint32_t n2 = (AUDIO_SR * 140) / 1000;
+        uint32_t n = n1 + gap + n2;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            write_nokia_tone(b, 0,        n1, 880.0f, 13500.0f);
+            write_nokia_tone(b, n1 + gap, n2, 660.0f, 13500.0f);
+            s_clips[HAL_SFX_PHASE_REST] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
+
+    /* 13. HAL_SFX_TICK: 35 ms 880 Hz 3-2-1 warning tick */
+    {
+        uint32_t n = (AUDIO_SR * 35) / 1000;
+        int16_t *b = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (b) {
+            write_nokia_tone(b, 0, n, 880.0f, 11500.0f);
+            s_clips[HAL_SFX_TICK] = (sfx_clip_t){ .samples = b, .count = n };
+        }
+    }
 }
 
 static void audio_task(void *arg)
@@ -318,8 +446,17 @@ static void audio_task(void *arg)
         /* 2. Dequeue incoming UI sound requests (monophonic buzzer retrigger -> zero phase beating) */
         hal_sfx_t req;
         while (xQueueReceive(s_sfx_q, &req, 0) == pdTRUE) {
-            if (!s_enabled || s_volume <= 0) continue;
+            if ((int)req == (int)HAL_SFX_COUNT + 1) {
+                /* Immediate silence command (e.g. alarm dismissed) */
+                for (int v = 0; v < MAX_VOICES; v++) {
+                    voices[v].pos = voices[v].count;
+                }
+                continue;
+            }
             if (req >= HAL_SFX_COUNT || !s_clips[req].samples) continue;
+            bool is_alarm_sfx = (req >= HAL_SFX_ALARM_CHIME);
+            if (s_volume <= 0) continue;
+            if (!is_alarm_sfx && !s_enabled) continue;
             for (int v = 1; v < MAX_VOICES; v++) {
                 voices[v].pos = voices[v].count;
             }
@@ -337,8 +474,10 @@ static void audio_task(void *arg)
         bool has_pcm = (s_pcm_cb != NULL);
         if (any_active || has_pcm) last_active_us = now;
 
-        bool audio_allowed = (has_pcm || s_enabled) && (s_volume > 0);
-        bool keep_awake = audio_allowed && (any_active || has_pcm || (last_active_us > 0 && (now - last_active_us) < SPEAKER_IDLE_SLEEP_US));
+        bool sleeping = (hal_power_get_state() == HAL_PWR_SLEEP) && !any_active && !has_pcm;
+        bool audio_allowed = (has_pcm || any_active || s_enabled) && (s_volume > 0);
+        bool keep_awake = !sleeping && audio_allowed &&
+                          (any_active || has_pcm || (last_active_us > 0 && (now - last_active_us) < SPEAKER_IDLE_SLEEP_US));
 
         /* Update ES8388 hardware volume when changed */
         int target_vol = audio_allowed ? map_es8388_vol(s_volume) : 0;
@@ -431,9 +570,10 @@ static void audio_task(void *arg)
             esp_codec_dev_write(codec, out, sizeof(out));
             need_tail_zero = false;
         } else {
-            /* Block directly on the SFX queue (25 ms timeout for jack poll & 3s idle sleep) ->
-             * wakes in <0.05 ms on keypress instead of polling with vTaskDelay(15)! */
-            if (xQueueReceive(s_sfx_q, &req, pdMS_TO_TICKS(25)) == pdTRUE) {
+            /* Block directly on the SFX queue (250 ms while sleeping, 25 ms awake) ->
+             * wakes in <0.05 ms on keypress instead of polling rapidly! */
+            uint32_t wait_ms = (sleeping && codec_muted) ? 250 : 25;
+            if (xQueueReceive(s_sfx_q, &req, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
                 xQueueSendToFront(s_sfx_q, &req, 0);
             }
         }
@@ -465,6 +605,20 @@ void hal_audio_play(hal_sfx_t sfx)
     if (!s_sfx_q || !s_enabled || s_volume <= 0) return;
     if (sfx >= HAL_SFX_COUNT) return;
     xQueueSend(s_sfx_q, &sfx, 0);
+}
+
+void hal_audio_play_alarm(hal_sfx_t sfx)
+{
+    if (!s_sfx_q || s_volume <= 0) return;
+    if (sfx >= HAL_SFX_COUNT) return;
+    xQueueSend(s_sfx_q, &sfx, 0);
+}
+
+void hal_audio_stop_sfx(void)
+{
+    if (!s_sfx_q) return;
+    hal_sfx_t cmd = (hal_sfx_t)((int)HAL_SFX_COUNT + 1);
+    xQueueSendToFront(s_sfx_q, &cmd, 0);
 }
 
 void hal_audio_apply_settings(bool enabled, int volume_pct)

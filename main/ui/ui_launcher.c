@@ -15,6 +15,7 @@
 #include "core/ssh_key.h"
 #include "core/theme.h"
 #include "core/sys_state.h"
+#include "core/timer_svc.h"
 #include "hal/hal_input.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_bt.h"
@@ -143,6 +144,9 @@ typedef enum {
     SUB_ACT_UTIL_WEATHER,
     SUB_ACT_UTIL_CALENDAR,
     SUB_ACT_UTIL_NETDIAG,
+    SUB_ACT_UTIL_TIMER,
+    SUB_ACT_UTIL_ALARM,
+    SUB_ACT_UTIL_WORLDCLOCK,
     SUB_ACT_ELF_LAUNCH,
     SUB_ACT_ELF_REFRESH,
 } sub_act_t;
@@ -558,13 +562,25 @@ static void build_sub_items(g3k_app_id_t app_id)
         break;
     }
 
-    case G3K_APP_UTILITY:
-        add_sub(NULL, '1', "Dictionary",   "", SUB_ACT_UTIL_DICT,     0, NULL);
-        add_sub(NULL, '2', "Calculator",   "", SUB_ACT_UTIL_CALC,     0, NULL);
-        add_sub(NULL, '3', "Weather",      "", SUB_ACT_UTIL_WEATHER,  0, NULL);
-        add_sub(NULL, '4', "Calendar",     "", SUB_ACT_UTIL_CALENDAR, 0, NULL);
-        add_sub(NULL, '5', "NetDiag",      "", SUB_ACT_UTIL_NETDIAG,  0, NULL);
+    case G3K_APP_UTILITY: {
+        char tmeta[28] = "";
+        char ameta[20] = "";
+        g3k_timer_state_t tst = G3K_TMR_READY;
+        g3k_timer_svc_format_badge(tmeta, sizeof(tmeta), &tst);
+        g3k_next_alarm_t na;
+        if (g3k_timer_svc_get_next_alarm(&na)) {
+            snprintf(ameta, sizeof(ameta), "%02u:%02u", (unsigned)na.hour, (unsigned)na.minute);
+        }
+        add_sub(NULL, '1', "Dictionary",  "",    SUB_ACT_UTIL_DICT,       0, NULL);
+        add_sub(NULL, '2', "Calculator",  "",    SUB_ACT_UTIL_CALC,       0, NULL);
+        add_sub(NULL, '3', "Weather",     "",    SUB_ACT_UTIL_WEATHER,    0, NULL);
+        add_sub(NULL, '4', "Calendar",    "",    SUB_ACT_UTIL_CALENDAR,   0, NULL);
+        add_sub(NULL, '5', "NetDiag",     "",    SUB_ACT_UTIL_NETDIAG,    0, NULL);
+        add_sub(NULL, '6', "Timer",       tmeta, SUB_ACT_UTIL_TIMER,      0, NULL);
+        add_sub(NULL, '7', "Alarm Clock", ameta, SUB_ACT_UTIL_ALARM,      0, NULL);
+        add_sub(NULL, '8', "World Clock", "",    SUB_ACT_UTIL_WORLDCLOCK, 0, NULL);
         break;
+    }
 
     case G3K_APP_ELF_APPS: {
         int found = 0;
@@ -2657,6 +2673,15 @@ static void execute_sub_item(int idx)
         break;
     case SUB_ACT_UTIL_NETDIAG:
         ui_shell_open_app(G3K_APP_NETDIAG);
+        break;
+    case SUB_ACT_UTIL_TIMER:
+        ui_shell_open_app(G3K_APP_TIMER);
+        break;
+    case SUB_ACT_UTIL_ALARM:
+        ui_shell_open_app(G3K_APP_ALARM);
+        break;
+    case SUB_ACT_UTIL_WORLDCLOCK:
+        ui_shell_open_app(G3K_APP_WORLDCLOCK);
         break;
     case SUB_ACT_ELF_LAUNCH:
         if (it->path[0]) {

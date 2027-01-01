@@ -122,9 +122,12 @@ static const char *app_id_label(g3k_app_id_t id)
     case G3K_APP_DICT:     return "Dictionary";
     case G3K_APP_CALC:     return "Calculator";
     case G3K_APP_WEATHER:  return "Weather";
-    case G3K_APP_CALENDAR: return "Calendar";
-    case G3K_APP_NETDIAG:  return "NetDiag";
-    case G3K_APP_ELF_APPS: return "ELF App";
+    case G3K_APP_CALENDAR:   return "Calendar";
+    case G3K_APP_NETDIAG:    return "NetDiag";
+    case G3K_APP_TIMER:      return "Timer";
+    case G3K_APP_ALARM:      return "Alarm Clock";
+    case G3K_APP_WORLDCLOCK: return "World Clock";
+    case G3K_APP_ELF_APPS:   return "ELF App";
     case G3K_APP_TELNET:   return "Telnet";
     default:               return "Gadget3000";
     }

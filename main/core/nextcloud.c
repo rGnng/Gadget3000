@@ -1500,6 +1500,7 @@ static void nc_yield_for_user_activity(const nc_sync_ctx_t *ctx)
     if (!ctx || !ctx->is_auto) return;
     int waited_ms = 0;
     while (waited_ms < 20000 && hal_sdcard_is_mounted() &&
+           hal_power_get_state() != HAL_PWR_SLEEP &&
            (g3k_screenshot_is_busy() || hal_power_idle_ms() < NC_MID_SYNC_IDLE_MS)) {
         vTaskDelay(pdMS_TO_TICKS(200));
         waited_ms += 200;

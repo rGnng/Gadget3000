@@ -151,7 +151,46 @@ typedef struct {
     char     weather_city[48];
     float    weather_lat;
     float    weather_lon;
+
+    /* Global Timer & Alarm defaults */
+    int32_t  timer_cd_sec;       /* Countdown preset seconds (default 300) */
+    int32_t  timer_pomo_work;    /* Pomodoro work minutes (default 25) */
+    int32_t  timer_pomo_brk;     /* Pomodoro break minutes (default 5) */
+    int32_t  timer_pomo_rounds;  /* Pomodoro rounds (default 4) */
+    int32_t  timer_int_work;     /* Interval work seconds (default 30) */
+    int32_t  timer_int_rest;     /* Interval rest seconds (default 15) */
+    int32_t  timer_int_rounds;   /* Interval rounds (default 6) */
+    uint8_t  timer_ringtone;     /* g3k_ringtone_t (default G3K_RING_CHIME) */
 } g3k_sys_settings_t;
+
+typedef enum {
+    G3K_RING_CHIME = 0,
+    G3K_RING_BEEP,
+    G3K_RING_BELL,
+    G3K_RING_PULSE,
+    G3K_RING_SILENT,
+    G3K_RING_COUNT,
+} g3k_ringtone_t;
+
+#define G3K_ALARM_REPEAT_ONCE     0x00u
+#define G3K_ALARM_REPEAT_DAILY    0x7Fu
+#define G3K_ALARM_REPEAT_WEEKDAYS 0x3Eu /* Mon(1)..Fri(5), bit0=Sun..bit6=Sat */
+#define G3K_ALARM_REPEAT_WEEKENDS 0x41u /* Sun(0) | Sat(6) */
+
+typedef struct {
+    bool    enabled;
+    uint8_t hour;        /* 0..23 */
+    uint8_t minute;      /* 0..59 */
+    uint8_t repeat_mask; /* 0=Once, bit d (0=Sun..6=Sat) */
+    uint8_t ringtone;    /* g3k_ringtone_t */
+    char    label[28];   /* Optional label */
+} g3k_alarm_t;
+
+typedef struct {
+    char    city[32];
+    char    tz[12];
+    int16_t utc_offset_min; /* Minutes east of UTC (e.g. +480 for UTC+8, -300 for UTC-5) */
+} g3k_world_city_t;
 
 typedef struct {
     uint32_t periph_mask;
@@ -206,6 +245,10 @@ typedef struct {
     size_t                telnet_host_count;
     g3k_media_stream_t    streams[G3K_MAX_STREAMS];
     size_t                stream_count;
+    g3k_alarm_t           alarms[G3K_MAX_ALARMS];
+    size_t                alarm_count;
+    g3k_world_city_t      world_cities[G3K_MAX_WORLD_CITIES];
+    size_t                world_city_count;
 } g3k_state_t;
 
 esp_err_t g3k_state_init(void);
@@ -233,6 +276,8 @@ esp_err_t g3k_state_save_nextcloud(void);
 esp_err_t g3k_state_save_ssh(void);
 esp_err_t g3k_state_save_telnet(void);
 esp_err_t g3k_state_save_streams(void);
+esp_err_t g3k_state_save_timer(void);
+esp_err_t g3k_state_save_world_clocks(void);
 
 #ifdef __cplusplus
 }

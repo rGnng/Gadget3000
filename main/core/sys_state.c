@@ -122,6 +122,20 @@ esp_err_t g3k_state_init(void)
     strcpy(s_state.settings.weather_city, "Shanghai");
     s_state.settings.weather_lat      = 31.2304f;
     s_state.settings.weather_lon      = 121.4737f;
+    s_state.settings.timer_cd_sec     = 300;
+    s_state.settings.timer_pomo_work  = 25;
+    s_state.settings.timer_pomo_brk   = 5;
+    s_state.settings.timer_pomo_rounds = 4;
+    s_state.settings.timer_int_work   = 30;
+    s_state.settings.timer_int_rest   = 15;
+    s_state.settings.timer_int_rounds = 6;
+    s_state.settings.timer_ringtone   = G3K_RING_CHIME;
+    s_state.world_cities[0] = (g3k_world_city_t){ "Tokyo",         "JST",   540 };
+    s_state.world_cities[1] = (g3k_world_city_t){ "London",        "GMT",     0 };
+    s_state.world_cities[2] = (g3k_world_city_t){ "New York",      "EST",  -300 };
+    s_state.world_cities[3] = (g3k_world_city_t){ "San Francisco", "PST",  -480 };
+    s_state.world_cities[4] = (g3k_world_city_t){ "Sydney",        "AEDT",  660 };
+    s_state.world_city_count = 5;
     strcpy(s_state.nextcloud.remote_dir, "/Gadget3000");
     s_state.nextcloud.auto_sync = true;
     s_state.nextcloud.status = G3K_NC_UNCONFIGURED;
@@ -465,6 +479,16 @@ esp_err_t g3k_state_save_telnet(void)
 }
 
 esp_err_t g3k_state_save_streams(void)
+{
+    return save_sd_if_ready();
+}
+
+esp_err_t g3k_state_save_timer(void)
+{
+    return save_sd_if_ready();
+}
+
+esp_err_t g3k_state_save_world_clocks(void)
 {
     return save_sd_if_ready();
 }

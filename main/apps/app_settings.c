@@ -126,11 +126,12 @@ static void close_edit_modal(void);
 
 /* ==================== ITEM COUNTS ==================== */
 static int net_usb_cnt(void)    { return s_last_usb_net.attached ? 1 : 0; }
-static int net_wifi_idx(void)   { return net_usb_cnt(); }
-static int net_host_idx(void)   { return net_usb_cnt() + 1; }
-static int net_saved_base(void) { return net_usb_cnt() + 2; }
+static int net_wifi_idx(void)   { return 0; }
+static int net_host_idx(void)   { return 1; }
+static int net_saved_base(void) { return 2; }
 static int net_add_idx(void)    { return net_saved_base() + (int)s_wifi_saved_n; }
 static int net_scan_idx(void)   { return net_add_idx() + 1; }
+static int net_usb_idx(void)    { return net_scan_idx() + 1 + (int)s_wifi_ap_n; }
 
 static int item_count(settings_tab_t tab)
 {
@@ -932,11 +933,8 @@ static void activate_item(int idx)
         int saved_b   = net_saved_base();
         int add_idx   = net_add_idx();
         int scan_idx  = net_scan_idx();
-        if (s_last_usb_net.attached && idx == 0) {
-            hal_audio_play(HAL_SFX_CONFIRM);
-            tusb_usbnet_reconnect();
-            render_panel();
-        } else if (idx == wifi_idx) {
+        int usb_idx   = net_usb_idx();
+        if (idx == wifi_idx) {
             hal_audio_play(HAL_SFX_NAV);
             toggle_wifi();
         } else if (idx == host_idx) {
@@ -963,6 +961,10 @@ static void activate_item(int idx)
             } else {
                 open_edit_modal(EDIT_WIFI_CONNECT_PASS);
             }
+        } else if (s_last_usb_net.attached && idx == usb_idx) {
+            hal_audio_play(HAL_SFX_CONFIRM);
+            tusb_usbnet_reconnect();
+            render_panel();
         }
         break;
     }
@@ -1287,34 +1289,17 @@ static void render_panel(void)
         s_last_wifi_usb_p = hal_wifi_is_usb_paused();
         snprintf(s_last_wifi_ssid, sizeof(s_last_wifi_ssid), "%s", w.ssid);
 
-        /* Section 0: USB (highest priority: iPhone usbmux+ipheth / USB CDC-ECM) */
-        make_sec_hdr(s_body, "USB");
-        if (!u.attached) {
-            make_info_row(s_body, "Status", "Not connected", G3K_COL_TEXT_MUTED, NULL);
-        } else {
-            const char *kind_lbl = (u.kind == G3K_USB_NET_IPHONE) ? "iPhone USB" : "USB CDC-ECM";
-            const char *st_txt   = u.status_msg[0] ? u.status_msg : (u.connected ? "Connected" : "Connecting...");
-            make_opt_row(s_body, kind_lbl, st_txt, foc && s_idx == 0, on_row_click, (void *)0, NULL);
-            if (u.ip_str[0])  make_info_row(s_body, "IPv4",    u.ip_str,  G3K_COL_TEXT,       NULL);
-            if (u.gw_str[0])  make_info_row(s_body, "Gateway", u.gw_str,  G3K_COL_TEXT_MUTED, NULL);
-            if (u.dns_str[0]) make_info_row(s_body, "DNS",     u.dns_str, G3K_COL_TEXT_MUTED, NULL);
-            if (u.mac_str[0]) make_info_row(s_body, "MAC",     u.mac_str, G3K_COL_TEXT_MUTED, NULL);
-            if (u.kind == G3K_USB_NET_IPHONE) {
-                make_info_row(s_body, "Pairing", u.paired ? "Saved" : "Not paired", G3K_COL_TEXT_MUTED, NULL);
-            }
-        }
-
         int wifi_idx = net_wifi_idx();
         int host_idx = net_host_idx();
         int saved_b  = net_saved_base();
         int add_idx  = net_add_idx();
         int scan_idx = net_scan_idx();
+        int usb_idx  = net_usb_idx();
 
         char w_val[40];
         fmt_wifi_val(&w, w_val, sizeof(w_val));
 
-        /* Wi-Fi power switch + Hostname */
-        make_sec_hdr(s_body, "WI-FI");
+        /* Top Wi-Fi power switch + Hostname */
         make_opt_row(s_body, "Wi-Fi", w_val, foc && s_idx == wifi_idx, on_row_click, (void *)(intptr_t)wifi_idx, &s_live_wifi_lbl);
         make_opt_row(s_body, "Hostname", host, foc && s_idx == host_idx, on_row_click, (void *)(intptr_t)host_idx, NULL);
 
@@ -1361,6 +1346,23 @@ static void render_panel(void)
 
             int ridx = scan_idx + 1 + (int)i;
             make_opt_row(s_body, nm, rssi, foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
+        }
+
+        /* Section 3: USB (iPhone usbmux+ipheth / USB CDC-ECM) */
+        make_sec_hdr(s_body, "USB");
+        if (!u.attached) {
+            make_info_row(s_body, "Status", "Not connected", G3K_COL_TEXT_MUTED, NULL);
+        } else {
+            const char *kind_lbl = (u.kind == G3K_USB_NET_IPHONE) ? "iPhone USB" : "USB CDC-ECM";
+            const char *st_txt   = u.status_msg[0] ? u.status_msg : (u.connected ? "Connected" : "Connecting...");
+            make_opt_row(s_body, kind_lbl, st_txt, foc && s_idx == usb_idx, on_row_click, (void *)(intptr_t)usb_idx, NULL);
+            if (u.ip_str[0])  make_info_row(s_body, "IPv4",    u.ip_str,  G3K_COL_TEXT,       NULL);
+            if (u.gw_str[0])  make_info_row(s_body, "Gateway", u.gw_str,  G3K_COL_TEXT_MUTED, NULL);
+            if (u.dns_str[0]) make_info_row(s_body, "DNS",     u.dns_str, G3K_COL_TEXT_MUTED, NULL);
+            if (u.mac_str[0]) make_info_row(s_body, "MAC",     u.mac_str, G3K_COL_TEXT_MUTED, NULL);
+            if (u.kind == G3K_USB_NET_IPHONE) {
+                make_info_row(s_body, "Pairing", u.paired ? "Saved" : "Not paired", G3K_COL_TEXT_MUTED, NULL);
+            }
         }
         break;
     }
@@ -1791,7 +1793,7 @@ typedef enum { HINT_CONFIRM, HINT_TOGGLE, HINT_ADJUST, HINT_CONNECT, HINT_DISCON
 
 static option_hint_t option_hint(void)
 {
-    if (s_tab == SET_TAB_NETWORK && s_last_usb_net.attached && s_idx == 0) {
+    if (s_tab == SET_TAB_NETWORK && s_last_usb_net.attached && s_idx == net_usb_idx()) {
         return (s_last_usb_net.kind == G3K_USB_NET_IPHONE && s_last_usb_net.paired)
                ? HINT_CONNECT : HINT_CONFIRM;
     }
@@ -1846,7 +1848,7 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
     }
 
     if (lv_key == LV_KEY_DEL && s_tab == SET_TAB_NETWORK &&
-        s_last_usb_net.attached && s_idx == 0 &&
+        s_last_usb_net.attached && s_idx == net_usb_idx() &&
         s_last_usb_net.kind == G3K_USB_NET_IPHONE && s_last_usb_net.paired) {
         tusb_usbnet_forget_pairing();
         hal_audio_play(HAL_SFX_BACK);

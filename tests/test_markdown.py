@@ -40,6 +40,7 @@ static bool s_doc_dirty,s_doc_truncated,s_is_new_file,fail_sync,s_fn_save_now=tr
 #define g3k_state_save_settings()
 #define ui_shell_current_app() s_cur_app
 #define ui_shell_toast(...)
+#define set_fn_err(...)
 #define render_panel()
 #define ui_shell_refresh_theme() assert(false)
 #define ui_shell_refresh_fonts() assert(false)

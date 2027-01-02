@@ -393,7 +393,6 @@ static void capture_photo(void)
     if (!hal_sdcard_is_mounted()) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No SD card"); return; }
     if (!s_has_signal || !s_jpg_mtx || !s_jpg_in || s_jpg_in_len == 0) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("No signal");
         return;
     }
 
@@ -412,7 +411,7 @@ static void capture_photo(void)
     if (hal_sdcard_save_dcim_file("UVC", "jpg", copy, len, fname, sizeof(fname))) {
         g3k_nextcloud_notify_dirty();
         hal_audio_play(HAL_SFX_SHUTTER);
-        ui_shell_toast(fname);
+        ui_shell_flash_edge();
         ESP_LOGI(TAG, "Captured %s/%s (%u bytes)", G3K_DIR_DCIM, fname, (unsigned)len);
     } else {
         hal_audio_play(HAL_SFX_ERROR);

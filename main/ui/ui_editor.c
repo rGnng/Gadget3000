@@ -796,9 +796,6 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
             ed->dirty    = true;
             ensure_cursor_visible(ed);
             ui_editor_refresh_all(ed);
-            ui_shell_toast("Cut line");
-        } else {
-            ui_shell_toast("Copied line");
         }
         return;
     }
@@ -847,9 +844,6 @@ static void copy_selection_or_line(ui_editor_t *ed, bool cut)
     if (cut) {
         if (delete_selection(ed) == SEL_DEL_OOM) return;
         ui_editor_refresh_all(ed);
-        ui_shell_toast("Cut");
-    } else {
-        ui_shell_toast("Copied");
     }
 }
 
@@ -1259,9 +1253,6 @@ bool ui_editor_handle_key(ui_editor_t *ed, uint32_t lv_key, uint8_t mod, uint8_t
             g3k_state_unlock();
             g3k_state_save_settings();
             hal_audio_play(HAL_SFX_NAV);
-            char zmsg[24];
-            snprintf(zmsg, sizeof(zmsg), "Font %dpx", 16 + g3k_fonts_get_delta() + ed->zoom_delta);
-            ui_shell_toast(zmsg);
             return true;
         }
         if (hid == 0x2D || hid == 0x56 || lv_key == '-' || lv_key == '_') { /* Zoom Out */
@@ -1272,9 +1263,6 @@ bool ui_editor_handle_key(ui_editor_t *ed, uint32_t lv_key, uint8_t mod, uint8_t
             g3k_state_unlock();
             g3k_state_save_settings();
             hal_audio_play(HAL_SFX_NAV);
-            char zmsg[24];
-            snprintf(zmsg, sizeof(zmsg), "Font %dpx", 16 + g3k_fonts_get_delta() + ed->zoom_delta);
-            ui_shell_toast(zmsg);
             return true;
         }
         if (hid == 0x27 || hid == 0x62 || lv_key == '0') { /* Reset Zoom */
@@ -1285,9 +1273,6 @@ bool ui_editor_handle_key(ui_editor_t *ed, uint32_t lv_key, uint8_t mod, uint8_t
             g3k_state_unlock();
             g3k_state_save_settings();
             hal_audio_play(HAL_SFX_NAV);
-            char zmsg[24];
-            snprintf(zmsg, sizeof(zmsg), "Font %dpx", 16 + g3k_fonts_get_delta());
-            ui_shell_toast(zmsg);
             return true;
         }
         if (hid == 0x06 || lv_key == 0x03) { /* Copy */

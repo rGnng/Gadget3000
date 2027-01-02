@@ -121,30 +121,30 @@ static const g3k_caldav_task_t *selected_task(void)
 static void do_toggle_selected(void)
 {
     if (!s_snap_info.matches_requested) {
-        ui_shell_toast("List not loaded - press R");
+        hal_audio_play(HAL_SFX_ERROR);
         return;
     }
     const g3k_caldav_task_t *t = selected_task();
     if (!t || !t->uid[0] || t->pending) return;
-    hal_audio_play(HAL_SFX_CONFIRM);
-    if (g3k_caldav_toggle_task_async(t->uid) != ESP_OK) {
-        ui_shell_toast("Sync busy...");
+    if (g3k_caldav_toggle_task_async(t->uid) == ESP_OK) {
+        hal_audio_play(HAL_SFX_CONFIRM);
+    } else {
+        hal_audio_play(HAL_SFX_ERROR);
     }
 }
 
 static void do_delete_selected(void)
 {
     if (!s_snap_info.matches_requested) {
-        ui_shell_toast("List not loaded - press R");
+        hal_audio_play(HAL_SFX_ERROR);
         return;
     }
     const g3k_caldav_task_t *t = selected_task();
     if (!t || !t->uid[0]) return;
-    hal_audio_play(HAL_SFX_BACK);
     if (g3k_caldav_delete_task_async(t->uid) == ESP_OK) {
-        ui_shell_toast("Deleting task...");
+        hal_audio_play(HAL_SFX_BACK);
     } else {
-        ui_shell_toast("Sync busy...");
+        hal_audio_play(HAL_SFX_ERROR);
     }
 }
 
@@ -314,11 +314,10 @@ static void confirm_new_modal(void)
     while (*p == ' ' || *p == '\t') p++;
     if (!*p) return;
 
-    hal_audio_play(HAL_SFX_CONFIRM);
     if (g3k_caldav_create_task_async(p, NULL) == ESP_OK) {
-        ui_shell_toast("Creating task...");
+        hal_audio_play(HAL_SFX_CONFIRM);
     } else {
-        ui_shell_toast("Sync busy...");
+        hal_audio_play(HAL_SFX_ERROR);
     }
 }
 
@@ -346,7 +345,7 @@ static void open_new_modal(void)
 {
     if (s_modal_scrim || !s_root) return;
     if (!s_snap_info.matches_requested) {
-        ui_shell_toast("List not loaded - press R");
+        hal_audio_play(HAL_SFX_ERROR);
         return;
     }
     const g3k_fonts_t *f = g3k_fonts_get();
@@ -397,9 +396,8 @@ static void on_pick_list(void *ud)
     if (g3k_caldav_select_task_list(idx) == ESP_OK) {
         refresh_snapshot();
         render_all();
-        ui_shell_toast("Switching task list...");
     } else {
-        ui_shell_toast("Sync busy...");
+        hal_audio_play(HAL_SFX_ERROR);
     }
 }
 
@@ -409,7 +407,7 @@ static void open_list_picker(void)
     static g3k_ctx_item_t    items[G3K_CALDAV_MAX_LISTS];
     size_t cnt = g3k_caldav_get_vtodo_lists(lists, G3K_CALDAV_MAX_LISTS);
     if (cnt == 0) {
-        ui_shell_toast("No Nextcloud Tasks lists yet");
+        hal_audio_play(HAL_SFX_ERROR);
         g3k_caldav_sync_tasks_async();
         return;
     }
@@ -435,7 +433,7 @@ static void ctx_new(void *ud)    { (void)ud; open_new_modal(); }
 static void ctx_toggle(void *ud) { (void)ud; do_toggle_selected(); }
 static void ctx_del(void *ud)    { (void)ud; do_delete_selected(); }
 static void ctx_list(void *ud)   { (void)ud; open_list_picker(); }
-static void ctx_sync(void *ud)   { (void)ud; g3k_caldav_sync_tasks_async(); ui_shell_toast("Syncing tasks..."); }
+static void ctx_sync(void *ud)   { (void)ud; g3k_caldav_sync_tasks_async(); }
 
 static void open_todo_ctx(void)
 {
@@ -486,7 +484,7 @@ static bool todo_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
     }
     if (lv_key == 'n' || lv_key == 'N') { open_new_modal(); return true; }
     if (lv_key == 'l' || lv_key == 'L') { open_list_picker(); return true; }
-    if (lv_key == 'r' || lv_key == 'R') { g3k_caldav_sync_tasks_async(); ui_shell_toast("Syncing..."); return true; }
+    if (lv_key == 'r' || lv_key == 'R') { g3k_caldav_sync_tasks_async(); return true; }
     if (lv_key == LV_KEY_DEL || lv_key == 'd' || lv_key == 'D') { do_delete_selected(); return true; }
     return false;
 }

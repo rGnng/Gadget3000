@@ -159,6 +159,7 @@ typedef enum {
 
 static lv_obj_t    *s_edit_scrim = NULL;
 static lv_obj_t    *s_edit_ta    = NULL;
+static lv_obj_t    *s_edit_err   = NULL;
 static edit_field_t s_edit_field = EDIT_FIELD_NONE;
 
 /* SSH New/Edit Host modal state */
@@ -166,6 +167,7 @@ static lv_obj_t    *s_host_scrim    = NULL;
 static lv_obj_t    *s_host_tas[6];  /* 0:Name, 1:Host, 2:Port, 3:User, 4:Pass, 5:Cmd */
 static lv_obj_t    *s_host_mode_box = NULL;
 static lv_obj_t    *s_host_mode_lbl = NULL;
+static lv_obj_t    *s_host_err      = NULL;
 static int          s_host_focus    = 0; /* 0..4: text inputs, 5: Mode (SSH/Rex) */
 static uint8_t      s_host_mode     = G3K_SSH_MODE_SSH;
 static int          s_host_edit_idx = -1; /* -1=New, >=0=Edit existing */
@@ -180,6 +182,7 @@ static bool         s_del_is_telnet = false;
 /* Telnet New/Edit Host modal state */
 static lv_obj_t    *s_tel_scrim     = NULL;
 static lv_obj_t    *s_tel_tas[4];   /* 0:Name, 1:Host, 2:Port, 3:Cmd */
+static lv_obj_t    *s_tel_err       = NULL;
 static int          s_tel_focus     = 0;
 static int          s_tel_edit_idx  = -1; /* -1=New, >=0=Edit existing */
 
@@ -191,6 +194,7 @@ static lv_obj_t    *s_vid_scrim     = NULL;
 static lv_obj_t    *s_vid_tas[2];   /* 0:Name, 1:URL */
 static lv_obj_t    *s_vid_codec_box = NULL;
 static lv_obj_t    *s_vid_codec_lbl = NULL;
+static lv_obj_t    *s_vid_err       = NULL;
 static int          s_vid_focus     = 0; /* 0:Name, 1:URL, 2:Codec */
 static uint8_t      s_vid_codec     = 0; /* 0:Auto, 1:MJPEG, 2:JPEG, 3:H.264 */
 static int          s_vid_edit_idx  = -1;
@@ -645,8 +649,21 @@ static void close_edit_modal(void)
         lv_obj_delete(s_edit_scrim);
         s_edit_scrim = NULL;
         s_edit_ta    = NULL;
+        s_edit_err   = NULL;
     }
     s_edit_field = EDIT_FIELD_NONE;
+}
+
+static lv_obj_t *create_modal_err_slot(lv_obj_t *parent)
+{
+    const g3k_fonts_t *f = g3k_fonts_get();
+    lv_obj_t *err = lv_label_create(parent);
+    lv_obj_set_size(err, LV_PCT(100), 22);
+    lv_label_set_long_mode(err, LV_LABEL_LONG_DOT);
+    lv_label_set_text(err, "");
+    lv_obj_set_style_text_font(err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(err, G3K_COL_DANGER, 0);
+    return err;
 }
 
 static void confirm_edit_modal(void)
@@ -662,9 +679,7 @@ static void confirm_edit_modal(void)
     while (len > 0 && isspace((unsigned char)val[len - 1])) val[--len] = '\0';
 
     edit_field_t f = s_edit_field;
-    close_edit_modal();
-
-    if (!val[0]) return;
+    if (!val[0]) { close_edit_modal(); return; }
 
     if (f == EDIT_FIELD_BLE_RX || f == EDIT_FIELD_BLE_TX) {
         char rx_u[40], tx_u[40];
@@ -677,16 +692,18 @@ static void confirm_edit_modal(void)
 
         if (hal_bt_serial_set_uuids(rx_u, tx_u) != ESP_OK) {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("Invalid UUID");
+            if (s_edit_err) lv_label_set_text(s_edit_err, "Invalid UUID");
             return;
         }
+        close_edit_modal();
         g3k_state_lock();
         snprintf(g3k_state_get()->settings.serial_ble_rx, sizeof(g3k_state_get()->settings.serial_ble_rx), "%s", rx_u);
         snprintf(g3k_state_get()->settings.serial_ble_tx, sizeof(g3k_state_get()->settings.serial_ble_tx), "%s", tx_u);
         g3k_state_unlock();
         g3k_state_save_settings();
         hal_audio_play(HAL_SFX_CONFIRM);
-        ui_shell_toast("UUID saved");
+    } else {
+        close_edit_modal();
     }
 
     build_sub_items(current_app_id());
@@ -703,13 +720,14 @@ static bool edit_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *c
 
     if (lv_key == LV_KEY_ESC) { hal_audio_play(HAL_SFX_BACK); close_edit_modal(); return true; }
     if (lv_key == LV_KEY_ENTER) { confirm_edit_modal(); return true; }
-    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(s_edit_ta); return true; }
-    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { if (s_edit_err) lv_label_set_text(s_edit_err, ""); lv_textarea_delete_char(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { if (s_edit_err) lv_label_set_text(s_edit_err, ""); lv_textarea_delete_char_forward(s_edit_ta); return true; }
     if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(s_edit_ta); return true; }
     if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(s_edit_ta); return true; }
     if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(s_edit_ta, 0); return true; }
     if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(s_edit_ta, LV_TEXTAREA_CURSOR_LAST); return true; }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        if (s_edit_err) lv_label_set_text(s_edit_err, "");
         lv_textarea_add_char(s_edit_ta, lv_key);
         return true;
     }
@@ -719,7 +737,10 @@ static bool edit_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *c
 static void edit_modal_commit_cb(const char *utf8, void *ctx)
 {
     (void)ctx;
-    if (s_edit_ta && utf8 && utf8[0]) lv_textarea_add_text(s_edit_ta, utf8);
+    if (s_edit_ta && utf8 && utf8[0]) {
+        if (s_edit_err) lv_label_set_text(s_edit_err, "");
+        lv_textarea_add_text(s_edit_ta, utf8);
+    }
 }
 
 static void on_edit_scrim_click(lv_event_t *e)
@@ -797,6 +818,8 @@ static void open_edit_modal(edit_field_t field)
     lv_group_t *grp = hal_input_get_group();
     if (grp) lv_group_remove_obj(s_edit_ta);
 
+    s_edit_err = create_modal_err_slot(body);
+
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -837,6 +860,7 @@ static void close_ssh_host_modal(void)
     }
     for (int i = 0; i < 6; i++) s_host_tas[i] = NULL;
     s_host_mode_box = s_host_mode_lbl = NULL;
+    s_host_err      = NULL;
     s_host_focus    = 0;
     s_host_mode     = G3K_SSH_MODE_SSH;
     s_host_edit_idx = -1;
@@ -893,7 +917,7 @@ static void confirm_ssh_host_modal(void)
     if (!h.host[0]) {
         hal_audio_play(HAL_SFX_ERROR);
         focus_ssh_host_field(1);
-        ui_shell_toast("Host required");
+        if (s_host_err) lv_label_set_text(s_host_err, "Host required");
         return;
     }
     int port = (port_s && port_s[0]) ? atoi(port_s) : 22;
@@ -918,14 +942,13 @@ static void confirm_ssh_host_modal(void)
 
     if (target_idx < 0) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Host list full");
+        if (s_host_err) lv_label_set_text(s_host_err, "Host list full");
         return;
     }
 
     g3k_state_save_ssh();
     close_ssh_host_modal();
     hal_audio_play(HAL_SFX_CONFIRM);
-    ui_shell_toast(is_edit ? "Host updated" : "Host saved");
 
     build_sub_items(current_app_id());
     if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
@@ -965,15 +988,16 @@ static bool ssh_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, voi
 
     lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 6) ? s_host_tas[s_host_focus] : NULL;
     if (!ta) return true;
-    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; } /* Ctrl+U */
-    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
-    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
+    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { if (s_host_err) lv_label_set_text(s_host_err, ""); lv_textarea_set_text(ta, ""); return true; } /* Ctrl+U */
+    if (lv_key == LV_KEY_BACKSPACE) { if (s_host_err) lv_label_set_text(s_host_err, ""); lv_textarea_delete_char(ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { if (s_host_err) lv_label_set_text(s_host_err, ""); lv_textarea_delete_char_forward(ta); return true; }
     if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(ta); return true; }
     if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(ta); return true; }
     if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(ta, 0); return true; }
     if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST); return true; }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
         if (s_host_focus == 2 && !isdigit((int)lv_key)) return true; /* Port digits only */
+        if (s_host_err) lv_label_set_text(s_host_err, "");
         lv_textarea_add_char(ta, lv_key);
         return true;
     }
@@ -985,6 +1009,7 @@ static void ssh_host_modal_commit_cb(const char *utf8, void *ctx)
     (void)ctx;
     lv_obj_t *ta = (s_host_focus >= 0 && s_host_focus < 6) ? s_host_tas[s_host_focus] : NULL;
     if (ta && s_host_focus != 2 && utf8 && utf8[0]) {
+        if (s_host_err) lv_label_set_text(s_host_err, "");
         lv_textarea_add_text(ta, utf8);
     }
 }
@@ -1155,6 +1180,8 @@ static void open_ssh_host_modal(int edit_idx)
     lv_obj_set_style_text_color(s_host_mode_lbl, G3K_COL_TEXT, 0);
     update_ssh_host_mode_ui();
 
+    s_host_err = create_modal_err_slot(body);
+
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -1188,6 +1215,7 @@ static void close_telnet_host_modal(void)
         s_tel_scrim = NULL;
     }
     for (int i = 0; i < 4; i++) s_tel_tas[i] = NULL;
+    s_tel_err      = NULL;
     s_tel_focus    = 0;
     s_tel_edit_idx = -1;
     update_launcher_hints();
@@ -1227,7 +1255,7 @@ static void confirm_telnet_host_modal(void)
     if (!h.host[0]) {
         hal_audio_play(HAL_SFX_ERROR);
         focus_telnet_host_field(1);
-        ui_shell_toast("Host required");
+        if (s_tel_err) lv_label_set_text(s_tel_err, "Host required");
         return;
     }
     int port = (port_s && port_s[0]) ? atoi(port_s) : 23;
@@ -1252,14 +1280,13 @@ static void confirm_telnet_host_modal(void)
 
     if (target_idx < 0) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Host list full");
+        if (s_tel_err) lv_label_set_text(s_tel_err, "Host list full");
         return;
     }
 
     g3k_state_save_telnet();
     close_telnet_host_modal();
     hal_audio_play(HAL_SFX_CONFIRM);
-    ui_shell_toast(is_edit ? "Host updated" : "Host saved");
 
     build_sub_items(current_app_id());
     if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
@@ -1288,15 +1315,16 @@ static bool telnet_host_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, 
 
     lv_obj_t *ta = (s_tel_focus >= 0 && s_tel_focus < 4) ? s_tel_tas[s_tel_focus] : NULL;
     if (!ta) return true;
-    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; }
-    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
-    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
+    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { if (s_tel_err) lv_label_set_text(s_tel_err, ""); lv_textarea_set_text(ta, ""); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { if (s_tel_err) lv_label_set_text(s_tel_err, ""); lv_textarea_delete_char(ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { if (s_tel_err) lv_label_set_text(s_tel_err, ""); lv_textarea_delete_char_forward(ta); return true; }
     if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(ta); return true; }
     if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(ta); return true; }
     if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(ta, 0); return true; }
     if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST); return true; }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
         if (s_tel_focus == 2 && !isdigit((int)lv_key)) return true; /* Port digits only */
+        if (s_tel_err) lv_label_set_text(s_tel_err, "");
         lv_textarea_add_char(ta, lv_key);
         return true;
     }
@@ -1308,6 +1336,7 @@ static void telnet_host_modal_commit_cb(const char *utf8, void *ctx)
     (void)ctx;
     lv_obj_t *ta = (s_tel_focus >= 0 && s_tel_focus < 4) ? s_tel_tas[s_tel_focus] : NULL;
     if (ta && s_tel_focus != 2 && utf8 && utf8[0]) {
+        if (s_tel_err) lv_label_set_text(s_tel_err, "");
         lv_textarea_add_text(ta, utf8);
     }
 }
@@ -1430,6 +1459,8 @@ static void open_telnet_host_modal(int edit_idx)
         s_tel_tas[i] = ta;
     }
 
+    s_tel_err = create_modal_err_slot(body);
+
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -1501,7 +1532,6 @@ static void confirm_ssh_del_modal(void)
         if (is_telnet) g3k_state_save_telnet();
         else           g3k_state_save_ssh();
         hal_audio_play(HAL_SFX_CONFIRM);
-        ui_shell_toast("Host deleted");
         build_sub_items(current_app_id());
         if (s_sub_idx >= (int)s_sub_count && s_sub_count > 0) s_sub_idx = (int)s_sub_count - 1;
         render_right_pane();
@@ -1796,6 +1826,7 @@ static void close_vid_stream_modal(void)
     }
     s_vid_tas[0] = s_vid_tas[1] = NULL;
     s_vid_codec_box = s_vid_codec_lbl = NULL;
+    s_vid_err      = NULL;
     s_vid_focus    = 0;
     s_vid_edit_idx = -1;
     update_launcher_hints();
@@ -1846,7 +1877,7 @@ static void confirm_vid_stream_modal(void)
     if (!ms.url[0]) {
         hal_audio_play(HAL_SFX_ERROR);
         focus_vid_field(1);
-        ui_shell_toast("URL required");
+        if (s_vid_err) lv_label_set_text(s_vid_err, "URL required");
         return;
     }
 
@@ -1869,14 +1900,13 @@ static void confirm_vid_stream_modal(void)
 
     if (target_idx < 0) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Stream list full");
+        if (s_vid_err) lv_label_set_text(s_vid_err, "Stream list full");
         return;
     }
 
     g3k_state_save_streams();
     close_vid_stream_modal();
     hal_audio_play(HAL_SFX_CONFIRM);
-    ui_shell_toast(is_edit ? "Stream updated" : "Stream saved");
 
     build_sub_items(current_app_id());
     if (target_idx < (int)s_sub_count) s_sub_idx = target_idx;
@@ -1921,14 +1951,15 @@ static bool vid_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ct
 
     lv_obj_t *ta = (s_vid_focus >= 0 && s_vid_focus < 2) ? s_vid_tas[s_vid_focus] : NULL;
     if (!ta) return true;
-    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { lv_textarea_set_text(ta, ""); return true; }
-    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(ta); return true; }
-    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(ta); return true; }
+    if (ctrl && (hid == 0x18 || lv_key == 0x15)) { if (s_vid_err) lv_label_set_text(s_vid_err, ""); lv_textarea_set_text(ta, ""); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { if (s_vid_err) lv_label_set_text(s_vid_err, ""); lv_textarea_delete_char(ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { if (s_vid_err) lv_label_set_text(s_vid_err, ""); lv_textarea_delete_char_forward(ta); return true; }
     if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(ta); return true; }
     if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(ta); return true; }
     if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(ta, 0); return true; }
     if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST); return true; }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        if (s_vid_err) lv_label_set_text(s_vid_err, "");
         lv_textarea_add_char(ta, lv_key);
         return true;
     }
@@ -1939,7 +1970,10 @@ static void vid_modal_commit_cb(const char *utf8, void *ctx)
 {
     (void)ctx;
     lv_obj_t *ta = (s_vid_focus >= 0 && s_vid_focus < 2) ? s_vid_tas[s_vid_focus] : NULL;
-    if (ta && utf8 && utf8[0]) lv_textarea_add_text(ta, utf8);
+    if (ta && utf8 && utf8[0]) {
+        if (s_vid_err) lv_label_set_text(s_vid_err, "");
+        lv_textarea_add_text(ta, utf8);
+    }
 }
 
 static void on_vid_field_click(lv_event_t *e)
@@ -2089,6 +2123,8 @@ static void open_vid_stream_modal(int edit_idx)
     lv_obj_center(s_vid_codec_lbl);
     update_vid_codec_ui();
 
+    s_vid_err = create_modal_err_slot(body);
+
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -2147,7 +2183,6 @@ static void confirm_vid_del_modal(void)
     if (deleted) {
         g3k_state_save_streams();
         hal_audio_play(HAL_SFX_CONFIRM);
-        ui_shell_toast("Stream deleted");
         build_sub_items(current_app_id());
         if (s_sub_idx >= (int)s_sub_count && s_sub_count > 0) s_sub_idx = (int)s_sub_count - 1;
         render_right_pane();
@@ -2657,7 +2692,6 @@ static void execute_sub_item(int idx)
         break;
     case SUB_ACT_TODO_SYNC:
         g3k_caldav_sync_tasks_async();
-        ui_shell_toast("Syncing tasks...");
         break;
     case SUB_ACT_UTIL_DICT:
         ui_shell_open_app(G3K_APP_DICT);
@@ -3324,9 +3358,10 @@ static bool launcher_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx
             } else if (act == SUB_ACT_TODO_ITEM) {
                 if (lv_key == ' ' && s_sub_items[s_sub_idx].path[0] &&
                     !g3k_caldav_is_task_pending(s_sub_items[s_sub_idx].path)) {
-                    hal_audio_play(HAL_SFX_CONFIRM);
-                    if (g3k_caldav_toggle_task_async(s_sub_items[s_sub_idx].path) != ESP_OK) {
-                        ui_shell_toast("Sync busy...");
+                    if (g3k_caldav_toggle_task_async(s_sub_items[s_sub_idx].path) == ESP_OK) {
+                        hal_audio_play(HAL_SFX_CONFIRM);
+                    } else {
+                        hal_audio_play(HAL_SFX_ERROR);
                     }
                     return true;
                 }

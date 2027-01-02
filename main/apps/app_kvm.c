@@ -519,7 +519,6 @@ static void capture_photo(void)
     if (!hal_sdcard_is_mounted()) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No SD card"); return; }
     if (!s_has_signal || !s_jpg_mtx || !s_jpg_in || s_jpg_in_len == 0) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("No signal");
         return;
     }
 
@@ -538,7 +537,7 @@ static void capture_photo(void)
     if (hal_sdcard_save_dcim_file("KVM", "jpg", copy, len, fname, sizeof(fname))) {
         g3k_nextcloud_notify_dirty();
         hal_audio_play(HAL_SFX_SHUTTER);
-        ui_shell_toast(fname);
+        ui_shell_flash_edge();
     } else {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Write error");
@@ -593,7 +592,6 @@ static void ctx_mouse_toggle(void *ud)
     (void)ud;
     s_mouse_abs = !s_mouse_abs;
     update_hud(true);
-    ui_shell_toast(s_mouse_abs ? "Mouse: Absolute" : "Mouse: Relative");
 }
 
 static void ctx_mouse_adj(int delta, char *out, size_t sz, void *ud)
@@ -626,9 +624,6 @@ static void ctx_baud_cycle(void *ud)
     }
     uint32_t nxt = s_kvm_bauds[(cur + 1) % cnt];
     reopen_ch9329_with_baud(nxt);
-    char msg[24];
-    snprintf(msg, sizeof(msg), "Baud %lu", (unsigned long)nxt);
-    ui_shell_toast(msg);
 }
 
 static void ctx_baud_adj(int delta, char *out, size_t sz, void *ud)

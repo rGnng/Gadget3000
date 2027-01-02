@@ -101,6 +101,7 @@ static char            s_pending_ssid[64];
 
 static lv_obj_t        *s_edit_scrim = NULL;
 static lv_obj_t        *s_edit_ta    = NULL;
+static lv_obj_t        *s_edit_err   = NULL;
 static set_edit_field_t s_edit_field = EDIT_NONE;
 
 static const char *s_tz_labels[] = {
@@ -280,11 +281,9 @@ static void do_wifi_scan(void)
 {
     if (hal_wifi_scan_start() == ESP_OK) {
         s_wifi_scanning = true;
-        ui_shell_toast("Scanning...");
         render_panel();
     } else {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Wi-Fi off");
     }
 }
 
@@ -521,7 +520,6 @@ static void start_bt_scan(void)
     if (!hal_bt_is_enabled()) hal_bt_set_enabled(true);
     if (hal_bt_scan_start() == ESP_OK) {
         s_bt_was_scanning = true;
-        ui_shell_toast("Scanning...");
         render_panel();
     } else {
         hal_audio_play(HAL_SFX_ERROR);
@@ -537,9 +535,15 @@ static void close_edit_modal(void)
         lv_obj_delete(s_edit_scrim);
         s_edit_scrim = NULL;
         s_edit_ta    = NULL;
+        s_edit_err   = NULL;
     }
     s_edit_field = EDIT_NONE;
     if (s_focused) app_settings_embed_update_hints();
+}
+
+static void set_edit_err(const char *msg)
+{
+    if (s_edit_err) lv_label_set_text(s_edit_err, msg ? msg : "");
 }
 
 static void confirm_edit_modal(void)
@@ -549,7 +553,6 @@ static void confirm_edit_modal(void)
     snprintf(val, sizeof(val), "%s", lv_textarea_get_text(s_edit_ta));
 
     set_edit_field_t field = s_edit_field;
-    close_edit_modal();
 
     switch (field) {
     case EDIT_HOSTNAME: {
@@ -569,9 +572,10 @@ static void confirm_edit_modal(void)
         }
         if (!ok) {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("Use A-Z, 0-9, - or _ (max 31)");
-            break;
+            set_edit_err("Use A-Z, 0-9, - or _ (max 31)");
+            return;
         }
+        close_edit_modal();
         g3k_state_lock();
         snprintf(g3k_state_get()->settings.hostname, sizeof(g3k_state_get()->settings.hostname), "%s", p);
         g3k_state_unlock();
@@ -579,27 +583,28 @@ static void confirm_edit_modal(void)
         hal_wifi_set_hostname(p);
         ui_shell_refresh_hostname();
         hal_audio_play(HAL_SFX_CONFIRM);
-        ui_shell_toast("Hostname updated");
         break;
     }
     case EDIT_WIFI_ADD_SSID:
         if (!val[0]) {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("SSID required");
-            break;
+            set_edit_err("SSID required");
+            return;
         }
+        close_edit_modal();
         snprintf(s_pending_ssid, sizeof(s_pending_ssid), "%.63s", val);
         open_edit_modal(EDIT_WIFI_CONNECT_PASS);
         return;
     case EDIT_WIFI_CONNECT_PASS:
+        close_edit_modal();
         hal_audio_play(HAL_SFX_CONFIRM);
         hal_wifi_connect(s_pending_ssid, val);
-        ui_shell_toast("Connecting...");
         break;
     case EDIT_DT_DATE: {
         int y = 0, mo = 0, d = 0;
         if (sscanf(val, "%d-%d-%d", &y, &mo, &d) == 3 &&
             y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+            close_edit_modal();
             time_t now = 0; struct tm t = {0};
             time(&now); localtime_r(&now, &t);
             t.tm_year = y - 1900;
@@ -609,7 +614,8 @@ static void confirm_edit_modal(void)
             hal_audio_play(HAL_SFX_CONFIRM);
         } else {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("YYYY-MM-DD");
+            set_edit_err("Format: YYYY-MM-DD");
+            return;
         }
         break;
     }
@@ -617,6 +623,7 @@ static void confirm_edit_modal(void)
         int hh = 0, mm = 0;
         if (sscanf(val, "%d:%d", &hh, &mm) == 2 &&
             hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+            close_edit_modal();
             time_t now = 0; struct tm t = {0};
             time(&now); localtime_r(&now, &t);
             t.tm_hour = hh;
@@ -626,11 +633,13 @@ static void confirm_edit_modal(void)
             hal_audio_play(HAL_SFX_CONFIRM);
         } else {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("HH:MM");
+            set_edit_err("Format: HH:MM");
+            return;
         }
         break;
     }
     case EDIT_NC_URL:
+        close_edit_modal();
         g3k_state_lock();
         snprintf(g3k_state_get()->nextcloud.url, sizeof(g3k_state_get()->nextcloud.url), "%s", val);
         if (val[0] && g3k_state_get()->nextcloud.status == G3K_NC_UNCONFIGURED) {
@@ -643,6 +652,7 @@ static void confirm_edit_modal(void)
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     case EDIT_NC_USER:
+        close_edit_modal();
         g3k_state_lock();
         snprintf(g3k_state_get()->nextcloud.username, sizeof(g3k_state_get()->nextcloud.username), "%s", val);
         g3k_state_unlock();
@@ -652,6 +662,7 @@ static void confirm_edit_modal(void)
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     case EDIT_NC_PASS:
+        close_edit_modal();
         g3k_state_lock();
         snprintf(g3k_state_get()->nextcloud.password, sizeof(g3k_state_get()->nextcloud.password), "%s", val);
         g3k_state_unlock();
@@ -661,6 +672,7 @@ static void confirm_edit_modal(void)
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     case EDIT_NC_DIR:
+        close_edit_modal();
         g3k_state_lock();
         snprintf(g3k_state_get()->nextcloud.remote_dir, sizeof(g3k_state_get()->nextcloud.remote_dir), "%s", val);
         g3k_state_unlock();
@@ -670,6 +682,7 @@ static void confirm_edit_modal(void)
         hal_audio_play(HAL_SFX_CONFIRM);
         break;
     default:
+        close_edit_modal();
         break;
     }
 
@@ -686,17 +699,19 @@ static bool edit_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *c
 
     if (lv_key == LV_KEY_ESC)       { hal_audio_play(HAL_SFX_BACK); close_edit_modal(); return true; }
     if (lv_key == LV_KEY_ENTER)     { confirm_edit_modal(); return true; }
-    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(s_edit_ta); return true; }
-    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { set_edit_err(""); lv_textarea_delete_char(s_edit_ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { set_edit_err(""); lv_textarea_delete_char_forward(s_edit_ta); return true; }
     if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(s_edit_ta); return true; }
     if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(s_edit_ta); return true; }
     if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(s_edit_ta, 0); return true; }
     if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(s_edit_ta, LV_TEXTAREA_CURSOR_LAST); return true; }
     if (ctrl && (lv_key == 'u' || lv_key == 'U' || lv_key == 0x15)) {
+        set_edit_err("");
         lv_textarea_set_text(s_edit_ta, "");
         return true;
     }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        set_edit_err("");
         lv_textarea_add_char(s_edit_ta, lv_key);
         return true;
     }
@@ -706,7 +721,10 @@ static bool edit_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *c
 static void edit_modal_commit_cb(const char *utf8, void *ctx)
 {
     (void)ctx;
-    if (s_edit_ta && utf8 && utf8[0]) lv_textarea_add_text(s_edit_ta, utf8);
+    if (s_edit_ta && utf8 && utf8[0]) {
+        set_edit_err("");
+        lv_textarea_add_text(s_edit_ta, utf8);
+    }
 }
 
 static void on_edit_scrim_click(lv_event_t *e)
@@ -837,6 +855,14 @@ static void open_edit_modal(set_edit_field_t field)
     lv_textarea_set_cursor_pos(s_edit_ta, LV_TEXTAREA_CURSOR_LAST);
     lv_obj_add_state(s_edit_ta, LV_STATE_FOCUSED);
 
+    /* Pre-allocated fixed-height error line (prevents dialog layout jitter) */
+    s_edit_err = lv_label_create(body);
+    lv_obj_set_size(s_edit_err, LV_PCT(100), 22);
+    lv_label_set_long_mode(s_edit_err, LV_LABEL_LONG_DOT);
+    lv_label_set_text(s_edit_err, "");
+    lv_obj_set_style_text_font(s_edit_err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_edit_err, G3K_COL_DANGER, 0);
+
     lv_obj_t *btns = lv_obj_create(body);
     lv_obj_remove_flag(btns, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(btns, LV_PCT(100), LV_SIZE_CONTENT);
@@ -876,7 +902,6 @@ static void activate_item(int idx)
             if (!c->ssid[0]) return;
             hal_audio_play(HAL_SFX_CONFIRM);
             hal_wifi_connect(c->ssid, c->password);
-            ui_shell_toast("Connecting...");
             render_panel();
         } else if (idx == add_idx) {
             open_edit_modal(EDIT_WIFI_ADD_SSID);
@@ -890,7 +915,6 @@ static void activate_item(int idx)
             if (ap->auth_open) {
                 hal_audio_play(HAL_SFX_CONFIRM);
                 hal_wifi_connect(ap->ssid, "");
-                ui_shell_toast("Connecting...");
                 render_panel();
             } else {
                 open_edit_modal(EDIT_WIFI_CONNECT_PASS);
@@ -902,7 +926,7 @@ static void activate_item(int idx)
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_ntp(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_NAV); toggle_24h(); }
         else if (idx == 2) { hal_audio_play(HAL_SFX_NAV); adjust_tz(1); }
-        else if (idx == 3) { hal_audio_play(HAL_SFX_CONFIRM); hal_wifi_sync_ntp(); ui_shell_toast("Syncing NTP"); }
+        else if (idx == 3) { hal_audio_play(HAL_SFX_CONFIRM); hal_wifi_sync_ntp(); }
         else if (idx == 4) { open_edit_modal(EDIT_DT_DATE); }
         else if (idx == 5) { open_edit_modal(EDIT_DT_TIME); }
         break;
@@ -932,7 +956,7 @@ static void activate_item(int idx)
         else if (idx == 2) { open_edit_modal(EDIT_NC_USER); }
         else if (idx == 3) { open_edit_modal(EDIT_NC_PASS); }
         else if (idx == 4) { open_edit_modal(EDIT_NC_DIR); }
-        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); ui_shell_toast("Syncing..."); render_panel(); }
+        else if (idx == 5) { hal_audio_play(HAL_SFX_CONFIRM); g3k_nextcloud_sync_async(); render_panel(); }
         break;
     case SET_TAB_BLUETOOTH: {
         int scan_idx = 1 + (int)s_bt_paired_n;
@@ -945,12 +969,10 @@ static void activate_item(int idx)
                 hal_audio_play(HAL_SFX_BACK);
                 if (p->is_hid) hal_bt_hid_disconnect();
                 else           hal_bt_disconnect();
-                ui_shell_toast("Disconnected");
             } else {
                 hal_audio_play(HAL_SFX_CONFIRM);
                 if (p->is_hid) hal_bt_hid_connect_addr(p->mac, p->addr_type, p->name);
                 else           hal_bt_connect_addr(p->mac, p->addr_type, p->name);
-                ui_shell_toast("Connecting...");
             }
             render_panel();
         } else if (idx == scan_idx) {
@@ -974,13 +996,12 @@ static void activate_item(int idx)
             }
             hal_audio_play(HAL_SFX_CONFIRM);
             hal_bt_connect(dev);
-            ui_shell_toast("Connecting...");
             render_panel();
         }
         break;
     }
     case SET_TAB_ABOUT:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); ui_shell_toast("Entering Recovery..."); hal_ota_enter_stub(); }
+        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); hal_ota_enter_stub(); }
         else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); hal_system_restart(true); }
         break;
     default:
@@ -1744,7 +1765,6 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
             g3k_state_save_wifi();
             if (was_active) hal_wifi_disconnect();
             hal_audio_play(HAL_SFX_BACK);
-            ui_shell_toast("Removed");
             render_panel();
             app_settings_embed_update_hints();
         }
@@ -1766,7 +1786,6 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
             g3k_state_save_settings();
         }
         hal_audio_play(HAL_SFX_BACK);
-        ui_shell_toast("Removed");
         render_panel();
         app_settings_embed_update_hints();
         return true;

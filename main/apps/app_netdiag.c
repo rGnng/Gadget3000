@@ -1327,7 +1327,7 @@ static void start_current_tool(void)
     int cur_workers = s_worker_cnt;
     xSemaphoreGive(s_log_mtx);
     if (cur_workers >= 3) {
-        ui_shell_toast("Previous probe finishing...");
+        hal_audio_play(HAL_SFX_ERROR);
         return;
     }
 

@@ -380,10 +380,10 @@ static void on_pad_btn(lv_event_t *e)
     else if (strcmp(act, "AC") == 0)    { do_clear(); }
     else if (strcmp(act, "DEL") == 0)   { do_backspace(); }
     else if (strcmp(act, "DEG") == 0)   { s_deg = !s_deg; eval_current(false); }
-    else if (strcmp(act, "M+") == 0)    { s_mem += s_ans; update_display(); ui_shell_toast("M+"); }
-    else if (strcmp(act, "M-") == 0)    { s_mem -= s_ans; update_display(); ui_shell_toast("M-"); }
+    else if (strcmp(act, "M+") == 0)    { s_mem += s_ans; update_display(); }
+    else if (strcmp(act, "M-") == 0)    { s_mem -= s_ans; update_display(); }
     else if (strcmp(act, "MR") == 0)    { char b[32]; fmt_double(s_mem, b, sizeof(b)); append_token(b); }
-    else if (strcmp(act, "MC") == 0)    { s_mem = 0.0; update_display(); ui_shell_toast("MC"); }
+    else if (strcmp(act, "MC") == 0)    { s_mem = 0.0; update_display(); }
     else if (strcmp(act, "1/x") == 0)   { append_token("^(-1)"); }
     else                                { append_token(act); }
 }

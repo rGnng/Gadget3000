@@ -314,7 +314,7 @@ static void render_calendar(void)
 }
 
 static void ctx_today(void *ud) { (void)ud; jump_today(); }
-static void ctx_sync(void *ud)  { (void)ud; g3k_caldav_sync_events_async(s_year, s_month); ui_shell_toast("Syncing calendar..."); }
+static void ctx_sync(void *ud)  { (void)ud; g3k_caldav_sync_events_async(s_year, s_month); }
 
 static void open_cal_ctx(void)
 {
@@ -336,7 +336,7 @@ static bool cal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
     if (lv_key == '[' || hid == 0x4B) { hal_audio_play(HAL_SFX_NAV); change_month(-1); return true; }
     if (lv_key == ']' || hid == 0x4E) { hal_audio_play(HAL_SFX_NAV); change_month(1);  return true; }
     if (lv_key == 't' || lv_key == 'T') { hal_audio_play(HAL_SFX_CONFIRM); jump_today(); return true; }
-    if (lv_key == 'r' || lv_key == 'R') { g3k_caldav_sync_events_async(s_year, s_month); ui_shell_toast("Syncing..."); return true; }
+    if (lv_key == 'r' || lv_key == 'R') { g3k_caldav_sync_events_async(s_year, s_month); return true; }
     if (lv_key == '\t' || lv_key == LV_KEY_NEXT || lv_key == LV_KEY_PREV) return true;
     return false;
 }

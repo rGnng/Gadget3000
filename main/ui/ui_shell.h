@@ -96,8 +96,11 @@ void         ui_shell_set_ctx_close_cb(void (*cb)(void *), void *ctx);
 /* Direct MIPI-DSI DPI framebuffer access for zero-copy hardware PPA video playback */
 void        *g3k_display_get_dpi_fb(size_t *out_sz);
 
-/* Minimal square floating toast notification (auto-dismiss) */
+/* Transient centered title-bar notice (replaces clock briefly; no floating pop-up) */
 void         ui_shell_toast(const char *text);
+
+/* Brief perimeter edge flash (e.g. screenshot / frame capture confirmation, no text) */
+void         ui_shell_flash_edge(void);
 
 #ifdef __cplusplus
 }

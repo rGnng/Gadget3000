@@ -1458,7 +1458,6 @@ static void start_stream(void)
 {
     if (!s_has_stream || !s_active_stream.url[0] || !s_dec_buf[0] || !s_dec_buf[1]) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("No stream");
         return;
     }
     s_playing           = false;
@@ -1512,7 +1511,7 @@ static void start_stream(void)
 static void do_snapshot(void)
 {
     if (!hal_sdcard_is_mounted()) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No SD card"); return; }
-    if (!s_last_jpg || s_last_jpg_len == 0) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No JPEG frame"); return; }
+    if (!s_last_jpg || s_last_jpg_len == 0) { hal_audio_play(HAL_SFX_ERROR); return; }
 
     char fname[64] = {0};
     bool ok = false;
@@ -1523,7 +1522,7 @@ static void do_snapshot(void)
     if (ok) {
         g3k_nextcloud_notify_dirty();
         hal_audio_play(HAL_SFX_SHUTTER);
-        ui_shell_toast(fname);
+        ui_shell_flash_edge();
     } else {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Write error");

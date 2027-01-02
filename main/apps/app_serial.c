@@ -863,7 +863,6 @@ static void send_live_bytes(const uint8_t *data, size_t len, bool echo_printable
     if (len == 0) return;
     if (tx_raw(data, len) != ESP_OK) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Not connected");
         return;
     }
     s_follow_tail = true;
@@ -998,7 +997,6 @@ static void connect_ble_device(const hal_bt_device_t *dev)
         s_connected = false;
         s_next_reconn_us = 0;
         update_chrome();
-        ui_shell_toast("Connecting BLE...");
     } else {
         hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("BLE connect failed");
@@ -1136,11 +1134,7 @@ static bool try_connect_saved_ble(bool show_toast)
         s_ble_connecting = true;
         s_next_reconn_us = 0;
         update_chrome();
-        if (show_toast) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "Connecting %.32s...", name[0] ? name : mac);
-            ui_shell_toast(msg);
-        }
+        (void)show_toast;
         return true;
     }
     return false;
@@ -1166,7 +1160,6 @@ static void rx_poll_cb(lv_timer_t *t)
             hal_bt_serial_set_rx_cb(rx_push, NULL);
             log_session_start();
             update_chrome();
-            ui_shell_toast("BLE Serial Connected");
         } else if (!ready && s_connected) {
             /* Live session dropped unexpectedly -> end log & schedule auto-reconnect */
             s_connected = false;
@@ -1174,7 +1167,6 @@ static void rx_poll_cb(lv_timer_t *t)
             log_session_end();
             if (!s_user_disconnected && !s_scan_scrim) {
                 s_next_reconn_us = esp_timer_get_time() + 2500000;
-                ui_shell_toast("BLE lost, reconnecting...");
             }
             update_chrome();
         } else if (!ready && s_ble_connecting && !busy) {
@@ -1295,10 +1287,8 @@ static void toggle_connect(void)
             s_baud_applied_idx = s_baud_idx;
             log_session_start();
             update_chrome();
-            ui_shell_toast("USB Serial Connected");
         } else {
             hal_usb_serial_set_rx_cb(NULL, NULL);
-            ui_shell_toast("No USB serial");
         }
         apply_input_mode_ui();
     } else {
@@ -1494,7 +1484,6 @@ static void on_send_line(lv_event_t *e)
         lv_textarea_set_text(s_tx_ta, "");
     } else {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Not connected");
     }
 }
 

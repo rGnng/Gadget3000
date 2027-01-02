@@ -67,6 +67,10 @@ static lv_obj_t *s_lbl_brand  = NULL;
 static lv_obj_t *s_lbl_sep    = NULL;
 static lv_obj_t *s_lbl_app    = NULL;
 static lv_obj_t *s_lbl_clock       = NULL;
+static lv_obj_t *s_lbl_bar_msg     = NULL;
+static lv_timer_t *s_bar_msg_tmr   = NULL;
+static lv_obj_t *s_flash_obj       = NULL;
+static lv_timer_t *s_flash_tmr     = NULL;
 static lv_obj_t *s_btn_tmr         = NULL;
 static lv_obj_t *s_lbl_tmr         = NULL;
 static lv_obj_t *s_btn_alm         = NULL;
@@ -1237,7 +1241,6 @@ static bool shell_key_intercept(uint32_t lv_key, uint8_t mod, uint8_t hid, void 
             if (al.is_alarm && !ctrl && !alt && (lv_key == 's' || lv_key == 'S')) {
                 g3k_timer_svc_snooze(5);
                 close_tmr_alert_overlay();
-                ui_shell_toast("Alarm snoozed 5 min");
                 return true;
             }
             if (lv_key == LV_KEY_ENTER || lv_key == LV_KEY_ESC || lv_key == ' ') {
@@ -1791,6 +1794,10 @@ static void apply_shell_styles(void)
         lv_obj_set_style_text_font(s_lbl_clock, f->ui_bold_md, 0);
         lv_obj_set_style_text_color(s_lbl_clock, G3K_COL_BAR_MUTED, 0);
     }
+    if (s_lbl_bar_msg) {
+        lv_obj_set_style_text_font(s_lbl_bar_msg, f->ui_bold_sm, 0);
+        lv_obj_set_style_text_color(s_lbl_bar_msg, G3K_COL_BAR_TEXT, 0);
+    }
     if (s_lbl_tmr) {
         lv_obj_set_style_text_font(s_lbl_tmr, f->mono_sm, 0);
     }
@@ -2121,7 +2128,6 @@ static void on_tmr_alert_snooze_click(lv_event_t *e)
     (void)e;
     g3k_timer_svc_snooze(5);
     close_tmr_alert_overlay();
-    ui_shell_toast("Alarm snoozed 5 min");
 }
 
 static void sync_timer_alert_overlay(void)
@@ -2397,38 +2403,63 @@ void ui_shell_set_elf_exclusive(bool active)
     }
 }
 
-/* ==================== TOAST ==================== */
-static void toast_delete_cb(lv_timer_t *t)
+/* ==================== TITLE-BAR NOTICE & EDGE FLASH ==================== */
+static void bar_msg_hide_cb(lv_timer_t *t)
 {
-    lv_obj_t *obj = (lv_obj_t *)lv_timer_get_user_data(t);
-    if (obj && lv_obj_is_valid(obj)) {
-        lv_obj_delete(obj);
-    }
-    lv_timer_delete(t);
+    (void)t;
+    s_bar_msg_tmr = NULL;
+    if (s_lbl_bar_msg) lv_obj_add_flag(s_lbl_bar_msg, LV_OBJ_FLAG_HIDDEN);
+    if (s_lbl_clock)   lv_obj_remove_flag(s_lbl_clock, LV_OBJ_FLAG_HIDDEN);
 }
 
 void ui_shell_toast(const char *text)
 {
-    if (!s_root || !text || s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) return;
-    const g3k_fonts_t *f = g3k_fonts_get();
-    lv_obj_t *t = lv_obj_create(lv_layer_top());
-    lv_obj_remove_flag(t, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(t, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(t, G3K_COL_FOCUS_BG, 0);
-    lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(t, 0, 0);
-    lv_obj_set_style_radius(t, 0, 0);
-    lv_obj_set_style_pad_hor(t, 18, 0);
-    lv_obj_set_style_pad_ver(t, 8, 0);
-    lv_obj_align(t, LV_ALIGN_BOTTOM_MID, 0, -(G3K_KEYBAR_H + 14));
+    if (!s_root || !s_lbl_bar_msg || !text || !text[0] ||
+        s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) return;
 
-    lv_obj_t *lbl = lv_label_create(t);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
-    lv_obj_set_style_text_color(lbl, G3K_COL_FOCUS_FG, 0);
+    lv_label_set_text(s_lbl_bar_msg, text);
+    if (s_lbl_clock) lv_obj_add_flag(s_lbl_clock, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_lbl_bar_msg, LV_OBJ_FLAG_HIDDEN);
 
-    lv_timer_t *tmr = lv_timer_create(toast_delete_cb, 1900, t);
-    lv_timer_set_repeat_count(tmr, 1);
+    if (s_bar_msg_tmr) {
+        lv_timer_reset(s_bar_msg_tmr);
+    } else {
+        s_bar_msg_tmr = lv_timer_create(bar_msg_hide_cb, 2000, NULL);
+        if (s_bar_msg_tmr) lv_timer_set_repeat_count(s_bar_msg_tmr, 1);
+    }
+}
+
+static void flash_edge_hide_cb(lv_timer_t *t)
+{
+    (void)t;
+    s_flash_tmr = NULL;
+    if (s_flash_obj && lv_obj_is_valid(s_flash_obj)) {
+        lv_obj_delete(s_flash_obj);
+    }
+    s_flash_obj = NULL;
+}
+
+void ui_shell_flash_edge(void)
+{
+    if (!s_root || s_elf_exclusive || s_cur_app == G3K_APP_ELF_APPS) return;
+    if (!s_flash_obj || !lv_obj_is_valid(s_flash_obj)) {
+        s_flash_obj = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(s_flash_obj, G3K_SCREEN_W, G3K_SCREEN_H);
+        lv_obj_align(s_flash_obj, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_remove_flag(s_flash_obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_opa(s_flash_obj, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_color(s_flash_obj, G3K_COL_TEXT, 0);
+        lv_obj_set_style_border_opa(s_flash_obj, LV_OPA_80, 0);
+        lv_obj_set_style_border_width(s_flash_obj, 3, 0);
+        lv_obj_set_style_radius(s_flash_obj, 0, 0);
+        lv_obj_set_style_pad_all(s_flash_obj, 0, 0);
+    }
+    if (s_flash_tmr) {
+        lv_timer_reset(s_flash_tmr);
+    } else {
+        s_flash_tmr = lv_timer_create(flash_edge_hide_cb, 90, NULL);
+        if (s_flash_tmr) lv_timer_set_repeat_count(s_flash_tmr, 1);
+    }
 }
 
 /* ==================== INIT ==================== */
@@ -2495,10 +2526,18 @@ void ui_shell_init(void)
     lv_label_set_text(s_lbl_app, "");
     lv_obj_add_flag(s_lbl_app, LV_OBJ_FLAG_HIDDEN);
 
-    /* Center: Clock */
+    /* Center: Clock + transient centered title-bar notice (swaps cleanly in place) */
     s_lbl_clock = lv_label_create(s_bar);
     lv_label_set_text(s_lbl_clock, "12:00");
     lv_obj_align(s_lbl_clock, LV_ALIGN_CENTER, 0, 0);
+
+    s_lbl_bar_msg = lv_label_create(s_bar);
+    lv_label_set_text(s_lbl_bar_msg, "");
+    lv_label_set_long_mode(s_lbl_bar_msg, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_max_width(s_lbl_bar_msg, 460, 0);
+    lv_obj_set_style_text_align(s_lbl_bar_msg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_lbl_bar_msg, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(s_lbl_bar_msg, LV_OBJ_FLAG_HIDDEN);
 
     /* Right: Status cluster (V2 solid Apple/iOS 24-26px icons + 36x20 battery) */
     lv_obj_t *right = lv_obj_create(s_bar);

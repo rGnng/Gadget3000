@@ -59,6 +59,7 @@ typedef enum {
 /* Filename modal (Save / Save As / Rename) */
 static lv_obj_t     *s_fn_scrim      = NULL;
 static lv_obj_t     *s_fn_ta         = NULL;
+static lv_obj_t     *s_fn_err        = NULL;
 static bool          s_fn_sel_all    = false;
 static bool          s_fn_save_now   = true;
 static unsaved_act_t s_fn_after_act  = UNSAVED_ACT_NONE;
@@ -1085,9 +1086,6 @@ static bool write_document(const char *name)
     if (s_editor) ui_editor_clear_dirty(s_editor);
     update_top_header();
     hal_audio_play(HAL_SFX_CONFIRM);
-    char msg[80];
-    snprintf(msg, sizeof(msg), "Saved %.56s", s_cur_fname);
-    ui_shell_toast(msg);
     return true;
 }
 
@@ -1126,12 +1124,18 @@ static void close_fn_dialog(bool restore_focus)
         lv_obj_delete(s_fn_scrim);
         s_fn_scrim = NULL;
         s_fn_ta    = NULL;
+        s_fn_err   = NULL;
     }
     s_fn_sel_all   = false;
     s_fn_after_act = UNSAVED_ACT_NONE;
     if (restore_focus) {
         restore_editor_focus();
     }
+}
+
+static void set_fn_err(const char *msg)
+{
+    if (s_fn_err) lv_label_set_text(s_fn_err, msg ? msg : "");
 }
 
 static void apply_fn_sel_style(void)
@@ -1168,7 +1172,8 @@ static void confirm_fn_dialog(void)
     if (s_fn_ta) {
         const char *text = lv_textarea_get_text(s_fn_ta);
         if (strlen(text) >= sizeof(stem) || strchr(text, '/') || strchr(text, '\\')) {
-            ui_shell_toast("Invalid or overly long filename");
+            hal_audio_play(HAL_SFX_ERROR);
+            set_fn_err("Invalid or overly long filename");
             return;
         }
         snprintf(stem, sizeof(stem), "%s", text);
@@ -1184,20 +1189,27 @@ static void confirm_fn_dialog(void)
     snprintf(fname, sizeof(fname), "%s.md", stem);
     int dn = snprintf(dst, sizeof(dst), "%s/%s", s_cur_dir, fname);
     if (dn < 0 || (size_t)dn >= sizeof(dst) || !path_fits_editor(dst)) {
-        ui_shell_toast("Path too long");
+        hal_audio_play(HAL_SFX_ERROR);
+        set_fn_err("Path too long");
         return;
     }
     if (strcasecmp(dst, s_cur_path) != 0) {
         struct stat st;
         if (stat(dst, &st) == 0) {
-            if (!S_ISREG(st.st_mode)) { ui_shell_toast("Choose a different filename"); return; }
+            if (!S_ISREG(st.st_mode)) {
+                hal_audio_play(HAL_SFX_ERROR);
+                set_fn_err("Choose a different filename");
+                return;
+            }
             if (strcmp(s_confirm_overwrite, dst) != 0) {
                 snprintf(s_confirm_overwrite, sizeof(s_confirm_overwrite), "%s", dst);
-                ui_shell_toast("File exists. Save again to replace");
+                hal_audio_play(HAL_SFX_ERROR);
+                set_fn_err("File exists. Save again to replace");
                 return;
             }
         } else if (errno != ENOENT) {
-            ui_shell_toast("Cannot check destination");
+            hal_audio_play(HAL_SFX_ERROR);
+            set_fn_err("Cannot check destination");
             return;
         }
     }
@@ -1224,6 +1236,7 @@ static void fn_dialog_commit_cb(const char *utf8, void *ctx)
 {
     (void)ctx;
     if (!s_fn_ta || !utf8 || !utf8[0]) return;
+    set_fn_err("");
     if (s_fn_sel_all) {
         lv_textarea_set_text(s_fn_ta, "");
         set_fn_sel_all(false);
@@ -1260,6 +1273,7 @@ static bool fn_dialog_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ct
         return true;
     }
     if (lv_key == LV_KEY_BACKSPACE || lv_key == LV_KEY_DEL) {
+        set_fn_err("");
         if (s_fn_sel_all) {
             lv_textarea_set_text(s_fn_ta, "");
             set_fn_sel_all(false);
@@ -1294,6 +1308,7 @@ static bool fn_dialog_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ct
     }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
         if (is_invalid_fat_char(lv_key)) return true;
+        set_fn_err("");
         if (s_fn_sel_all) {
             lv_textarea_set_text(s_fn_ta, "");
             set_fn_sel_all(false);
@@ -1423,6 +1438,14 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     lv_obj_set_style_text_font(ext_lbl, f->mono_sm, 0);
     lv_obj_set_style_text_color(ext_lbl, G3K_COL_TEXT_MUTED, 0);
     lv_obj_center(ext_lbl);
+
+    /* Pre-allocated fixed-height error line (prevents dialog layout jitter) */
+    s_fn_err = lv_label_create(body);
+    lv_obj_set_size(s_fn_err, LV_PCT(100), 22);
+    lv_label_set_long_mode(s_fn_err, LV_LABEL_LONG_DOT);
+    lv_label_set_text(s_fn_err, "");
+    lv_obj_set_style_text_font(s_fn_err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_fn_err, G3K_COL_DANGER, 0);
 
     /* Action buttons for touch */
     lv_obj_t *acts = lv_obj_create(body);
@@ -1703,7 +1726,6 @@ static void ctx_toggle_render(void *ud)
         ui_editor_set_md_render(s_editor, next);
         ui_editor_set_focused(s_editor, true);
     }
-    ui_shell_toast(next ? "Markdown Render On" : "Markdown Render Off");
 }
 
 static void ctx_save(void *ud)    { (void)ud; do_save(); }

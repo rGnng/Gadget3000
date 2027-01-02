@@ -264,11 +264,6 @@ static void screenshot_worker_task(void *arg)
     if (ok) {
         ESP_LOGI(TAG, "Saved %s (%u bytes in %u ms)", fname, (unsigned)png_len, (unsigned)ms);
         g3k_nextcloud_notify_dirty();
-        if (job->show_toast) {
-            char msg[80];
-            snprintf(msg, sizeof(msg), "Saved %s", fname);
-            show_toast_safe(msg);
-        }
     } else {
         ESP_LOGE(TAG, "Screenshot failed (png=%p len=%u sd=%d)",
                  png, (unsigned)png_len, (int)hal_sdcard_is_mounted());
@@ -329,6 +324,7 @@ bool g3k_screenshot_take_async(void)
 
     s_busy = true;
     hal_audio_play(HAL_SFX_SHUTTER);
+    if (!app_elf_is_running()) ui_shell_flash_edge();
 
     if (xTaskCreatePinnedToCoreWithCaps(screenshot_worker_task, "g3k_scr", 16384, job, 4, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {

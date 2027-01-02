@@ -103,6 +103,7 @@ static fm_image_job_t *s_pending_image;
 /* Modal state (New Folder / Rename / Delete) */
 static lv_obj_t       *s_modal_scrim = NULL;
 static lv_obj_t       *s_modal_ta    = NULL;
+static lv_obj_t       *s_modal_err   = NULL;
 static lv_obj_t       *s_modal_list  = NULL;
 static fm_modal_kind_t s_modal_kind  = FM_MODAL_NONE;
 static int             s_del_idx     = 0; /* 0 = Cancel, 1 = Delete */
@@ -417,10 +418,16 @@ static void close_modal(void)
         lv_obj_delete(s_modal_scrim);
         s_modal_scrim = NULL;
         s_modal_ta    = NULL;
+        s_modal_err   = NULL;
         s_modal_list  = NULL;
     }
     s_modal_kind = FM_MODAL_NONE;
     update_hints();
+}
+
+static void set_modal_err(const char *msg)
+{
+    if (s_modal_err) lv_label_set_text(s_modal_err, msg ? msg : "");
 }
 
 static bool valid_entry_name(const char *s)
@@ -441,7 +448,7 @@ static void confirm_text_modal(void)
     while (rlen > 0 && raw[rlen - 1] == ' ') rlen--;
     if (rlen >= FM_NAME_MAX) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Name too long");
+        set_modal_err("Name too long");
         return;
     }
     char name[FM_NAME_MAX];
@@ -450,7 +457,7 @@ static void confirm_text_modal(void)
 
     if (!valid_entry_name(name)) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Invalid name");
+        set_modal_err("Invalid name");
         return;
     }
 
@@ -633,17 +640,19 @@ static bool text_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *c
 
     if (lv_key == LV_KEY_ESC)       { hal_audio_play(HAL_SFX_BACK); close_modal(); return true; }
     if (lv_key == LV_KEY_ENTER)     { confirm_text_modal(); return true; }
-    if (lv_key == LV_KEY_BACKSPACE) { lv_textarea_delete_char(s_modal_ta); return true; }
-    if (lv_key == LV_KEY_DEL)       { lv_textarea_delete_char_forward(s_modal_ta); return true; }
+    if (lv_key == LV_KEY_BACKSPACE) { set_modal_err(""); lv_textarea_delete_char(s_modal_ta); return true; }
+    if (lv_key == LV_KEY_DEL)       { set_modal_err(""); lv_textarea_delete_char_forward(s_modal_ta); return true; }
     if (lv_key == LV_KEY_LEFT)      { lv_textarea_cursor_left(s_modal_ta); return true; }
     if (lv_key == LV_KEY_RIGHT)     { lv_textarea_cursor_right(s_modal_ta); return true; }
     if (lv_key == LV_KEY_HOME)      { lv_textarea_set_cursor_pos(s_modal_ta, 0); return true; }
     if (lv_key == LV_KEY_END)       { lv_textarea_set_cursor_pos(s_modal_ta, LV_TEXTAREA_CURSOR_LAST); return true; }
     if (ctrl && (lv_key == 'u' || lv_key == 'U' || lv_key == 0x15)) {
+        set_modal_err("");
         lv_textarea_set_text(s_modal_ta, "");
         return true;
     }
     if (!ctrl && !alt && !gui && lv_key >= 0x20 && lv_key < 0x7F) {
+        set_modal_err("");
         lv_textarea_add_char(s_modal_ta, lv_key);
         return true;
     }
@@ -653,7 +662,10 @@ static bool text_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *c
 static void text_modal_commit_cb(const char *utf8, void *ctx)
 {
     (void)ctx;
-    if (s_modal_ta && utf8 && utf8[0]) lv_textarea_add_text(s_modal_ta, utf8);
+    if (s_modal_ta && utf8 && utf8[0]) {
+        set_modal_err("");
+        lv_textarea_add_text(s_modal_ta, utf8);
+    }
 }
 
 static bool del_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
@@ -772,6 +784,14 @@ static void open_text_modal(fm_modal_kind_t kind)
     lv_textarea_set_text(s_modal_ta, init);
     lv_textarea_set_cursor_pos(s_modal_ta, LV_TEXTAREA_CURSOR_LAST);
     lv_obj_add_state(s_modal_ta, LV_STATE_FOCUSED);
+
+    /* Pre-allocated fixed-height error line (prevents dialog layout jitter) */
+    s_modal_err = lv_label_create(body);
+    lv_obj_set_size(s_modal_err, LV_PCT(100), 22);
+    lv_label_set_long_mode(s_modal_err, LV_LABEL_LONG_DOT);
+    lv_label_set_text(s_modal_err, "");
+    lv_obj_set_style_text_font(s_modal_err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_modal_err, G3K_COL_DANGER, 0);
 
     lv_obj_t *btns = lv_obj_create(body);
     lv_obj_remove_flag(btns, LV_OBJ_FLAG_SCROLLABLE);

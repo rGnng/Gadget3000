@@ -2889,7 +2889,6 @@ static void on_send_line(lv_event_t *e)
         lv_textarea_set_text(s_tx_ta, "");
     } else if (!s_connected) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Not connected");
     }
 }
 
@@ -2898,7 +2897,6 @@ static void send_live_bytes(const uint8_t *data, size_t len)
     if (!data || len == 0) return;
     if (!ssh_tx_queue(data, len)) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Not connected");
         return;
     }
     s_scroll_off = 0;
@@ -3216,7 +3214,6 @@ static void ctx_live(void *ud)
 {
     (void)ud;
     toggle_live_mode();
-    ui_shell_toast(s_live_mode ? "Send: Live" : "Send: Line");
 }
 
 static void adj_live(int delta, char *out, size_t sz, void *ud)
@@ -3246,7 +3243,7 @@ static void ctx_rex_panes(void *ud)
 {
     (void)ud;
     if (s_rex_snap.block_count <= 0) {
-        ui_shell_toast("No panes");
+        hal_audio_play(HAL_SFX_ERROR);
         return;
     }
     g3k_ctx_item_t items[REX_MAX_BLOCKS];
@@ -3276,7 +3273,7 @@ static void ctx_rex_sessions(void *ud)
 {
     (void)ud;
     if (s_rex_snap.session_count <= 0) {
-        ui_shell_toast("No sessions");
+        hal_audio_play(HAL_SFX_ERROR);
         return;
     }
     g3k_ctx_item_t items[REX_MAX_SESSIONS];

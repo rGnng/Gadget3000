@@ -351,8 +351,9 @@ def test_a7_captures():
 #define xSemaphoreGive(...)
 #define time(t) (*(t) = 1800000000)
 #define ui_shell_toast(s) strcpy(message, s)
+#define ui_shell_flash_edge() flash_count++
 #define g3k_nextcloud_notify_dirty() notifications++
-static int notifications, s_meta_mtx = 1, fail_write, fail_sync;
+static int notifications, flash_count, s_meta_mtx = 1, fail_write, fail_sync;
 static char message[128], *s_last_jpg = "first";
 static size_t s_last_jpg_len = 5;
 #define fwrite(p,s,n,f) (fail_write ? 0 : fwrite(p,s,n,f))
@@ -366,17 +367,22 @@ static void check_file(const char *p, const char *expect) {
 }
 int main(void) {
     /* Rapid same-second captures produce unique files without overwriting */
+    time_t ts = 1800000000;
+    struct tm tm0 = {0};
+    localtime_r(&ts, &tm0);
+    char f1[128], f2[128];
+    snprintf(f1, sizeof(f1), "CAM_%04d%02d%02d_%02d%02d%02d.jpg",
+             tm0.tm_year + 1900, tm0.tm_mon + 1, tm0.tm_mday, tm0.tm_hour, tm0.tm_min, tm0.tm_sec);
+    snprintf(f2, sizeof(f2), "CAM_%04d%02d%02d_%02d%02d%02d_1.jpg",
+             tm0.tm_year + 1900, tm0.tm_mon + 1, tm0.tm_mday, tm0.tm_hour, tm0.tm_min, tm0.tm_sec);
+
     do_snapshot();
-    char f1[128];
-    strcpy(f1, message);
-    assert(!strncmp(f1, "CAM_", 4) && notifications == 1);
+    assert(notifications == 1 && flash_count == 1);
     check_file(f1, "first");
 
     s_last_jpg = "later";
     do_snapshot();
-    char f2[128];
-    strcpy(f2, message);
-    assert(strcmp(f1, f2) != 0 && notifications == 2);
+    assert(notifications == 2 && flash_count == 2);
     check_file(f1, "first");
     check_file(f2, "later");
 

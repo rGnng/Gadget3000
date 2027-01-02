@@ -269,7 +269,13 @@ static void render_all(void)
         const g3k_caldav_task_t *t = &s_all_tasks[s_vis_idx[idx]];
         lv_label_set_text(s_row_chk[i], t->pending ? "[.]" : (t->completed ? "[x]" : "[ ]"));
         lv_label_set_text(s_row_sum[i], t->summary[0] ? t->summary : "(Untitled)");
-        lv_label_set_text(s_row_due[i], t->pending ? "..." : t->due);
+        if (t->pending) {
+            lv_label_set_text(s_row_due[i], "...");
+        } else {
+            char dshort[12];
+            snprintf(dshort, sizeof(dshort), "%.10s", t->due);
+            lv_label_set_text(s_row_due[i], dshort);
+        }
         style_task_row(idx);
     }
 
@@ -618,8 +624,11 @@ void app_todo_create(lv_obj_t *parent)
                   + lv_font_get_glyph_width(f->mono_sm, 'x', 0)
                   + lv_font_get_glyph_width(f->mono_sm, ']', 0);
     if (chk_w < 30) chk_w = 30;
+    int32_t dig_w = lv_font_get_glyph_width(f->mono_sm, '0', 0);
+    if (dig_w < 8) dig_w = 8;
+    int32_t due_w = dig_w * 10 + 4;
     int32_t sum_x = 14 + chk_w + 14;
-    int32_t sum_w = 530 - sum_x;
+    int32_t sum_w = 656 - 14 - due_w - 14 - sum_x;
     if (sum_w < 200) sum_w = 200;
 
     for (int i = 0; i < TODO_VIS_ROWS; i++) {

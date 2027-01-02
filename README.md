@@ -2,6 +2,14 @@
 
 Keyboard-first cyberdeck & field multi-tool firmware for **M5Stack Tab5** (`ESP32-P4` + `ESP32-C6`, 1280×720 MIPI-DSI, 16 MB Flash, 32 MB PSRAM), built with **ESP-IDF v5.5.6** and **LVGL 9.6.1**.
 
+## Previews
+
+| Gray Theme (Default) | Aqua Theme |
+| :---: | :---: |
+| ![Gadget3000 Gray theme interface contact sheet](docs/previews/ui-gray.png) | ![Gadget3000 Aqua theme interface contact sheet](docs/previews/ui-aqua.png) |
+
+Regenerate both contact sheets directly from the LVGL C UI sources and embedded TrueType fonts with `python3 tools/gen_ui_contact_sheets.py`.
+
 ## Implemented Features
 
 - **Markdown & Tables**: Live Markdown editor + spreadsheet/table editor with offline Chinese IME (Pinyin / Wubi86) and 9 recent files (`1`–`9`).

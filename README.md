@@ -52,10 +52,11 @@ TrueType fonts from `assets/fonts/` are embedded directly into firmware (`.rodat
 
 ## Converting macOS Apple Dictionaries
 
-Generate offline `.g3kdict` files on macOS from Apple Dictionaries (via LookItUp indexes or raw `Body.data` bundles), then copy the generated `build/dict_sd/*.g3kdict` files to `/sdcard/dict/`:
+Generate offline `.g3kdict` files directly from your installed macOS system dictionaries (enable any dictionaries you want in macOS **Dictionary.app → Settings**), then copy the generated `build/dict_sd/*.g3kdict` files to `/sdcard/dict/`:
 
 ```bash
-python3 tools/convert_apple_dict.py
+python3 tools/convert_apple_dict.py --list   # Inspect discovered system dictionaries
+python3 tools/convert_apple_dict.py          # Convert all to build/dict_sd/
 ```
 
 ## Roadmap / Planned Features

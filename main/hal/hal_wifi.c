@@ -22,6 +22,12 @@ static volatile bool      s_started         = false;
 static volatile bool      s_scanning        = false;
 static volatile bool      s_user_disconnect = false;
 static volatile bool      s_sleep_paused    = false;
+static volatile bool      s_usb_paused      = false;
+
+static inline bool wifi_is_paused(void)
+{
+    return s_sleep_paused || s_usb_paused;
+}
 static int                s_reconn_attempt  = 0;
 static TaskHandle_t       s_reconn_task     = NULL;
 static esp_timer_handle_t s_reconn_tmr      = NULL;
@@ -46,7 +52,7 @@ static void cancel_reconnect(void)
 
 static void schedule_reconnect(uint32_t delay_ms)
 {
-    if (!s_reconn_tmr || !s_started || s_user_disconnect || s_sleep_paused || s_scanning) return;
+    if (!s_reconn_tmr || !s_started || s_user_disconnect || wifi_is_paused() || s_scanning) return;
     esp_timer_stop(s_reconn_tmr);
     esp_timer_start_once(s_reconn_tmr, (uint64_t)delay_ms * 1000ULL);
 }
@@ -58,11 +64,11 @@ static void wifi_reconn_task(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (!s_inited) continue;
 
-        /* Handle asynchronous Wi-Fi sleep / wake transitions off the UI & power tasks
+        /* Handle asynchronous Wi-Fi sleep / USB-override / wake transitions off the UI & power tasks
          * while leaving the shared ESP32-C6 co-processor and Bluetooth completely active. */
-        if (s_sleep_paused) {
+        if (wifi_is_paused()) {
             cancel_reconnect();
-            if (esp_sntp_enabled()) esp_sntp_stop();
+            if (s_sleep_paused && esp_sntp_enabled()) esp_sntp_stop();
             if (s_started) {
                 s_scanning = false;
                 esp_wifi_disconnect();
@@ -73,7 +79,8 @@ static void wifi_reconn_task(void *arg)
                 g3k_state_get()->wifi.ip_str[0] = '\0';
                 g3k_state_get()->wifi.rssi      = 0;
                 g3k_state_unlock();
-                ESP_LOGI(TAG, "Wi-Fi stopped for screen sleep (Bluetooth kept active)");
+                ESP_LOGI(TAG, "Wi-Fi stopped (%s; Bluetooth kept active)",
+                         s_usb_paused ? "USB network priority" : "screen sleep");
             }
             continue;
         }
@@ -203,7 +210,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             s_user_disconnect = false;
             s_reconn_attempt  = 0;
             ESP_LOGI(TAG, "Wi-Fi STA started");
-            if (s_sleep_paused) {
+            if (wifi_is_paused()) {
                 if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
                 return;
             }
@@ -239,10 +246,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             bool has_ssid = (g3k_state_get()->wifi.ssid[0] != '\0');
             g3k_state_unlock();
 
-            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u, user=%d, sleep=%d, scan=%d)",
-                     (unsigned)reason, (int)s_user_disconnect, (int)s_sleep_paused, (int)s_scanning);
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%u, user=%d, sleep=%d, usb=%d, scan=%d)",
+                     (unsigned)reason, (int)s_user_disconnect, (int)s_sleep_paused, (int)s_usb_paused, (int)s_scanning);
 
-            if (s_started && !s_user_disconnect && !s_sleep_paused && !s_scanning && has_ssid) {
+            if (s_started && !s_user_disconnect && !wifi_is_paused() && !s_scanning && has_ssid) {
                 static const uint32_t k_backoff_ms[5] = { 2000, 3000, 5000, 10000, 15000 };
                 int idx = s_reconn_attempt < 5 ? s_reconn_attempt : 4;
                 schedule_reconnect(k_backoff_ms[idx]);
@@ -287,7 +294,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             g3k_state_lock();
             bool need_reconn = !g3k_state_get()->wifi.connected && g3k_state_get()->wifi.ssid[0] != '\0';
             g3k_state_unlock();
-            if (need_reconn && s_started && !s_user_disconnect && !s_sleep_paused) {
+            if (need_reconn && s_started && !s_user_disconnect && !wifi_is_paused()) {
                 schedule_reconnect(1500);
             }
         }
@@ -361,7 +368,7 @@ esp_err_t hal_wifi_init(void)
     g3k_state_lock();
     bool en = g3k_state_get()->wifi.enabled;
     g3k_state_unlock();
-    if (en && !s_started) {
+    if (en && !s_started && !wifi_is_paused()) {
         s_user_disconnect = false;
         if (esp_wifi_start() == ESP_OK) s_started = true;
     }
@@ -394,6 +401,7 @@ esp_err_t hal_wifi_set_enabled(bool enable)
     if (enable && !s_started) {
         s_user_disconnect = false;
         s_reconn_attempt  = 0;
+        if (wifi_is_paused()) return ESP_OK;
         esp_err_t err = esp_wifi_start();
         if (err == ESP_OK) s_started = true;
         return err;
@@ -463,7 +471,7 @@ void hal_wifi_set_power_save(bool deep_ps)
                  mode == WIFI_PS_MAX_MODEM ? "MAX_MODEM" :
                  (mode == WIFI_PS_MIN_MODEM ? "MIN_MODEM" : "NONE"));
     }
-    if (!deep_ps && !s_user_disconnect && !s_sleep_paused && !s_scanning) {
+    if (!deep_ps && !s_user_disconnect && !wifi_is_paused() && !s_scanning) {
         g3k_state_lock();
         bool need_reconn = !g3k_state_get()->wifi.connected && g3k_state_get()->wifi.ssid[0] != '\0';
         g3k_state_unlock();
@@ -490,9 +498,35 @@ void hal_wifi_set_sleep(bool sleeping)
         bool was_paused = s_sleep_paused;
         s_sleep_paused = false;
         if (was_paused) {
-            if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
-        } else {
+            if (!s_usb_paused && s_reconn_task) xTaskNotifyGive(s_reconn_task);
+        } else if (!s_usb_paused) {
             hal_wifi_set_power_save(false);
         }
     }
+}
+
+void hal_wifi_set_usb_override(bool usb_active)
+{
+    if (!s_inited) {
+        s_usb_paused = usb_active;
+        return;
+    }
+    if (usb_active) {
+        if (!s_usb_paused) {
+            s_usb_paused = true;
+            cancel_reconnect();
+            if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
+        }
+    } else {
+        bool was_paused = s_usb_paused;
+        s_usb_paused = false;
+        if (was_paused && !s_sleep_paused) {
+            if (s_reconn_task) xTaskNotifyGive(s_reconn_task);
+        }
+    }
+}
+
+bool hal_wifi_is_usb_paused(void)
+{
+    return s_usb_paused;
 }

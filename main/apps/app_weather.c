@@ -379,7 +379,7 @@ static void weather_worker(void *pv)
     float lat, lon;
 
     g3k_state_lock();
-    wifi_ok = g3k_state_get()->wifi.connected;
+    wifi_ok = g3k_state_is_online(g3k_state_get());
     snprintf(city, sizeof(city), "%s", g3k_state_get()->settings.weather_city);
     lat = g3k_state_get()->settings.weather_lat;
     lon = g3k_state_get()->settings.weather_lon;
@@ -816,7 +816,7 @@ static void weather_poll_cb(lv_timer_t *t)
         if (s_last_fetch_us == 0 || (now - s_last_fetch_us) >= interval) {
             bool wifi_ok = false;
             g3k_state_lock();
-            wifi_ok = g3k_state_get()->wifi.connected;
+            wifi_ok = g3k_state_is_online(g3k_state_get());
             g3k_state_unlock();
             if (wifi_ok) {
                 start_weather_fetch(NULL);

@@ -257,7 +257,16 @@ static bool resolve_ipv4(const char *host, struct in_addr *out_ip, char *ip_str,
 
 static bool get_wifi_net_info(esp_netif_ip_info_t *ip_out, esp_netif_dns_info_t *dns1, esp_netif_dns_info_t *dns2)
 {
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t *netif = NULL;
+    g3k_state_lock();
+    bool usb_up = g3k_state_get()->usb_net.connected;
+    g3k_state_unlock();
+    if (usb_up) {
+        netif = esp_netif_get_handle_from_ifkey("USB_NET");
+    }
+    if (!netif) {
+        netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    }
     if (!netif) return false;
     if (ip_out) {
         memset(ip_out, 0, sizeof(*ip_out));
@@ -365,25 +374,36 @@ static void run_net_info(const netdiag_job_t *job)
 {
     g3k_state_lock();
     g3k_wifi_state_t w = g3k_state_get()->wifi;
+    g3k_usb_net_state_t u = g3k_state_get()->usb_net;
     g3k_state_unlock();
 
     job_log_add(job, LC_TEXT, "=== INTERFACE & LINK ===");
-    job_log_add(job, LC_MUTED, "Wi-Fi      : %s", w.enabled ? (w.connected ? "Connected" : "Enabled (Offline)") : "Off");
+    if (u.connected) {
+        job_log_add(job, LC_OK,   "USB        : %s (Primary)",
+                    u.kind == G3K_USB_NET_IPHONE ? "iPhone USB Tethering" : "USB CDC-ECM");
+        if (u.mac_str[0]) job_log_add(job, LC_MUTED, "MAC        : %s", u.mac_str);
+        job_log_add(job, LC_MUTED, "Wi-Fi      : Paused (USB Priority)");
+    } else {
+        if (u.attached) {
+            job_log_add(job, LC_WARN, "USB        : %s", u.status_msg[0] ? u.status_msg : "Attached");
+        }
+        job_log_add(job, LC_MUTED, "Wi-Fi      : %s", w.enabled ? (w.connected ? "Connected" : "Enabled (Offline)") : "Off");
 
-    wifi_ap_record_t ap = {0};
-    if (w.connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        job_log_add(job, LC_TEXT,  "SSID       : %.32s", (const char *)ap.ssid);
-        job_log_add(job, LC_MUTED, "BSSID      : %02X:%02X:%02X:%02X:%02X:%02X  |  Ch %u  |  %d dBm",
-                    ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
-                    (unsigned)ap.primary, (int)ap.rssi);
-    } else if (w.ssid[0]) {
-        job_log_add(job, LC_MUTED, "SSID       : %s", w.ssid);
-    }
+        wifi_ap_record_t ap = {0};
+        if (w.connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            job_log_add(job, LC_TEXT,  "SSID       : %.32s", (const char *)ap.ssid);
+            job_log_add(job, LC_MUTED, "BSSID      : %02X:%02X:%02X:%02X:%02X:%02X  |  Ch %u  |  %d dBm",
+                        ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                        (unsigned)ap.primary, (int)ap.rssi);
+        } else if (w.ssid[0]) {
+            job_log_add(job, LC_MUTED, "SSID       : %s", w.ssid);
+        }
 
-    uint8_t mac[6] = {0};
-    if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
-        job_log_add(job, LC_MUTED, "MAC        : %02X:%02X:%02X:%02X:%02X:%02X",
-                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        uint8_t mac[6] = {0};
+        if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
+            job_log_add(job, LC_MUTED, "MAC        : %02X:%02X:%02X:%02X:%02X:%02X",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        }
     }
 
     esp_netif_ip_info_t ip = {0};

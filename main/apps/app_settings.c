@@ -7,6 +7,7 @@
 #include "core/nextcloud.h"
 #include "core/nc_push.h"
 #include "hal/hal_wifi.h"
+#include "hal/tusb_usbnet_host.h"
 #include "hal/hal_bt.h"
 #include "hal/hal_sdcard.h"
 #include "hal/hal_power.h"
@@ -79,7 +80,9 @@ static g3k_wifi_cred_t s_wifi_saved[G3K_MAX_SAVED_WIFI];
 static size_t          s_wifi_saved_n    = 0;
 static bool            s_wifi_scanning   = false;
 static bool            s_last_wifi_conn  = false;
+static bool            s_last_wifi_usb_p = false;
 static char            s_last_wifi_ssid[64];
+static g3k_usb_net_state_t s_last_usb_net;
 typedef struct {
     char    mac[24];
     char    name[48];
@@ -122,10 +125,17 @@ static void open_edit_modal(set_edit_field_t field);
 static void close_edit_modal(void);
 
 /* ==================== ITEM COUNTS ==================== */
+static int net_usb_cnt(void)    { return s_last_usb_net.attached ? 1 : 0; }
+static int net_wifi_idx(void)   { return net_usb_cnt(); }
+static int net_host_idx(void)   { return net_usb_cnt() + 1; }
+static int net_saved_base(void) { return net_usb_cnt() + 2; }
+static int net_add_idx(void)    { return net_saved_base() + (int)s_wifi_saved_n; }
+static int net_scan_idx(void)   { return net_add_idx() + 1; }
+
 static int item_count(settings_tab_t tab)
 {
     switch (tab) {
-    case SET_TAB_NETWORK:   return 4 + (int)s_wifi_saved_n + (int)s_wifi_ap_n;
+    case SET_TAB_NETWORK:   return net_usb_cnt() + 4 + (int)s_wifi_saved_n + (int)s_wifi_ap_n;
     case SET_TAB_DATETIME:  return 6;
     case SET_TAB_DISPLAY:   return 7;
     case SET_TAB_SOUND:     return 3;
@@ -141,7 +151,7 @@ static int item_count(settings_tab_t tab)
 static bool item_is_toggle(settings_tab_t tab, int idx)
 {
     switch (tab) {
-    case SET_TAB_NETWORK:   return idx == 0;
+    case SET_TAB_NETWORK:   return idx == net_wifi_idx();
     case SET_TAB_DATETIME:  return idx <= 1;
     case SET_TAB_DISPLAY:   return idx == 6;
     case SET_TAB_SOUND:     return idx == 0;
@@ -165,7 +175,7 @@ static bool item_is_adjustable(settings_tab_t tab, int idx)
 
 /* ==================== UI PRIMITIVES ==================== */
 /* Match item_count's two variable-length tabs. Headers and info rows are skipped. */
-static lv_obj_t *s_options[LV_MAX(4 + G3K_MAX_SAVED_WIFI + HAL_WIFI_MAX_APS,
+static lv_obj_t *s_options[LV_MAX(5 + G3K_MAX_SAVED_WIFI + HAL_WIFI_MAX_APS,
                                  2 + LV_ARRAYLEN(s_bt_paired) + HAL_BT_MAX_DEVICES)];
 
 static void style_option(int index, bool focused)
@@ -917,15 +927,22 @@ static void activate_item(int idx)
 {
     switch (s_tab) {
     case SET_TAB_NETWORK: {
-        int add_idx  = 2 + (int)s_wifi_saved_n;
-        int scan_idx = add_idx + 1;
-        if (idx == 0) {
+        int wifi_idx  = net_wifi_idx();
+        int host_idx  = net_host_idx();
+        int saved_b   = net_saved_base();
+        int add_idx   = net_add_idx();
+        int scan_idx  = net_scan_idx();
+        if (s_last_usb_net.attached && idx == 0) {
+            hal_audio_play(HAL_SFX_CONFIRM);
+            tusb_usbnet_reconnect();
+            render_panel();
+        } else if (idx == wifi_idx) {
             hal_audio_play(HAL_SFX_NAV);
             toggle_wifi();
-        } else if (idx == 1) {
+        } else if (idx == host_idx) {
             open_edit_modal(EDIT_HOSTNAME);
-        } else if (idx >= 2 && idx < add_idx) {
-            const g3k_wifi_cred_t *c = &s_wifi_saved[idx - 2];
+        } else if (idx >= saved_b && idx < add_idx) {
+            const g3k_wifi_cred_t *c = &s_wifi_saved[idx - saved_b];
             if (!c->ssid[0]) return;
             hal_audio_play(HAL_SFX_CONFIRM);
             hal_wifi_connect(c->ssid, c->password);
@@ -1054,7 +1071,7 @@ static bool adjust_item(int delta)
 {
     switch (s_tab) {
     case SET_TAB_NETWORK:
-        if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_wifi(); return true; }
+        if (s_idx == net_wifi_idx()) { hal_audio_play(HAL_SFX_NAV); toggle_wifi(); return true; }
         break;
     case SET_TAB_DATETIME:
         if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_ntp(); return true; }
@@ -1116,8 +1133,9 @@ static void on_row_click(lv_event_t *e)
 /* ==================== RENDERING ==================== */
 static void fmt_wifi_val(const g3k_wifi_state_t *w, char *out, size_t sz)
 {
-    if (w->connected) snprintf(out, sz, "%s (%d dBm)", w->ip_str, (int)w->rssi);
-    else              snprintf(out, sz, "%s", w->enabled ? "On" : "Off");
+    if (hal_wifi_is_usb_paused()) snprintf(out, sz, "Paused (USB)");
+    else if (w->connected)        snprintf(out, sz, "%s (%d dBm)", w->ip_str, (int)w->rssi);
+    else                          snprintf(out, sz, "%s", w->enabled ? "On" : "Off");
 }
 
 static void fmt_bt_val(const g3k_bt_state_t *bt, char *out, size_t sz)
@@ -1235,6 +1253,7 @@ static void render_panel(void)
 
     if (s_tab == SET_TAB_NETWORK) {
         g3k_state_lock();
+        s_last_usb_net = g3k_state_get()->usb_net;
         s_wifi_saved_n = g3k_state_get()->wifi.saved_count;
         if (s_wifi_saved_n > G3K_MAX_SAVED_WIFI) s_wifi_saved_n = G3K_MAX_SAVED_WIFI;
         if (s_wifi_saved_n > 0) {
@@ -1257,20 +1276,47 @@ static void render_panel(void)
     case SET_TAB_NETWORK: {
         g3k_state_lock();
         g3k_wifi_state_t w = g3k_state_get()->wifi;
+        g3k_usb_net_state_t u = g3k_state_get()->usb_net;
         char host[32];
         snprintf(host, sizeof(host), "%s",
                  g3k_state_get()->settings.hostname[0] ? g3k_state_get()->settings.hostname : "GADGET3000");
         g3k_state_unlock();
 
-        s_last_wifi_conn = w.connected;
+        s_last_usb_net    = u;
+        s_last_wifi_conn  = w.connected;
+        s_last_wifi_usb_p = hal_wifi_is_usb_paused();
         snprintf(s_last_wifi_ssid, sizeof(s_last_wifi_ssid), "%s", w.ssid);
+
+        /* Section 0: USB (highest priority: iPhone usbmux+ipheth / USB CDC-ECM) */
+        make_sec_hdr(s_body, "USB");
+        if (!u.attached) {
+            make_info_row(s_body, "Status", "Not connected", G3K_COL_TEXT_MUTED, NULL);
+        } else {
+            const char *kind_lbl = (u.kind == G3K_USB_NET_IPHONE) ? "iPhone USB" : "USB CDC-ECM";
+            const char *st_txt   = u.status_msg[0] ? u.status_msg : (u.connected ? "Connected" : "Connecting...");
+            make_opt_row(s_body, kind_lbl, st_txt, foc && s_idx == 0, on_row_click, (void *)0, NULL);
+            if (u.ip_str[0])  make_info_row(s_body, "IPv4",    u.ip_str,  G3K_COL_TEXT,       NULL);
+            if (u.gw_str[0])  make_info_row(s_body, "Gateway", u.gw_str,  G3K_COL_TEXT_MUTED, NULL);
+            if (u.dns_str[0]) make_info_row(s_body, "DNS",     u.dns_str, G3K_COL_TEXT_MUTED, NULL);
+            if (u.mac_str[0]) make_info_row(s_body, "MAC",     u.mac_str, G3K_COL_TEXT_MUTED, NULL);
+            if (u.kind == G3K_USB_NET_IPHONE) {
+                make_info_row(s_body, "Pairing", u.paired ? "Saved" : "Not paired", G3K_COL_TEXT_MUTED, NULL);
+            }
+        }
+
+        int wifi_idx = net_wifi_idx();
+        int host_idx = net_host_idx();
+        int saved_b  = net_saved_base();
+        int add_idx  = net_add_idx();
+        int scan_idx = net_scan_idx();
 
         char w_val[40];
         fmt_wifi_val(&w, w_val, sizeof(w_val));
 
-        /* Top Wi-Fi power switch + Hostname */
-        make_opt_row(s_body, "Wi-Fi", w_val, foc && s_idx == 0, on_row_click, (void *)0, &s_live_wifi_lbl);
-        make_opt_row(s_body, "Hostname", host, foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        /* Wi-Fi power switch + Hostname */
+        make_sec_hdr(s_body, "WI-FI");
+        make_opt_row(s_body, "Wi-Fi", w_val, foc && s_idx == wifi_idx, on_row_click, (void *)(intptr_t)wifi_idx, &s_live_wifi_lbl);
+        make_opt_row(s_body, "Hostname", host, foc && s_idx == host_idx, on_row_click, (void *)(intptr_t)host_idx, NULL);
 
         /* Section 1: SAVED */
         char shdr[32];
@@ -1283,17 +1329,15 @@ static void render_panel(void)
             if (w.connected && strcmp(w.ssid, s_wifi_saved[i].ssid) == 0) {
                 tag = "Connected";
             }
-            int ridx = (int)(2 + i);
+            int ridx = saved_b + (int)i;
             make_opt_row(s_body, s_wifi_saved[i].ssid, tag,
                          foc && s_idx == ridx, on_row_click, (void *)(intptr_t)ridx, NULL);
         }
 
-        int add_idx = 2 + (int)s_wifi_saved_n;
         make_opt_row(s_body, "+ Add Network", "",
                      foc && s_idx == add_idx, on_row_click, (void *)(intptr_t)add_idx, NULL);
 
         /* Section 2: NETWORKS (manual only — never auto-scans) */
-        int scan_idx = add_idx + 1;
         char nhdr[32];
         if (s_wifi_ap_n > 0) snprintf(nhdr, sizeof(nhdr), "NETWORKS (%u)", (unsigned)s_wifi_ap_n);
         else                 snprintf(nhdr, sizeof(nhdr), "NETWORKS");
@@ -1569,16 +1613,20 @@ static void settings_poll_cb(lv_timer_t *t)
     if (s_tab == SET_TAB_NETWORK) {
         g3k_state_lock();
         g3k_wifi_state_t w = g3k_state_get()->wifi;
+        g3k_usb_net_state_t u = g3k_state_get()->usb_net;
         g3k_state_unlock();
+        bool usb_p = hal_wifi_is_usb_paused();
         if (s_live_wifi_lbl) {
             char w_val[40];
             fmt_wifi_val(&w, w_val, sizeof(w_val));
             lv_label_set_text(s_live_wifi_lbl, w_val);
         }
+        bool usb_changed = (memcmp(&u, &s_last_usb_net, sizeof(u)) != 0);
         if (s_wifi_scanning && !hal_wifi_is_scanning()) {
             s_wifi_scanning = false;
             render_panel();
-        } else if (w.connected != s_last_wifi_conn || strcmp(w.ssid, s_last_wifi_ssid) != 0) {
+        } else if (usb_changed || w.connected != s_last_wifi_conn ||
+                   usb_p != s_last_wifi_usb_p || strcmp(w.ssid, s_last_wifi_ssid) != 0) {
             render_panel();
         }
     } else if (s_tab == SET_TAB_DATETIME && s_live_time_lbl) {
@@ -1743,7 +1791,11 @@ typedef enum { HINT_CONFIRM, HINT_TOGGLE, HINT_ADJUST, HINT_CONNECT, HINT_DISCON
 
 static option_hint_t option_hint(void)
 {
-    if (s_tab == SET_TAB_NETWORK && s_idx >= 2 && s_idx < 2 + (int)s_wifi_saved_n)
+    if (s_tab == SET_TAB_NETWORK && s_last_usb_net.attached && s_idx == 0) {
+        return (s_last_usb_net.kind == G3K_USB_NET_IPHONE && s_last_usb_net.paired)
+               ? HINT_CONNECT : HINT_CONFIRM;
+    }
+    if (s_tab == SET_TAB_NETWORK && s_idx >= net_saved_base() && s_idx < net_add_idx())
         return HINT_CONNECT;
     if (s_tab == SET_TAB_BLUETOOTH && s_idx >= 1 && s_idx <= (int)s_bt_paired_n)
         return s_bt_paired[s_idx - 1].connected ? HINT_DISCONNECT : HINT_CONNECT;
@@ -1794,9 +1846,19 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
     }
 
     if (lv_key == LV_KEY_DEL && s_tab == SET_TAB_NETWORK &&
-        s_idx >= 2 && s_idx < 2 + (int)s_wifi_saved_n) {
+        s_last_usb_net.attached && s_idx == 0 &&
+        s_last_usb_net.kind == G3K_USB_NET_IPHONE && s_last_usb_net.paired) {
+        tusb_usbnet_forget_pairing();
+        hal_audio_play(HAL_SFX_BACK);
+        render_panel();
+        app_settings_embed_update_hints();
+        return true;
+    }
+
+    if (lv_key == LV_KEY_DEL && s_tab == SET_TAB_NETWORK &&
+        s_idx >= net_saved_base() && s_idx < net_add_idx()) {
         char target[64];
-        snprintf(target, sizeof(target), "%s", s_wifi_saved[s_idx - 2].ssid);
+        snprintf(target, sizeof(target), "%s", s_wifi_saved[s_idx - net_saved_base()].ssid);
         g3k_state_lock();
         bool was_active = (strcmp(g3k_state_get()->wifi.ssid, target) == 0);
         g3k_state_unlock();

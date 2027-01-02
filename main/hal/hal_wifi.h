@@ -38,6 +38,11 @@ void      hal_wifi_set_power_save(bool deep_ps);
  * and automatically restart & reconnect when waking back up. */
 void      hal_wifi_set_sleep(bool sleeping);
 
+/* Pause Wi-Fi STA radio while USB network (iPhone/CDC-ECM) has higher priority to save power,
+ * and automatically restore Wi-Fi when USB network disconnects. */
+void      hal_wifi_set_usb_override(bool usb_active);
+bool      hal_wifi_is_usb_paused(void);
+
 #ifdef __cplusplus
 }
 #endif

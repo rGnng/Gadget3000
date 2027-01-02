@@ -2274,6 +2274,8 @@ static void status_timer_cb(lv_timer_t *t)
     g3k_peripherals_t periph = st->periph;
     bool bt_connected        = st->bt.connected;
     bool wifi_connected      = st->wifi.connected;
+    bool usb_net_attached    = st->usb_net.attached;
+    bool usb_net_connected   = st->usb_net.connected;
     g3k_battery_state_t bat  = st->battery;
     g3k_state_unlock();
 
@@ -2355,8 +2357,14 @@ static void status_timer_cb(lv_timer_t *t)
     }
 
     status_icon(s_img_bt, &g3k_st_icon_bluetooth, G3K_COL_BAR_MUTED, bt_connected ? LV_OPA_COVER : LV_OPA_40);
-    status_icon(s_img_wifi, wifi_connected ? &g3k_st_icon_wifi : &g3k_st_icon_wifi_off,
-                G3K_COL_BAR_MUTED, wifi_connected ? LV_OPA_COVER : LV_OPA_40);
+    if (usb_net_connected) {
+        status_icon(s_img_wifi, &g3k_st_icon_usb_net, G3K_COL_BAR_MUTED, LV_OPA_COVER);
+    } else if (usb_net_attached && !wifi_connected) {
+        status_icon(s_img_wifi, &g3k_st_icon_usb_net, G3K_COL_BAR_MUTED, LV_OPA_40);
+    } else {
+        status_icon(s_img_wifi, wifi_connected ? &g3k_st_icon_wifi : &g3k_st_icon_wifi_off,
+                    G3K_COL_BAR_MUTED, wifi_connected ? LV_OPA_COVER : LV_OPA_40);
+    }
 
     /* Battery / USB Power (36x20 V2 iOS proportional icon + percentage; red only on low battery) */
     char btxt[16];

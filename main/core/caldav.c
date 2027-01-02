@@ -1677,7 +1677,7 @@ static void caldav_worker_task(void *pv)
 
     g3k_state_lock();
     nc      = g3k_state_get()->nextcloud;
-    wifi_ok = g3k_state_get()->wifi.connected;
+    wifi_ok = g3k_state_is_online(g3k_state_get());
     g3k_state_unlock();
 
     if (!nc.url[0] || !nc.username[0]) {
@@ -1958,7 +1958,7 @@ esp_err_t g3k_caldav_sync_tasks_if_stale_async(void)
         return ESP_OK;
     }
     g3k_state_lock();
-    bool ok = g3k_state_get()->wifi.connected &&
+    bool ok = g3k_state_is_online(g3k_state_get()) &&
               g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0];
     g3k_state_unlock();
     if (!ok) return ESP_OK;
@@ -2043,7 +2043,7 @@ esp_err_t g3k_caldav_sync_events_if_stale_async(int year, int month)
         return ESP_OK;
     }
     g3k_state_lock();
-    bool ok = g3k_state_get()->wifi.connected &&
+    bool ok = g3k_state_is_online(g3k_state_get()) &&
               g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0];
     g3k_state_unlock();
     if (!ok) return ESP_OK;

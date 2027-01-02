@@ -47,6 +47,39 @@ typedef struct {
     size_t saved_count;
 } g3k_wifi_state_t;
 
+typedef enum {
+    G3K_USB_NET_NONE = 0,
+    G3K_USB_NET_ECM,     /* Standard USB CDC-ECM Ethernet adapter */
+    G3K_USB_NET_IPHONE,  /* Apple iPhone USB Tethering (usbmux + ipheth) */
+} g3k_usb_net_kind_t;
+
+typedef enum {
+    G3K_USB_NET_ST_DISCONNECTED = 0,
+    G3K_USB_NET_ST_DETECTED,
+    G3K_USB_NET_ST_PAIRING,
+    G3K_USB_NET_ST_TRUST_WAIT,
+    G3K_USB_NET_ST_WAIT_HOTSPOT,
+    G3K_USB_NET_ST_DHCP,
+    G3K_USB_NET_ST_CONNECTED,
+    G3K_USB_NET_ST_ERROR,
+} g3k_usb_net_phase_t;
+
+typedef struct {
+    bool                 attached;
+    bool                 carrier;
+    bool                 connected;     /* IPv4 address acquired */
+    g3k_usb_net_kind_t   kind;
+    g3k_usb_net_phase_t  phase;
+    bool                 paired;        /* iPhone PairRecord persisted */
+    char                 status_msg[40];
+    char                 udid[48];      /* iPhone UDID (USB serial) */
+    char                 ip_str[20];
+    char                 gw_str[20];
+    char                 mask_str[20];
+    char                 dns_str[20];
+    char                 mac_str[20];
+} g3k_usb_net_state_t;
+
 typedef struct {
     bool enabled;
     bool scanning;
@@ -233,6 +266,7 @@ typedef struct {
 
 typedef struct {
     g3k_wifi_state_t      wifi;
+    g3k_usb_net_state_t   usb_net;
     g3k_bt_state_t        bt;
     g3k_battery_state_t   battery;
     g3k_sdcard_state_t    sdcard;
@@ -255,6 +289,11 @@ esp_err_t g3k_state_init(void);
 void      g3k_state_lock(void);
 void      g3k_state_unlock(void);
 g3k_state_t *g3k_state_get(void);
+
+static inline bool g3k_state_is_online(const g3k_state_t *s)
+{
+    return s && (s->usb_net.connected || s->wifi.connected);
+}
 
 /* Helper to recompute peripheral bitmask and total count */
 int  g3k_state_periph_total_count(const g3k_peripherals_t *p);

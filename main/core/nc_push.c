@@ -63,7 +63,7 @@ static bool push_should_run(g3k_nextcloud_state_t *out_nc, bool *out_paused)
 {
     g3k_state_lock();
     g3k_nextcloud_state_t nc = g3k_state_get()->nextcloud;
-    bool wifi_ok = g3k_state_get()->wifi.connected;
+    bool wifi_ok = g3k_state_is_online(g3k_state_get());
     bool sd_ok   = g3k_state_get()->sdcard.mounted;
     g3k_state_unlock();
 

@@ -1,6 +1,7 @@
 #include "hal/hal_usb.h"
 #include "hal/tusb_uvc_host.h"
 #include "hal/tusb_gamepad_host.h"
+#include "hal/tusb_usbnet_host.h"
 #include "hal/hal_input.h"
 #include "hal/hal_power.h"
 #include "core/g3k_elf_sdk.h"
@@ -28,14 +29,15 @@ static const char *TAG = "hal_usb";
 
 static usb_phy_handle_t s_phy_hdl = NULL;
 
-/* ---------- Register Custom TinyUSB Host Class Drivers (UVC + Gamepad) ---------- */
-static usbh_class_driver_t s_app_drivers[2];
+/* ---------- Register Custom TinyUSB Host Class Drivers (UVC + Gamepad + USBNet) ---------- */
+static usbh_class_driver_t s_app_drivers[3];
 
 const usbh_class_driver_t *usbh_app_driver_get_cb(uint8_t *driver_count)
 {
     memcpy(&s_app_drivers[0], tusb_uvc_host_get_driver(), sizeof(usbh_class_driver_t));
     memcpy(&s_app_drivers[1], tusb_gamepad_host_get_driver(), sizeof(usbh_class_driver_t));
-    *driver_count = 2;
+    memcpy(&s_app_drivers[2], tusb_usbnet_host_get_driver(), sizeof(usbh_class_driver_t));
+    *driver_count = 3;
     return s_app_drivers;
 }
 

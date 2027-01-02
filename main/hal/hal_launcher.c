@@ -3,6 +3,7 @@
 #include "hal/hal_power.h"
 #include "hal/hal_bt.h"
 #include "hal/hal_usb.h"
+#include "hal/tusb_usbnet_host.h"
 #include "ui/ui_shell.h"
 #include "apps/app_video.h"
 #include "apps/app_ssh.h"
@@ -584,6 +585,15 @@ static void handle_serial_cmd(const char *line)
         else                                  { printf("@ERR pwr\n"); }
     } else if (strcasecmp(line, "usb") == 0) {
         hal_usb_debug_dump();
+        tusb_usbnet_debug_dump();
+    } else if (strcasecmp(line, "usbnet") == 0) {
+        tusb_usbnet_debug_dump();
+    } else if (strcasecmp(line, "usbnet forget") == 0) {
+        esp_err_t fe = tusb_usbnet_forget_pairing();
+        printf("@USBNET forget=%s\n", esp_err_to_name(fe));
+    } else if (strcasecmp(line, "usbnet reconn") == 0) {
+        tusb_usbnet_reconnect();
+        printf("@USBNET reconn=OK\n");
     } else if (strcasecmp(line, "ota") == 0) {
         printf("@OK entering Wi-Fi OTA stub\n");
         fflush(stdout);

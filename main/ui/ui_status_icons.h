@@ -10,6 +10,7 @@ extern const lv_image_dsc_t g3k_st_icon_cloud;
 extern const lv_image_dsc_t g3k_st_icon_cloud_x;
 extern const lv_image_dsc_t g3k_st_icon_wifi;
 extern const lv_image_dsc_t g3k_st_icon_wifi_off;
+extern const lv_image_dsc_t g3k_st_icon_usb_net;
 extern const lv_image_dsc_t g3k_st_icon_bluetooth;
 extern const lv_image_dsc_t g3k_st_icon_keyboard;
 extern const lv_image_dsc_t g3k_st_icon_scanner;

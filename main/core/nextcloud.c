@@ -2281,7 +2281,7 @@ static void nc_worker_task(void *arg)
 
     g3k_state_lock();
     g3k_nextcloud_state_t nc = g3k_state_get()->nextcloud;
-    bool wifi_ok = g3k_state_get()->wifi.connected;
+    bool wifi_ok = g3k_state_is_online(g3k_state_get());
     bool sd_ok   = g3k_state_get()->sdcard.mounted;
     g3k_state_unlock();
 
@@ -2653,7 +2653,7 @@ static void nc_auto_task(void *arg)
         g3k_state_lock();
         bool auto_en = g3k_state_get()->nextcloud.auto_sync;
         bool cfg_ok  = g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0];
-        bool wifi_ok = g3k_state_get()->wifi.connected;
+        bool wifi_ok = g3k_state_is_online(g3k_state_get());
         bool sd_ok   = g3k_state_get()->sdcard.mounted;
         g3k_nc_status_t cur_st = g3k_state_get()->nextcloud.status;
         g3k_state_unlock();

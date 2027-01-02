@@ -252,10 +252,8 @@ static uint16_t finish_level(unsigned blend, unsigned maximum, unsigned phase)
     return (uint16_t)((blend*maximum + (phase*2u+1u)*denominator/32u) / denominator);
 }
 
-void cover_gradient_finish(uint8_t * pixels, unsigned width, unsigned height,
-                           uint32_t tint_rgb, uint8_t tint_opacity, uint16_t * lut)
+static void finish_build_lut(uint32_t tint_rgb, uint8_t tint_opacity, uint16_t * lut)
 {
-    if(!pixels || !lut) return;
     unsigned keep = 255u - tint_opacity;
     unsigned red = ((tint_rgb >> 16) & 255u) * tint_opacity;
     unsigned green = ((tint_rgb >> 8) & 255u) * tint_opacity;
@@ -270,6 +268,16 @@ void cover_gradient_finish(uint8_t * pixels, unsigned width, unsigned height,
             blues[phase][value] = finish_level(value*keep + blue,31,phase);
         }
     }
+}
+
+void cover_gradient_finish(uint8_t * pixels, unsigned width, unsigned height,
+                           uint32_t tint_rgb, uint8_t tint_opacity, uint16_t * lut)
+{
+    if(!pixels || !lut) return;
+    finish_build_lut(tint_rgb, tint_opacity, lut);
+    uint16_t (*reds)[256] = (uint16_t (*)[256])lut;
+    uint16_t (*greens)[256] = reds + 16;
+    uint16_t (*blues)[256] = greens + 16;
     uint16_t * output = (uint16_t *)pixels;
     for(unsigned y = 0; y < height; y++) {
         const uint8_t * phases = cover_gradient_noise[y&63];
@@ -279,6 +287,41 @@ void cover_gradient_finish(uint8_t * pixels, unsigned width, unsigned height,
             unsigned phase = phases[x&63];
             uint16_t value = reds[phase][source[2]] | greens[phase][source[1]] | blues[phase][source[0]];
             output[i] = value;
+        }
+    }
+}
+
+void cover_gradient_scale_finish_cpu(const uint8_t * input, unsigned width, unsigned height,
+                                     size_t stride, uint16_t * output,
+                                     unsigned out_width, unsigned out_height,
+                                     uint32_t tint_rgb, uint8_t tint_opacity, uint16_t * lut)
+{
+    if(!input || !output || !lut) return;
+    finish_build_lut(tint_rgb, tint_opacity, lut);
+    uint16_t (*reds)[256] = (uint16_t (*)[256])lut;
+    uint16_t (*greens)[256] = reds + 16;
+    uint16_t (*blues)[256] = greens + 16;
+    for(unsigned y = 0; y < out_height; y++) {
+        uint32_t sy = out_height > 1 ? (uint32_t)((uint64_t)y * (height - 1) * 256 / (out_height - 1)) : 0;
+        unsigned y0 = sy >> 8, y1 = y0 + 1 < height ? y0 + 1 : y0;
+        unsigned fy = sy & 255u, ify = 256u - fy;
+        const uint8_t * row0 = input + (size_t)y0 * stride;
+        const uint8_t * row1 = input + (size_t)y1 * stride;
+        const uint8_t * phases = cover_gradient_noise[y & 63];
+        uint16_t * out_row = output + (size_t)y * out_width;
+        for(unsigned x = 0; x < out_width; x++) {
+            uint32_t sx = out_width > 1 ? (uint32_t)((uint64_t)x * (width - 1) * 256 / (out_width - 1)) : 0;
+            unsigned x0 = sx >> 8, x1 = x0 + 1 < width ? x0 + 1 : x0;
+            unsigned fx = sx & 255u, ifx = 256u - fx;
+            const uint8_t * p00 = row0 + (size_t)x0 * 3;
+            const uint8_t * p01 = row0 + (size_t)x1 * 3;
+            const uint8_t * p10 = row1 + (size_t)x0 * 3;
+            const uint8_t * p11 = row1 + (size_t)x1 * 3;
+            unsigned b = ((p00[0] * ifx + p01[0] * fx) * ify + (p10[0] * ifx + p11[0] * fx) * fy + 32768u) >> 16;
+            unsigned g = ((p00[1] * ifx + p01[1] * fx) * ify + (p10[1] * ifx + p11[1] * fx) * fy + 32768u) >> 16;
+            unsigned r = ((p00[2] * ifx + p01[2] * fx) * ify + (p10[2] * ifx + p11[2] * fx) * fy + 32768u) >> 16;
+            unsigned phase = phases[x & 63];
+            out_row[x] = reds[phase][r] | greens[phase][g] | blues[phase][b];
         }
     }
 }

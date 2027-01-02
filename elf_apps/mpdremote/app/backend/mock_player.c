@@ -100,7 +100,9 @@ static bool mpd_library;
 static bool artist_order_ready;
 static uint16_t artist_order[MAX_ARTISTS];
 static int artist_order_count;
+#if !defined(ESP_PLATFORM)
 static MOCK_LARGE_BSS char artwork_remote[MAX_ALBUMS][128];
+#endif
 static int artwork_count;
 static MOCK_LARGE_BSS uint64_t legacy_album_pids[MAX_ALBUMS];
 
@@ -992,8 +994,10 @@ static bool load_library_bin(const char * path)
     album_count = 0;
     track_count = 0;
     playlist_count = 0;
+#if !defined(ESP_PLATFORM)
     artwork_count = 0;
     memset(artwork_remote, 0, sizeof(artwork_remote));
+#endif
 
     for(uint32_t i = 0; i < ca; i++) {
         lib_artist_t w;
@@ -1066,11 +1070,13 @@ static bool load_library_bin(const char * path)
     for(uint32_t i = 0; i < wc; i++) {
         lib_artwork_t w;
         if(fread(&w, sizeof(w), 1, f) != 1) break;
+#if !defined(ESP_PLATFORM)
         if(w.album_id >= 1 && w.album_id <= MAX_ALBUMS) {
             copy_str(artwork_remote[w.album_id - 1],
                      sizeof(artwork_remote[0]), w.remote);
             artwork_count++;
         }
+#endif
     }
 
     fclose(f);
@@ -1471,7 +1477,10 @@ bool player_artwork_remote(uint64_t album_id, char * out, size_t out_len)
     out[0] = '\0';
 #if defined(ESP_PLATFORM)
     if(!player_device_available()) return false;
-#endif
+    const media_index_album_t *indexed = media_index_album(&live_afc,album_id);
+    if(indexed && indexed->remote[0]) { copy_str(out,out_len,indexed->remote);return true; }
+    return false;
+#else
     const media_index_album_t *indexed = media_index_album(&live_afc,album_id);
     if(indexed && indexed->remote[0]) { copy_str(out,out_len,indexed->remote);return true; }
     uint32_t legacy_slot = 0;
@@ -1481,6 +1490,7 @@ bool player_artwork_remote(uint64_t album_id, char * out, size_t out_len)
     if(remote[0] == '\0') return false;
     copy_str(out, out_len, remote);
     return true;
+#endif
 }
 
 uint32_t player_artwork_revision(void)

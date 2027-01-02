@@ -206,7 +206,8 @@ esp_err_t app_config_init(void)
             }
             if ((v = cJSON_GetObjectItemCaseSensitive(j, "np_bg_mode")) && cJSON_IsNumber(v)) {
                 int m = v->valueint;
-                g_app_config.np_bg_mode = (m >= 0 && m <= 2) ? (uint8_t)m : 2;
+                /* Normalize legacy blurred mode (1) and invalid values to Cover Gradient (2). */
+                g_app_config.np_bg_mode = (m == 0) ? 0u : 2u;
             }
             if ((v = cJSON_GetObjectItemCaseSensitive(j, "fast_scroll_enabled")) && cJSON_IsBool(v))
                 g_app_config.fast_scroll_enabled = cJSON_IsTrue(v);

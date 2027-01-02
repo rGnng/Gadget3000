@@ -118,7 +118,7 @@ static const g3k_cfg_item_t kCfgItems[] = {
     { "theme",        "UI Theme",        "Interface",  "Visual skin preset",
       G3K_CFG_SELECT, 0, 2, 1, "Gray|Aqua|Windows 95", NULL },
     { "np_bg",        "Now Playing BG",  "Interface",  "Backdrop style behind album cover",
-      G3K_CFG_SELECT, 0, 2, 1, "Theme|Blurred|Gradient", NULL },
+      G3K_CFG_SELECT, 0, 1, 1, "Theme|Gradient", NULL },
     { "menubar_left", "Menubar on Left", "Interface",  "Place navigation strip on left edge (off = right)",
       G3K_CFG_BOOL, 0, 1, 1, NULL, NULL },
     { "pagination",   "Touch Pagination","Interface",  "Floating page-up/down buttons for touch lists",
@@ -158,7 +158,7 @@ static bool cfg_get_value(const char *key, char *buf, size_t sz, void *ctx)
     if (strcmp(key, "mpd_port") == 0)     { snprintf(buf, sz, "%u", (unsigned)mc.port); return true; }
     if (strcmp(key, "mpd_password") == 0) { buf[0] = '\0'; return true; } /* Never leak password */
     if (strcmp(key, "theme") == 0)        { snprintf(buf, sz, "%u", (unsigned)g_app_config.theme); return true; }
-    if (strcmp(key, "np_bg") == 0)        { snprintf(buf, sz, "%u", (unsigned)g_app_config.np_bg_mode); return true; }
+    if (strcmp(key, "np_bg") == 0)        { snprintf(buf, sz, "%u", g_app_config.np_bg_mode == 0 ? 0u : 1u); return true; }
     if (strcmp(key, "menubar_left") == 0) { snprintf(buf, sz, "%s", g_app_config.menubar_left ? "true" : "false"); return true; }
     if (strcmp(key, "pagination") == 0) {
         int idx = g_app_config.pagination_size == 64 ? 1 : (g_app_config.pagination_size == 96 ? 2 : 0);
@@ -212,8 +212,7 @@ static bool cfg_set_value(const char *key, const char *val, void *ctx)
     }
     if (strcmp(key, "np_bg") == 0) {
         int m = atoi(val);
-        if (m < 0 || m > 2) m = 2;
-        g_app_config.np_bg_mode = (uint8_t)m;
+        g_app_config.np_bg_mode = (m == 0) ? 0u : 2u;
         g_ui_cfg_dirty = true;
         g_save_pending = true;
         return true;
@@ -290,25 +289,25 @@ static bool hid_code_to_ui_key(uint8_t code, uint8_t mod, ui_key_t *out)
     case 0x4F: *out = UI_KEY_ENTER;       return true; /* Right -> Enter */
     case 0x28: case 0x58: *out = UI_KEY_ENTER; return true; /* Enter */
     case 0x29: case 0x2A: *out = UI_KEY_BACK;  return true; /* Esc / Backspace */
-    case 0x4B: *out = UI_KEY_PAGE_UP;     return true; /* PageUp */
-    case 0x4E: *out = UI_KEY_PAGE_DOWN;   return true; /* PageDown */
-    case 0x2F: *out = UI_KEY_SCREEN_PREV; return true; /* [ */
-    case 0x30: *out = UI_KEY_SCREEN_NEXT; return true; /* ] */
+    case 0x4B: case 0x2F: *out = UI_KEY_PAGE_UP;     return true; /* PageUp / [ -> Page Up at current focus */
+    case 0x4E: case 0x30: *out = UI_KEY_PAGE_DOWN;   return true; /* PageDown / ] -> Page Down at current focus */
     case 0x06: *out = UI_KEY_CONTEXT;     return true; /* C */
     case 0x2C: *out = UI_KEY_ENTER;       return true; /* Space -> Play/Pause or activate */
-    case 0x2E: case 0x57: case 0x80: *out = UI_KEY_VOLUME_UP;   return true; /* = / + / HID Vol+ */
-    case 0x2D: case 0x56: case 0x81: *out = UI_KEY_VOLUME_DOWN; return true; /* - / HID Vol- */
+    case 0x2D: case 0x56: *out = UI_KEY_SCREEN_PREV; return true; /* - / KP - -> Previous tab */
+    case 0x2E: case 0x57: *out = UI_KEY_SCREEN_NEXT; return true; /* = / + / KP + -> Next tab */
+    case 0x80:            *out = UI_KEY_VOLUME_UP;   return true; /* HID Vol+ */
+    case 0x81:            *out = UI_KEY_VOLUME_DOWN; return true; /* HID Vol- */
     case 0x10: case 0x7F: *out = UI_KEY_MUTE;        return true; /* M / HID Mute */
     case 0x16: *out = UI_KEY_SHUFFLE;     return true; /* S */
     case 0x15: *out = UI_KEY_REPEAT;      return true; /* R */
     case 0x14: *out = UI_KEY_QUEUE;       return true; /* Q */
-    case 0x1E: *out = UI_KEY_1;           return true;
-    case 0x1F: *out = UI_KEY_2;           return true;
-    case 0x20: *out = UI_KEY_3;           return true;
-    case 0x21: *out = UI_KEY_4;           return true;
-    case 0x22: *out = UI_KEY_5;           return true;
-    case 0x23: *out = UI_KEY_6;           return true;
-    case 0x24: *out = UI_KEY_7;           return true;
+    case 0x1E: case 0x59: *out = UI_KEY_1; return true;
+    case 0x1F: case 0x5A: *out = UI_KEY_2; return true;
+    case 0x20: case 0x5B: *out = UI_KEY_3; return true;
+    case 0x21: case 0x5C: *out = UI_KEY_4; return true;
+    case 0x22: case 0x5D: *out = UI_KEY_5; return true;
+    case 0x23: case 0x5E: *out = UI_KEY_6; return true;
+    case 0x24: case 0x5F: *out = UI_KEY_7; return true;
     default: return false;
     }
 }

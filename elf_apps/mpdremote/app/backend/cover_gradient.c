@@ -8,6 +8,7 @@
 
 #ifdef ESP_PLATFORM
 #include "driver/ppa.h"
+#include "esp_cache.h"
 #include "esp_private/esp_cache_private.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -25,8 +26,19 @@
 #define SMALL_STRIDE (COVER_GRADIENT_SMALL_WIDTH * 3u)
 #define SMALL_BYTES (SMALL_STRIDE * COVER_GRADIENT_SMALL_HEIGHT)
 /* Keep 8-bit channels through scaling, then pack the finished RGB565 image at
- * the front of the same buffer. No separate full-size conversion image. */
-#define WORK_BYTES ((size_t)COVER_GRADIENT_WIDTH * COVER_GRADIENT_HEIGHT * 3u)
+ * the front of the same buffer. When PSRAM is tight (e.g. large 24k library
+ * loaded inside Gadget3000), step down cleanly from 1280x720 PPA -> 1280x720
+ * RGB565 -> 640x360 RGB565 (450 KB) -> 320x180 RGB565 (112 KB) and let LVGL
+ * stretch the smooth backdrop so the gradient never fails to allocate. */
+#define WORK_BYTES     ((size_t)COVER_GRADIENT_WIDTH * COVER_GRADIENT_HEIGHT * 3u)
+#define OUT_BYTES      ((size_t)COVER_GRADIENT_WIDTH * COVER_GRADIENT_HEIGHT * 2u)
+#define HALF_WIDTH     (COVER_GRADIENT_WIDTH / 2u)
+#define HALF_HEIGHT    (COVER_GRADIENT_HEIGHT / 2u)
+#define HALF_BYTES     ((size_t)HALF_WIDTH * HALF_HEIGHT * 2u)
+#define QUARTER_WIDTH  COVER_GRADIENT_SMALL_WIDTH
+#define QUARTER_HEIGHT COVER_GRADIENT_SMALL_HEIGHT
+#define QUARTER_BYTES  ((size_t)QUARTER_WIDTH * QUARTER_HEIGHT * 2u)
+#define PSRAM_RESERVE  (1024u * 1024u)
 
 typedef struct {
     uint64_t key;
@@ -37,6 +49,9 @@ typedef struct {
 
 static uint8_t * small_image;
 static uint16_t * output[2];
+static bool output_has_work[2];
+static unsigned output_w[2];
+static unsigned output_h[2];
 static uint16_t * finish_lut;
 static int front = -1, ready = -1;
 static uint64_t desired_key, front_key, ready_key, work_key, failed_key;
@@ -157,9 +172,64 @@ static void process(gradient_job_t * job)
     bool success = false, accelerated = false;
     uint64_t palette_end = start, mesh_end = start, scale_end = start, finish_end = start;
     if(!small_image) small_image = allocate(SMALL_BYTES);
-    if(!output[slot]) output[slot] = allocate(WORK_BYTES);
+    if(!output[slot]) {
+#ifdef ESP_PLATFORM
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+        if(largest >= WORK_BYTES + PSRAM_RESERVE) {
+            output[slot] = allocate(WORK_BYTES);
+            if(output[slot]) {
+                output_has_work[slot] = true;
+                output_w[slot] = COVER_GRADIENT_WIDTH;
+                output_h[slot] = COVER_GRADIENT_HEIGHT;
+            }
+        }
+        if(!output[slot] && largest >= OUT_BYTES + PSRAM_RESERVE) {
+            output[slot] = allocate(OUT_BYTES);
+            if(output[slot]) {
+                output_has_work[slot] = false;
+                output_w[slot] = COVER_GRADIENT_WIDTH;
+                output_h[slot] = COVER_GRADIENT_HEIGHT;
+            }
+        }
+        if(!output[slot]) {
+            output[slot] = allocate(HALF_BYTES);
+            if(output[slot]) {
+                output_has_work[slot] = false;
+                output_w[slot] = HALF_WIDTH;
+                output_h[slot] = HALF_HEIGHT;
+                GRADIENT_LOG("using %ux%u backdrop (%u KB; free=%u largest=%u)",
+                             HALF_WIDTH, HALF_HEIGHT, (unsigned)(HALF_BYTES / 1024u),
+                             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+            }
+        }
+        if(!output[slot]) {
+            output[slot] = allocate(QUARTER_BYTES);
+            if(output[slot]) {
+                output_has_work[slot] = false;
+                output_w[slot] = QUARTER_WIDTH;
+                output_h[slot] = QUARTER_HEIGHT;
+            }
+        }
+#else
+        output[slot] = allocate(WORK_BYTES);
+        if(output[slot]) {
+            output_has_work[slot] = true;
+            output_w[slot] = COVER_GRADIENT_WIDTH;
+            output_h[slot] = COVER_GRADIENT_HEIGHT;
+        }
+#endif
+    }
     if(!finish_lut) finish_lut = allocate(COVER_GRADIENT_FINISH_LUT_ENTRIES * sizeof(*finish_lut));
-    if(!small_image || !output[slot] || !finish_lut) goto done;
+    if(!small_image || !output[slot] || !finish_lut) {
+#ifdef ESP_PLATFORM
+        ESP_LOGW("np_gradient", "gradient alloc failed (small=%p out[%d]=%p lut=%p free=%u largest=%u)",
+                 small_image, slot, output[slot], finish_lut,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#endif
+        goto done;
+    }
     cover_gradient_color_t palette[COVER_GRADIENT_COLORS];
     if(!cover_gradient_palette(job->samples, palette)) goto done;
     palette_end = now_us();
@@ -168,19 +238,33 @@ static void process(gradient_job_t * job)
                            COVER_GRADIENT_SMALL_HEIGHT, SMALL_STRIDE, job->tint_rgb);
     mesh_end = now_us();
     if(!wanted(job->key)) goto done;
-    accelerated = scale_hardware(output[slot]);
-    if(!accelerated) {
-        cover_gradient_scale_cpu(small_image, COVER_GRADIENT_SMALL_WIDTH,
-            COVER_GRADIENT_SMALL_HEIGHT, SMALL_STRIDE, (uint8_t *)output[slot],
-            COVER_GRADIENT_WIDTH, COVER_GRADIENT_HEIGHT);
+    unsigned out_w = output_w[slot];
+    unsigned out_h = output_h[slot];
+    if(output_has_work[slot] && out_w == COVER_GRADIENT_WIDTH && out_h == COVER_GRADIENT_HEIGHT) {
+        accelerated = scale_hardware(output[slot]);
+        if(!accelerated) {
+            cover_gradient_scale_cpu(small_image, COVER_GRADIENT_SMALL_WIDTH,
+                COVER_GRADIENT_SMALL_HEIGHT, SMALL_STRIDE, (uint8_t *)output[slot],
+                COVER_GRADIENT_WIDTH, COVER_GRADIENT_HEIGHT);
+        }
+        scale_end = now_us();
+        if(!wanted(job->key)) goto done;
+        /* Spatial contrast is already built into the light field; the final
+         * theme veil is lighter than the legacy full-screen scrim. */
+        cover_gradient_finish((uint8_t *)output[slot], COVER_GRADIENT_WIDTH, COVER_GRADIENT_HEIGHT,
+                               job->tint_rgb, job->tint_opacity / 2u, finish_lut);
+        finish_end = now_us();
     }
-    scale_end = now_us();
-    if(!wanted(job->key)) goto done;
-    /* Spatial contrast is already built into the light field; the final
-     * theme veil is lighter than the legacy full-screen scrim. */
-    cover_gradient_finish((uint8_t *)output[slot], COVER_GRADIENT_WIDTH, COVER_GRADIENT_HEIGHT,
-                           job->tint_rgb, job->tint_opacity / 2u, finish_lut);
-    finish_end = now_us();
+    else {
+        cover_gradient_scale_finish_cpu(small_image, COVER_GRADIENT_SMALL_WIDTH,
+            COVER_GRADIENT_SMALL_HEIGHT, SMALL_STRIDE, output[slot],
+            out_w, out_h,
+            job->tint_rgb, job->tint_opacity / 2u, finish_lut);
+        scale_end = finish_end = now_us();
+    }
+#ifdef ESP_PLATFORM
+    esp_cache_msync(output[slot], (size_t)out_w * out_h * 2u, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+#endif
     success = true;
 done:
     lock();
@@ -192,8 +276,8 @@ done:
     }
     unlock();
     if(current && success) {
-        GRADIENT_LOG("ready key=%016llx accelerator=%s palette=%u mesh=%u scale=%u finish=%u total=%u us",
-            (unsigned long long)job->key, accelerated ? "PPA" : "CPU",
+        GRADIENT_LOG("ready key=%016llx %ux%u accelerator=%s palette=%u mesh=%u scale=%u finish=%u total=%u us",
+            (unsigned long long)job->key, output_w[slot], output_h[slot], accelerated ? "PPA" : "CPU",
             (unsigned)(palette_end - start), (unsigned)(mesh_end - palette_end),
             (unsigned)(scale_end - mesh_end), (unsigned)(finish_end - scale_end),
             (unsigned)(finish_end - start));
@@ -280,7 +364,8 @@ uint64_t cover_gradient_request(const void * pixels, size_t bytes, unsigned widt
     return key;
 }
 
-cover_gradient_state_t cover_gradient_poll(uint64_t key, const uint16_t ** pixels)
+cover_gradient_state_t cover_gradient_poll(uint64_t key, const uint16_t ** pixels,
+                                           unsigned * width, unsigned * height)
 {
 #ifdef ESP_PLATFORM
     if(!state_lock) return COVER_GRADIENT_SUPERSEDED;
@@ -296,6 +381,8 @@ cover_gradient_state_t cover_gradient_poll(uint64_t key, const uint16_t ** pixel
         }
         if(front_key == key && front >= 0) {
             if(pixels) *pixels = output[front];
+            if(width)  *width  = output_w[front];
+            if(height) *height = output_h[front];
             state = COVER_GRADIENT_READY;
         }
     }
@@ -339,8 +426,8 @@ void cover_gradient_deinit(void)
     if(state_lock)  { vSemaphoreDelete(state_lock);  state_lock  = NULL; }
 #endif
     free(small_image); small_image = NULL;
-    free(output[0]);   output[0]   = NULL;
-    free(output[1]);   output[1]   = NULL;
+    free(output[0]);   output[0]   = NULL; output_has_work[0] = false; output_w[0] = output_h[0] = 0;
+    free(output[1]);   output[1]   = NULL; output_has_work[1] = false; output_w[1] = output_h[1] = 0;
     free(finish_lut);  finish_lut  = NULL;
     front = ready = -1;
     desired_key = front_key = ready_key = work_key = failed_key = 0;

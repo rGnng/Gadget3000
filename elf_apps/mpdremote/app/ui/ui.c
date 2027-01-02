@@ -280,6 +280,16 @@ static void ui_page_teardown(void);
 static bool ui_apply_theme(void);
 static void ui_feedback_emit(ui_feedback_t type, bool from_key);
 static void ui_state_feedback(ui_feedback_t type);
+static void settings_update_np_bg_checks(void);
+static void settings_update_menubar_labels(void);
+
+typedef enum {
+    NP_BG_THEME = 0,
+    NP_BG_BLURRED_COVER,
+    NP_BG_COVER_GRADIENT,
+} np_bg_mode_t;
+
+static np_bg_mode_t g_np_bg_mode = NP_BG_COVER_GRADIENT;
 
 static focus_item_t g_focus[MAX_FOCUS];
 static int g_focus_count;
@@ -414,7 +424,6 @@ void ui_play_key_feedback(ui_key_t key)
 {
     switch(key) {
         case UI_KEY_BACK:
-        case UI_KEY_6:
             ui_feedback_emit(UI_FEEDBACK_BACK, true);
             break;
         case UI_KEY_ENTER:
@@ -429,6 +438,7 @@ void ui_play_key_feedback(ui_key_t key)
         case UI_KEY_3:
         case UI_KEY_4:
         case UI_KEY_5:
+        case UI_KEY_6:
         case UI_KEY_CONTEXT:
         case UI_KEY_SCREEN_PREV:
         case UI_KEY_SCREEN_NEXT:
@@ -3206,8 +3216,20 @@ void ui_set_system_config(const ui_system_config_t * cfg)
     if(cfg->wifi_ip[0] == '\0') {
         snprintf(g_system_config.wifi_ip, sizeof(g_system_config.wifi_ip), "%s", ip);
     }
+
+    np_bg_mode_t next_bg = cfg->np_bg_mode == NP_BG_THEME ? NP_BG_THEME : NP_BG_COVER_GRADIENT;
+    bool bg_changed = (next_bg != g_np_bg_mode);
+    g_np_bg_mode = next_bg;
+    g_system_config.np_bg_mode = (int)g_np_bg_mode;
+    ui_set_menubar_left(cfg->menubar_left != 0);
+
     pagination_refresh();
     if(g_album_sort_dirty || g_song_sort_dirty) settings_update_sort_labels();
+    settings_update_np_bg_checks();
+    settings_update_menubar_labels();
+    if(bg_changed && g_current_screen == SCR_NOW_PLAYING && !g_afc_sync_mode) {
+        ui_rebuild_page();
+    }
 }
 
 void ui_set_system_config_changed_cb(void (*cb)(const ui_system_config_t * cfg))
@@ -3736,10 +3758,8 @@ static void ui_dispatch_key(ui_key_t key)
         case UI_KEY_3:
         case UI_KEY_4:
         case UI_KEY_5:
-            ui_show_screen((screen_id_t)(key - UI_KEY_1));
-            break;
         case UI_KEY_6:
-            ui_back();
+            ui_show_screen((screen_id_t)(key - UI_KEY_1));
             break;
         case UI_KEY_7:
         case UI_KEY_PREV_TRACK:
@@ -3765,11 +3785,6 @@ static void ui_dispatch_key(ui_key_t key)
             if(g_current_screen == SCR_NOW_PLAYING) np_toggle_queue();
             break;
         case UI_KEY_SCREEN_PREV: {
-            /* Previous-tab navigation retains the queue shortcut at home. */
-            if(g_current_screen == SCR_NOW_PLAYING) {
-                np_toggle_queue();
-                break;
-            }
             int target = (int)g_current_screen - 1;
             while(target >= 0 && !ui_screen_enabled((screen_id_t)target)) target--;
             if(target >= 0) ui_show_screen((screen_id_t)target);
@@ -3917,14 +3932,6 @@ static player_snapshot_t np_rendered_snapshot;
 static bool np_rendered_valid;
 static lv_obj_t * np_gradient_backdrop;
 static void np_gradient_source(const void * source);
-
-typedef enum {
-    NP_BG_THEME = 0,
-    NP_BG_BLURRED_COVER,
-    NP_BG_COVER_GRADIENT,
-} np_bg_mode_t;
-
-static np_bg_mode_t g_np_bg_mode = NP_BG_COVER_GRADIENT;
 
 static void np_seek_reset(void)
 {
@@ -4509,19 +4516,23 @@ static void np_gradient_poll_cb(lv_timer_t * timer)
         return;
     }
     const uint16_t * pixels = NULL;
-    cover_gradient_state_t state = cover_gradient_poll(np_gradient_key, &pixels);
+    unsigned grad_w = COVER_GRADIENT_WIDTH, grad_h = COVER_GRADIENT_HEIGHT;
+    cover_gradient_state_t state = cover_gradient_poll(np_gradient_key, &pixels, &grad_w, &grad_h);
     if(state == COVER_GRADIENT_PENDING) return;
     if(np_gradient_timer) lv_timer_pause(np_gradient_timer);
-    if(state != COVER_GRADIENT_READY) { np_gradient_visibility(false); return; }
+    if(state != COVER_GRADIENT_READY || !pixels || !grad_w || !grad_h) { np_gradient_visibility(false); return; }
     if(np_gradient_shown_key != np_gradient_key) {
         lv_image_cache_drop(&g_np_mesh_dsc);
         g_np_mesh_dsc = (lv_image_dsc_t){
             .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
-                .w = COVER_GRADIENT_WIDTH, .h = COVER_GRADIENT_HEIGHT,
-                .stride = COVER_GRADIENT_WIDTH * 2},
-            .data_size = (size_t)COVER_GRADIENT_WIDTH * COVER_GRADIENT_HEIGHT * 2,
+                .w = grad_w, .h = grad_h,
+                .stride = grad_w * 2u},
+            .data_size = (size_t)grad_w * grad_h * 2u,
             .data = (const uint8_t *)pixels,
         };
+        lv_image_set_inner_align(np_gradient_backdrop,
+            (grad_w == SCREEN_W && grad_h == SCREEN_H)
+                ? LV_IMAGE_ALIGN_TOP_LEFT : LV_IMAGE_ALIGN_STRETCH);
         lv_image_set_src(np_gradient_backdrop, &g_np_mesh_dsc);
         np_gradient_shown_key = np_gradient_key;
     }
@@ -4872,6 +4883,10 @@ static void np_create(lv_obj_t * parent)
         lv_obj_set_pos(backdrop, 0, 0);
         lv_obj_set_ignore_layout(backdrop, true);
         lv_obj_set_clickable(backdrop, false);
+        lv_obj_set_style_bg_opa(backdrop, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(backdrop, 0, 0);
+        lv_obj_set_style_pad_all(backdrop, 0, 0);
+        lv_obj_set_style_radius(backdrop, 0, 0);
         if(mesh_bg) {
             np_gradient_backdrop = backdrop;
             lv_obj_move_background(backdrop);
@@ -5653,7 +5668,13 @@ static void albums_swipe_page(int direction)
 
     int actual = lv_obj_get_scroll_top(albums_left_list);
     if(actual < 0) actual = 0;
-    albums_select_visual(actual / ALBUMS_STRIDE - ALBUMS_LEAD);
+    if(actual == top) {
+        int count = player_album_count();
+        albums_select_visual(direction > 0 ? (count > 0 ? count - 1 : -1) : -1);
+    }
+    else {
+        albums_select_visual(actual / ALBUMS_STRIDE - ALBUMS_LEAD);
+    }
     albums_schedule_detail();
     albums_swipe_guard = lv_tick_get();
 }
@@ -6454,7 +6475,13 @@ static void artists_swipe_page(int direction)
 
     int actual = lv_obj_get_scroll_top(artists_left_list);
     if(actual < 0) actual = 0;
-    artists_select(actual / ARTISTS_ROW_H);
+    if(actual == top) {
+        int count = player_artist_count();
+        artists_select(direction > 0 ? (count > 0 ? count - 1 : 0) : 0);
+    }
+    else {
+        artists_select(actual / ARTISTS_ROW_H);
+    }
     artists_swipe_guard = lv_tick_get();
 }
 
@@ -7783,7 +7810,13 @@ static void songs_swipe_page(int direction)
 
     int actual = lv_obj_get_scroll_top(songs_list);
     if(actual < 0) actual = 0;
-    songs_select(actual / SONGS_ROW_H);
+    if(actual == top) {
+        int count = player_song_count();
+        songs_select(direction > 0 ? (count > 0 ? count - 1 : 0) : 0);
+    }
+    else {
+        songs_select(actual / SONGS_ROW_H);
+    }
     songs_swipe_guard = lv_tick_get();
 }
 
@@ -7798,11 +7831,21 @@ static bool ui_list_page(int direction)
         return true;
     }
     if(g_current_screen == SCR_ALBUMS) {
-        albums_swipe_page(direction);
+        if(albums_detail_open) {
+            focus_move(direction * (ALBUM_TRACK_ROWS - 1));
+        }
+        else {
+            albums_swipe_page(direction);
+        }
         return true;
     }
     if(g_current_screen == SCR_ARTISTS) {
-        artists_swipe_page(direction);
+        if(artists_detail_open) {
+            focus_move(direction * (ALBUM_TRACK_ROWS - 1));
+        }
+        else {
+            artists_swipe_page(direction);
+        }
         return true;
     }
     if(g_current_screen == SCR_SONGS) {
@@ -7811,6 +7854,10 @@ static bool ui_list_page(int direction)
     }
     if(g_current_screen == SCR_PLAYLISTS) {
         playlists_swipe_page(direction);
+        return true;
+    }
+    if(g_current_screen == SCR_SETTINGS && g_focus_count > 0) {
+        focus_move(direction * 6);
         return true;
     }
     return false;
@@ -8629,11 +8676,11 @@ void ui_apply_saved_settings(const ui_system_config_t * cfg)
     g_song_sort_field=cfg->song_sort_field>=0 && cfg->song_sort_field<SORT_FIELD_COUNT ? cfg->song_sort_field : 0;
     g_song_sort_desc=cfg->song_sort_desc!=0;
     g_album_sort_dirty=g_song_sort_dirty=true;
-    if(cfg->np_bg_mode >= NP_BG_THEME && cfg->np_bg_mode <= NP_BG_COVER_GRADIENT) {
-        g_np_bg_mode = (np_bg_mode_t)cfg->np_bg_mode;
+    if(cfg->np_bg_mode == NP_BG_THEME) {
+        g_np_bg_mode = NP_BG_THEME;
     }
-    else if(cfg->np_bg_mode == 3) {
-        /* Retire the Album wash/glow choice without losing saved preferences. */
+    else {
+        /* Retire legacy blurred/wash choices without losing saved preferences. */
         g_np_bg_mode = NP_BG_COVER_GRADIENT;
         g_system_config.np_bg_mode = NP_BG_COVER_GRADIENT;
     }
@@ -10858,6 +10905,8 @@ void ui_deinit(void)
     player_set_change_callback(NULL);
     lv_anim_delete(NULL, marquee_exec);
     g_marquee_label = NULL;
+    np_gradient_detach();
+    lv_image_cache_drop(&g_np_mesh_dsc);
 
     /* 1. Stop all LVGL timers created by MPD Remote before ELF unload */
     ui_del_timer(&g_clock_hold_timer);

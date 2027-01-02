@@ -33,5 +33,11 @@ void cover_gradient_scale_cpu(const uint8_t * input, unsigned width, unsigned he
  * The caller supplies a reusable LUT in PSRAM to keep the worker stack small. */
 void cover_gradient_finish(uint8_t * pixels, unsigned width, unsigned height,
                            uint32_t tint_rgb, uint8_t tint_opacity, uint16_t * lut);
+/* Scale B,G,R RGB888 directly into RGB565 with the same tint/dither LUT,
+ * requiring only an RGB565 output buffer when PSRAM is fragmented. */
+void cover_gradient_scale_finish_cpu(const uint8_t * input, unsigned width, unsigned height,
+                                     size_t stride, uint16_t * output,
+                                     unsigned out_width, unsigned out_height,
+                                     uint32_t tint_rgb, uint8_t tint_opacity, uint16_t * lut);
 
 #endif

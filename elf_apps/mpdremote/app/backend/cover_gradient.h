@@ -23,8 +23,10 @@ uint64_t cover_gradient_request(const void * pixels, size_t bytes, unsigned widt
                                 uint32_t tint_rgb, uint8_t tint_opacity);
 /* Poll/install between LVGL frames. The returned pixels stay immutable until
  * the UI polls a different ready result; two buffers keep worker writes away
- * from the currently displayed image. No LVGL calls occur in the worker. */
-cover_gradient_state_t cover_gradient_poll(uint64_t key, const uint16_t ** pixels);
+ * from the currently displayed image. No LVGL calls occur in the worker.
+ * *width and *height report the actual RGB565 buffer dimensions. */
+cover_gradient_state_t cover_gradient_poll(uint64_t key, const uint16_t ** pixels,
+                                           unsigned * width, unsigned * height);
 /* Drop pending work on page exit. Keep the last completed image cached. */
 void cover_gradient_cancel(void);
 void cover_gradient_deinit(void);

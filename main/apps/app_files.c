@@ -355,6 +355,7 @@ static void do_open_selected(void)
     if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count) return;
     const fm_entry_t *ent = &s_entries[s_selected];
     if (ent->is_up) {
+        hal_audio_play(HAL_SFX_BACK);
         do_up_dir();
         return;
     }
@@ -365,6 +366,7 @@ static void do_open_selected(void)
             ui_shell_toast("Path too long");
             return;
         }
+        hal_audio_play(HAL_SFX_CONFIRM);
         navigate_to(next, NULL);
         return;
     }
@@ -375,6 +377,7 @@ static void do_open_selected(void)
             ui_shell_toast("Path too long");
             return;
         }
+        hal_audio_play(HAL_SFX_CONFIRM);
         ui_shell_open_markdown_file(full);
     }
 }
@@ -462,41 +465,49 @@ static void confirm_text_modal(void)
     }
 
     fm_modal_kind_t kind = s_modal_kind;
-    close_modal();
 
     if (kind == FM_MODAL_MKDIR) {
         char full[FM_PATH_MAX];
         if (!path_join(full, sizeof(full), s_cwd, name)) {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("Path too long");
+            set_modal_err("Path too long");
             return;
         }
+        errno = 0;
         if (mkdir(full, 0775) == 0) {
+            close_modal();
             hal_audio_play(HAL_SFX_CONFIRM);
             if (is_inside_g3k(full)) g3k_nextcloud_notify_dirty();
             refresh_dir(name);
             render_preview();
         } else {
+            int merr = errno;
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("Create failed");
+            set_modal_err(merr == EEXIST ? "Already exists" : "Create failed");
         }
     } else if (kind == FM_MODAL_RENAME) {
         if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count ||
-            s_entries[s_selected].is_up) return;
+            s_entries[s_selected].is_up) {
+            close_modal();
+            return;
+        }
         char oldp[FM_PATH_MAX], newp[FM_PATH_MAX];
         if (!selected_full_path(oldp, sizeof(oldp)) ||
             !path_join(newp, sizeof(newp), s_cwd, name)) {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("Path too long");
+            set_modal_err("Path too long");
             return;
         }
-        if (strcmp(oldp, newp) == 0) return;
+        if (strcmp(oldp, newp) == 0) {
+            close_modal();
+            return;
+        }
         cancel_image_preview();
         if (s_prev_tmr) { lv_timer_delete(s_prev_tmr); s_prev_tmr = NULL; }
         ensure_img_io_mtx();
         if (s_img_io_mtx && xSemaphoreTake(s_img_io_mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("File busy");
+            set_modal_err("File busy");
             return;
         }
         int rrc = -1;
@@ -511,13 +522,15 @@ static void confirm_text_modal(void)
         }
         if (s_img_io_mtx) xSemaphoreGive(s_img_io_mtx);
         if (rrc == 0) {
+            close_modal();
             hal_audio_play(HAL_SFX_CONFIRM);
             if (is_inside_g3k(newp)) g3k_nextcloud_notify_dirty();
             refresh_dir(name);
             schedule_preview();
         } else {
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast((rerr == EBUSY || rerr == EACCES) ? "File busy" : "Rename failed");
+            set_modal_err(rerr == EEXIST ? "Already exists" :
+                          (rerr == EBUSY || rerr == EACCES) ? "File busy" : "Rename failed");
         }
     }
 }
@@ -785,14 +798,6 @@ static void open_text_modal(fm_modal_kind_t kind)
     lv_textarea_set_cursor_pos(s_modal_ta, LV_TEXTAREA_CURSOR_LAST);
     lv_obj_add_state(s_modal_ta, LV_STATE_FOCUSED);
 
-    /* Pre-allocated fixed-height error line (prevents dialog layout jitter) */
-    s_modal_err = lv_label_create(body);
-    lv_obj_set_size(s_modal_err, LV_PCT(100), 22);
-    lv_label_set_long_mode(s_modal_err, LV_LABEL_LONG_DOT);
-    lv_label_set_text(s_modal_err, "");
-    lv_obj_set_style_text_font(s_modal_err, f->mono_sm, 0);
-    lv_obj_set_style_text_color(s_modal_err, G3K_COL_DANGER, 0);
-
     lv_obj_t *btns = lv_obj_create(body);
     lv_obj_remove_flag(btns, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(btns, LV_PCT(100), LV_SIZE_CONTENT);
@@ -802,6 +807,16 @@ static void open_text_modal(fm_modal_kind_t kind)
     lv_obj_set_flex_flow(btns, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(btns, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(btns, 10, 0);
+
+    /* Inline error slot on left of footer row: zero extra height, zero jitter, zero scrollbar */
+    s_modal_err = lv_label_create(btns);
+    lv_obj_remove_flag(s_modal_err, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_grow(s_modal_err, 1);
+    lv_obj_set_height(s_modal_err, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(s_modal_err, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(s_modal_err, "");
+    lv_obj_set_style_text_font(s_modal_err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_modal_err, G3K_COL_DANGER, 0);
 
     g3k_ui_btn_outline(btns, "Cancel", on_modal_cancel_btn, NULL);
     g3k_ui_btn(btns, kind == FM_MODAL_MKDIR ? "Create" : "Rename", G3K_COL_FOCUS_BG, on_modal_ok_btn, NULL);
@@ -874,10 +889,8 @@ static void open_delete_modal(void)
     ui_shell_set_custom_input(del_modal_key_cb, NULL, s_modal_scrim);
 
     const g3k_hint_t h[] = {
-        { "Y/Del",   "Delete" },
-        { "N/Esc",   "Cancel" },
-        { "Up/Down", "Select" },
-        { "Enter",   "Confirm" },
+        { "Enter", "Confirm" },
+        { "Esc",   "Cancel" },
     };
     ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
 }
@@ -893,12 +906,12 @@ static void ctx_refresh(void *ud) { (void)ud; save_current_cursor(); refresh_dir
 static void open_files_ctx(void)
 {
     const g3k_ctx_item_t items[] = {
-        { "Open / Edit",         "Enter", ctx_open,    NULL, NULL },
-        { "New Folder",          "N",     ctx_mkdir,   NULL, NULL },
-        { "Rename",              "R",     ctx_rename,  NULL, NULL },
-        { "Delete",              "Del",   ctx_delete,  NULL, NULL },
-        { s_root_mode ? "Back to /Gadget3000" : "Switch to / SD Root", "/", ctx_scope, NULL, NULL },
-        { "Refresh",             "",      ctx_refresh, NULL, NULL },
+        { "Open",                                      "Enter", ctx_open,    NULL, NULL },
+        { "New Folder",                                "N",     ctx_mkdir,   NULL, NULL },
+        { "Rename",                                    "R",     ctx_rename,  NULL, NULL },
+        { "Delete",                                    "Del",   ctx_delete,  NULL, NULL },
+        { s_root_mode ? "Go to /Gadget3000" : "SD Root", "/",   ctx_scope,   NULL, NULL },
+        { "Refresh",                                   "",      ctx_refresh, NULL, NULL },
     };
     ui_shell_open_ctx("FILE MANAGER", items, sizeof(items) / sizeof(items[0]));
 }
@@ -991,7 +1004,7 @@ static void render_pathbar(void)
 
         for (int i = 0; i < nvis && i < 6; i++) {
             bool is_last = (i == nvis - 1);
-            if (i > 0) {
+            if (i > 0 && !(i == 1 && strcmp(segs[vis_idx[0]].label, "/") == 0)) {
                 lv_obj_t *sep = lv_label_create(s_crumb_bar);
                 lv_label_set_text(sep, "/");
                 lv_obj_set_style_text_font(sep, f->mono_sm, 0);
@@ -1035,12 +1048,12 @@ static void render_pathbar(void)
 static void update_right_status(void)
 {
     if (!hal_sdcard_is_mounted()) {
-        if (s_lbl_count) lv_label_set_text(s_lbl_count, "Offline");
-        ui_shell_set_status_right("SD Offline");
+        if (s_lbl_count) lv_label_set_text(s_lbl_count, "");
+        ui_shell_set_status_right("");
         return;
     }
-    size_t real_cnt = s_entry_count;
-    if (s_entries && real_cnt > 0 && s_entries[0].is_up) real_cnt--;
+    bool has_up = (s_entries && s_entry_count > 0 && s_entries[0].is_up);
+    size_t real_cnt = has_up ? (s_entry_count - 1) : s_entry_count;
 
     if (s_lbl_count) {
         char cstr[24];
@@ -1048,10 +1061,11 @@ static void update_right_status(void)
         lv_label_set_text(s_lbl_count, cstr);
     }
     char rstat[32];
-    if (s_entry_count > 0 && s_selected >= 0) {
-        snprintf(rstat, sizeof(rstat), "%d/%u", s_selected + 1, (unsigned)s_entry_count);
+    if (real_cnt > 0 && s_selected >= (has_up ? 1 : 0)) {
+        int real_idx = s_selected - (has_up ? 1 : 0) + 1;
+        snprintf(rstat, sizeof(rstat), "%d/%u", real_idx, (unsigned)real_cnt);
     } else {
-        snprintf(rstat, sizeof(rstat), "0/0");
+        rstat[0] = '\0';
     }
     ui_shell_set_status_right(rstat);
 }
@@ -1545,7 +1559,7 @@ static void render_file_preview(const fm_entry_t *ent, const char *full)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
     if (is_private_key_name(ent->name)) {
-        make_preview_msg(s_preview, "[Private key hidden]", G3K_COL_TEXT_MUTED);
+        make_preview_msg(s_preview, "Private key hidden", G3K_COL_TEXT_MUTED);
         return;
     }
     if (has_ext(ent->name, ".jpg") || has_ext(ent->name, ".jpeg")) {
@@ -1604,7 +1618,7 @@ static void render_file_preview(const fm_entry_t *ent, const char *full)
         }
         raw[w] = '\0';
         if (w == 0) {
-            lv_label_set_text(lbl, "(empty file)");
+            lv_label_set_text(lbl, "Empty file");
             lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_DIM, 0);
         } else {
             if (ent->size > FM_PREVIEW_BYTES) {
@@ -1613,7 +1627,7 @@ static void render_file_preview(const fm_entry_t *ent, const char *full)
                 char *out = fm_alloc(w + 64);
                 if (out) {
                     memcpy(out, raw, w);
-                    snprintf(out + w, 64, "\n\n--- Preview: first 4 KB of %s ---", szs);
+                    snprintf(out + w, 64, "\n\n--- Truncated (4 KB / %s) ---", szs);
                     lv_label_set_text(lbl, out);
                     free(out);
                 } else {
@@ -1669,7 +1683,6 @@ static void render_preview(void)
     s_img_buf = NULL;
 
     if (!hal_sdcard_is_mounted()) {
-        make_preview_msg(s_preview, "SD Card Offline", G3K_COL_TEXT_MUTED);
         return;
     }
     if (!s_entries || s_selected < 0 || (size_t)s_selected >= s_entry_count) {
@@ -1679,11 +1692,10 @@ static void render_preview(void)
 
     const fm_entry_t *ent = &s_entries[s_selected];
     if (ent->is_up) {
-        char par[FM_PATH_MAX], disp[FM_PATH_MAX], msg[FM_PATH_MAX + 32];
+        char par[FM_PATH_MAX], disp[FM_PATH_MAX];
         get_parent_dir(s_cwd, par, sizeof(par));
         fmt_display_path(par, disp, sizeof(disp));
-        snprintf(msg, sizeof(msg), "Parent directory\n\n%s", disp);
-        make_preview_msg(s_preview, msg, G3K_COL_TEXT_DIM);
+        make_preview_msg(s_preview, disp, G3K_COL_TEXT_DIM);
         return;
     }
 
@@ -1891,12 +1903,11 @@ static void refresh_dir(const char *focus_name)
 static void update_hints(void)
 {
     const g3k_hint_t hints[] = {
-        { "Up/Down", "Select" },
-        { "Enter",   "Open" },
-        { "Left",    "Up" },
-        { "/",       s_root_mode ? "Gadget3000" : "Root" },
-        { "Alt+Z",   "Menu" },
-        { "Esc",     "Exit" },
+        { "Enter", "Open" },
+        { "Left",  "Up" },
+        { "/",     s_root_mode ? "Gadget3000" : "Root" },
+        { "Alt+Z", "Menu" },
+        { "Esc",   "Home" },
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 }
@@ -1962,14 +1973,12 @@ static bool files_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
             return true;
         }
         if (lv_key == LV_KEY_ENTER) {
-            hal_audio_play(HAL_SFX_CONFIRM);
             do_open_selected();
             return true;
         }
         if (lv_key == LV_KEY_RIGHT) {
             if (s_entries && s_selected >= 0 && (size_t)s_selected < s_entry_count &&
                 s_entries[s_selected].is_dir && !s_entries[s_selected].is_up) {
-                hal_audio_play(HAL_SFX_NAV);
                 do_open_selected();
             }
             return true;

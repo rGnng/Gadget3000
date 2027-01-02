@@ -399,9 +399,7 @@ static void update_cell_bar(void)
     lv_textarea_set_text(s_cell_ta, s_cells[s_sel_r][s_sel_c]);
     s_updating_cell_bar = false;
     if (s_table) lv_obj_invalidate(s_table);
-    char st[24];
-    snprintf(st, sizeof(st), "Cell %s", ref);
-    ui_shell_set_status_right(st);
+    ui_shell_set_status_right("");
 }
 
 static void refresh_table_widget(void)
@@ -488,7 +486,7 @@ static void on_cell_commit(lv_event_t *e)
     const char *txt = lv_textarea_get_text(s_cell_ta);
     if (!valid_utf8_cell(txt)) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Cell max 63 bytes");
+        ui_shell_toast("Cell too long");
         return;
     }
     if (strcmp(txt, s_cells[s_sel_r][s_sel_c]) != 0) {
@@ -522,7 +520,7 @@ static void update_top_header(void)
 {
     const char *mode_str = (s_mode == MD_MODE_TABLE) ? "Sheet" : "Markdown";
     if (s_is_new_file) {
-        ui_shell_set_top_title(mode_str, s_doc_dirty ? "new file*" : "new file");
+        ui_shell_set_top_title(mode_str, s_doc_dirty ? "Untitled*" : "Untitled");
         return;
     }
     char short_name[64];
@@ -812,7 +810,7 @@ static bool load_file_path(const char *path)
             free(probe);
             ESP_LOGW(TAG, "Refused UTF-16/binary file '%s'", path);
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("UTF-16/binary not supported");
+            ui_shell_toast("Unsupported format");
             return false;
         }
         probe[rd] = '\0';
@@ -874,7 +872,7 @@ static bool load_file_path(const char *path)
         if (brd == 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF))) {
             ESP_LOGW(TAG, "Refused UTF-16 file '%s'", path);
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("UTF-16/binary not supported");
+            ui_shell_toast("Unsupported format");
             return false;
         }
     }
@@ -919,12 +917,12 @@ static bool write_document(const char *name)
 {
     if (s_doc_truncated) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Read-only: file was truncated");
+        ui_shell_toast("Read-only (truncated)");
         return false;
     }
     if (s_mode == MD_MODE_TABLE && !sync_doc_from_active_view()) {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Cell max 63 bytes");
+        ui_shell_toast("Cell too long");
         return false;
     }
     if (!hal_sdcard_is_mounted()) {
@@ -1009,9 +1007,7 @@ static bool write_document(const char *name)
         if (fd >= 0) { close(fd); unlink(tmp_path); }
         ESP_LOGE(TAG, "Save failed '%s': errno=%d (%s)", tmp_path, err_no, strerror(err_no));
         hal_audio_play(HAL_SFX_ERROR);
-        char emsg[64];
-        snprintf(emsg, sizeof(emsg), "Save failed (%d)", err_no);
-        ui_shell_toast(emsg);
+        ui_shell_toast(err_no == ENOSPC ? "Disk full" : "Save failed");
         return false;
     }
 
@@ -1058,7 +1054,7 @@ static bool write_document(const char *name)
             unlink(tmp_path);
             ESP_LOGE(TAG, "Backup rename failed '%s' -> '%s' (keeping original)", dst, bak_path);
             hal_audio_play(HAL_SFX_ERROR);
-            ui_shell_toast("Save backup failed");
+            ui_shell_toast("Save failed");
             return false;
         }
     }
@@ -1073,7 +1069,7 @@ static bool write_document(const char *name)
             ESP_LOGE(TAG, "Rename failed '%s' -> '%s' (kept recovery file(s))", tmp_path, dst);
         }
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Save rename failed");
+        ui_shell_toast("Save failed");
         return false;
     }
 
@@ -1128,6 +1124,7 @@ static void close_fn_dialog(bool restore_focus)
     }
     s_fn_sel_all   = false;
     s_fn_after_act = UNSAVED_ACT_NONE;
+    update_hints_for_mode();
     if (restore_focus) {
         restore_editor_focus();
     }
@@ -1173,7 +1170,7 @@ static void confirm_fn_dialog(void)
         const char *text = lv_textarea_get_text(s_fn_ta);
         if (strlen(text) >= sizeof(stem) || strchr(text, '/') || strchr(text, '\\')) {
             hal_audio_play(HAL_SFX_ERROR);
-            set_fn_err("Invalid or overly long filename");
+            set_fn_err("Invalid filename");
             return;
         }
         snprintf(stem, sizeof(stem), "%s", text);
@@ -1198,18 +1195,18 @@ static void confirm_fn_dialog(void)
         if (stat(dst, &st) == 0) {
             if (!S_ISREG(st.st_mode)) {
                 hal_audio_play(HAL_SFX_ERROR);
-                set_fn_err("Choose a different filename");
+                set_fn_err("Name is a folder");
                 return;
             }
             if (strcmp(s_confirm_overwrite, dst) != 0) {
                 snprintf(s_confirm_overwrite, sizeof(s_confirm_overwrite), "%s", dst);
                 hal_audio_play(HAL_SFX_ERROR);
-                set_fn_err("File exists. Save again to replace");
+                set_fn_err("Exists - Enter to replace");
                 return;
             }
         } else if (errno != ENOENT) {
             hal_audio_play(HAL_SFX_ERROR);
-            set_fn_err("Cannot check destination");
+            set_fn_err("SD read error");
             return;
         }
     }
@@ -1369,8 +1366,8 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     const g3k_fonts_t *f = g3k_fonts_get();
 
     s_fn_scrim = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(s_fn_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
-    lv_obj_align(s_fn_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(s_fn_scrim, G3K_SCREEN_W, G3K_CONTENT_H);
+    lv_obj_align(s_fn_scrim, LV_ALIGN_TOP_LEFT, 0, G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_fn_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_fn_scrim, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(s_fn_scrim, LV_OPA_60, 0);
@@ -1380,7 +1377,7 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     lv_obj_add_event_cb(s_fn_scrim, on_fn_scrim_click, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *box = lv_obj_create(s_fn_scrim);
-    lv_obj_set_size(box, 460, LV_SIZE_CONTENT);
+    lv_obj_set_size(box, 560, LV_SIZE_CONTENT);
     lv_obj_center(box);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
@@ -1391,7 +1388,7 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(box, save_now ? "SAVE FILE" : "RENAME", "ENTER", NULL);
+    g3k_ui_pane_hdr(box, save_now ? "SAVE FILE" : "RENAME", "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -1439,15 +1436,7 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     lv_obj_set_style_text_color(ext_lbl, G3K_COL_TEXT_MUTED, 0);
     lv_obj_center(ext_lbl);
 
-    /* Pre-allocated fixed-height error line (prevents dialog layout jitter) */
-    s_fn_err = lv_label_create(body);
-    lv_obj_set_size(s_fn_err, LV_PCT(100), 22);
-    lv_label_set_long_mode(s_fn_err, LV_LABEL_LONG_DOT);
-    lv_label_set_text(s_fn_err, "");
-    lv_obj_set_style_text_font(s_fn_err, f->mono_sm, 0);
-    lv_obj_set_style_text_color(s_fn_err, G3K_COL_DANGER, 0);
-
-    /* Action buttons for touch */
+    /* Action buttons for touch + left-aligned inline error slot (zero extra height/jitter) */
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -1458,8 +1447,17 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(acts, 8, 0);
 
+    s_fn_err = lv_label_create(acts);
+    lv_obj_remove_flag(s_fn_err, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_grow(s_fn_err, 1);
+    lv_obj_set_height(s_fn_err, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(s_fn_err, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(s_fn_err, "");
+    lv_obj_set_style_text_font(s_fn_err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_fn_err, G3K_COL_DANGER, 0);
+
     lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_fn_cancel_btn, NULL);
-    lv_obj_t *b_ok     = g3k_ui_btn(acts, save_now ? "Save" : "Rename", G3K_COL_ACCENT, on_fn_ok_btn, NULL);
+    lv_obj_t *b_ok     = g3k_ui_btn(acts, save_now ? "Save" : "Rename", G3K_COL_FOCUS_BG, on_fn_ok_btn, NULL);
     if (grp) {
         lv_group_remove_obj(b_cancel);
         lv_group_remove_obj(b_ok);
@@ -1468,6 +1466,11 @@ static void open_fn_dialog(bool save_now, unsaved_act_t after_act)
     s_fn_sel_all = true;
     apply_fn_sel_style();
     ui_shell_set_custom_input(fn_dialog_key_cb, fn_dialog_commit_cb, s_fn_scrim);
+    const g3k_hint_t mh[] = {
+        { "Enter", save_now ? "Save" : "Rename" },
+        { "Esc",   "Cancel" },
+    };
+    ui_shell_set_hints(mh, sizeof(mh) / sizeof(mh[0]));
 }
 
 static void do_save(void)
@@ -1502,6 +1505,7 @@ static void close_unsaved_dialog(void)
         lv_obj_delete(s_unsaved_scrim);
         s_unsaved_scrim = NULL;
         s_unsaved_list  = NULL;
+        update_hints_for_mode();
     }
 }
 
@@ -1570,8 +1574,8 @@ static void open_unsaved_dialog(unsaved_act_t act)
     s_unsaved_act = act;
 
     s_unsaved_scrim = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(s_unsaved_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
-    lv_obj_align(s_unsaved_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(s_unsaved_scrim, G3K_SCREEN_W, G3K_CONTENT_H);
+    lv_obj_align(s_unsaved_scrim, LV_ALIGN_TOP_LEFT, 0, G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_unsaved_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_unsaved_scrim, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(s_unsaved_scrim, LV_OPA_60, 0);
@@ -1581,7 +1585,7 @@ static void open_unsaved_dialog(unsaved_act_t act)
     lv_obj_add_event_cb(s_unsaved_scrim, on_unsaved_scrim_click, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *box = lv_obj_create(s_unsaved_scrim);
-    lv_obj_set_size(box, 380, 40 + 3 * 46 + 2);
+    lv_obj_set_size(box, 380, LV_SIZE_CONTENT);
     lv_obj_center(box);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
@@ -1593,11 +1597,10 @@ static void open_unsaved_dialog(unsaved_act_t act)
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(box, 0, 0);
 
-    g3k_ui_pane_hdr(box, "UNSAVED CHANGES", "ESC", NULL);
+    g3k_ui_pane_hdr(box, "UNSAVED CHANGES", "", NULL);
 
     s_unsaved_list = lv_obj_create(box);
-    lv_obj_set_size(s_unsaved_list, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_flex_grow(s_unsaved_list, 1);
+    lv_obj_set_size(s_unsaved_list, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_remove_flag(s_unsaved_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_unsaved_list, G3K_COL_CTX_BG, 0);
     lv_obj_set_style_bg_opa(s_unsaved_list, LV_OPA_COVER, 0);
@@ -1608,6 +1611,11 @@ static void open_unsaved_dialog(unsaved_act_t act)
     lv_obj_set_style_pad_row(s_unsaved_list, 0, 0);
 
     render_unsaved_rows();
+    const g3k_hint_t uh[] = {
+        { "Enter", "Confirm" },
+        { "Esc",   "Cancel" },
+    };
+    ui_shell_set_hints(uh, sizeof(uh) / sizeof(uh[0]));
 }
 
 bool app_markdown_busy(void)
@@ -1710,7 +1718,7 @@ static void open_file_picker_ctx(void *ud)
         }
         closedir(d);
     }
-    if (n == 0) { ui_shell_toast("No files in notes"); return; }
+    if (n == 0) { ui_shell_toast("No notes"); return; }
     ui_shell_open_picker("OPEN FILE", items, n);
 }
 
@@ -1747,32 +1755,30 @@ static void ctx_del_col(void *ud) { (void)ud; if (s_cols > 1) { s_cols--; if (s_
 
 static void open_md_ctx(void)
 {
+    g3k_ctx_item_t items[10];
+    size_t n = 0;
     if (s_mode == MD_MODE_TEXT) {
         g3k_state_lock();
         bool ren = g3k_state_get()->settings.md_render;
         g3k_state_unlock();
-        const g3k_ctx_item_t items[] = {
-            { "Save to SD",          "Ctrl+S",           ctx_save,             NULL },
-            { "Save As",             "",                 ctx_save_as,          NULL },
-            { "Rename",              "",                 ctx_rename,           NULL },
-            { "Markdown Render",     ren ? "On" : "Off", ctx_toggle_render,    NULL },
-            { "Open File",           "",                 open_file_picker_ctx, NULL },
-            { "New Document",        "",                 ctx_new,              NULL },
-        };
-        ui_shell_open_ctx("MARKDOWN", items, sizeof(items) / sizeof(items[0]));
+        items[n++] = (g3k_ctx_item_t){ "Save",            "Ctrl+S",           ctx_save,             NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Save As",         "",                 ctx_save_as,          NULL, NULL };
+        if (!s_is_new_file) items[n++] = (g3k_ctx_item_t){ "Rename", "", ctx_rename, NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Markdown Render", ren ? "On" : "Off", ctx_toggle_render,    NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Open File",       "",                 open_file_picker_ctx, NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "New Document",    "",                 ctx_new,              NULL, NULL };
+        ui_shell_open_ctx("MARKDOWN", items, n);
     } else {
-        const g3k_ctx_item_t items[] = {
-            { "Save to SD",          "Ctrl+S",           ctx_save,             NULL },
-            { "Save As",             "",                 ctx_save_as,          NULL },
-            { "Rename",              "",                 ctx_rename,           NULL },
-            { "Open File",           "",                 open_file_picker_ctx, NULL },
-            { "New Sheet",           "",                 ctx_new,              NULL },
-            { "Add Row",             "+R",               ctx_add_row,          NULL },
-            { "Delete Row",          "-R",               ctx_del_row,          NULL },
-            { "Add Column",          "+C",               ctx_add_col,          NULL },
-            { "Delete Column",       "-C",               ctx_del_col,          NULL },
-        };
-        ui_shell_open_ctx("SHEET", items, sizeof(items) / sizeof(items[0]));
+        items[n++] = (g3k_ctx_item_t){ "Save",          "Ctrl+S", ctx_save,             NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Save As",       "",       ctx_save_as,          NULL, NULL };
+        if (!s_is_new_file) items[n++] = (g3k_ctx_item_t){ "Rename", "", ctx_rename, NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Open File",     "",       open_file_picker_ctx, NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "New Sheet",     "",       ctx_new,              NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Add Row",       "",       ctx_add_row,          NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Delete Row",    "",       ctx_del_row,          NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Add Column",    "",       ctx_add_col,          NULL, NULL };
+        items[n++] = (g3k_ctx_item_t){ "Delete Column", "",       ctx_del_col,          NULL, NULL };
+        ui_shell_open_ctx("SHEET", items, n);
     }
 }
 

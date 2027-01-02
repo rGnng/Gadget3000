@@ -1725,14 +1725,12 @@ static void audit_negotiated_crypto(const ssh_worker_ctx_t *wctx, LIBSSH2_SESSIO
     }
 
     if (wlen > 0) {
-        /* OpenSSH / PuTTY style non-blocking warning in terminal + floating toast */
         char msg[320];
         snprintf(msg, sizeof(msg),
-                 "\x1b[33mWARNING: Legacy/weak SSH algorithm negotiated (%s) - connection is less secure.\x1b[0m\r\n",
+                 "\x1b[33mWARNING: Weak SSH crypto (%s)\x1b[0m\r\n",
                  weak);
         ssh_rx_str_ctx(wctx, msg);
         ESP_LOGW(TAG, "Weak SSH crypto negotiated: %s", weak);
-        ssh_queue_toast_ctx(wctx, "Warning: legacy SSH crypto");
     }
 }
 
@@ -2690,13 +2688,13 @@ static void update_chrome(bool force)
                 if (strcmp(s_rex_snap.blocks[i].id, s_rex_snap.block_id) == 0) { cur_i = i + 1; break; }
             }
             if (st == 3 && s_rex_snap.block_count > 0) {
-                snprintf(right, sizeof(right), "%.24s:%u  %s  REX %d/%d",
+                snprintf(right, sizeof(right), "%.24s:%u  %s  %d/%d",
                          s_active_prof.host,
                          (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
                          s_live_mode ? "LIVE" : "LINE",
                          cur_i > 0 ? cur_i : 1, s_rex_snap.block_count);
             } else {
-                snprintf(right, sizeof(right), "%.28s:%u  %s  REX",
+                snprintf(right, sizeof(right), "%.28s:%u  %s",
                          s_active_prof.host,
                          (unsigned)(s_active_prof.port ? s_active_prof.port : 22),
                          s_live_mode ? "LIVE" : "LINE");
@@ -2709,7 +2707,7 @@ static void update_chrome(bool force)
                      k_terms[s_term_idx < 3 ? s_term_idx : 1]);
         }
     } else {
-        snprintf(right, sizeof(right), "%s  %s", tel_m ? "TELNET" : "SSH2", s_live_mode ? "LIVE" : "LINE");
+        snprintf(right, sizeof(right), "%s  %s", tel_m ? "TELNET" : "SSH", s_live_mode ? "LIVE" : "LINE");
     }
     ui_shell_set_status_right(right);
 }
@@ -3315,11 +3313,11 @@ static void open_ssh_ctx(void)
         const g3k_ctx_item_t items[] = {
             { "Switch Pane",    pane_v,                        ctx_rex_panes,     NULL, NULL },
             { "Switch Session", sess_v,                        ctx_rex_sessions,  NULL, NULL },
-            { "New Window",     "+",                           ctx_rex_new_win,   NULL, NULL },
-            { "Split Pane",     "|",                           ctx_rex_new_split, NULL, NULL },
-            { "Close Pane",     "x",                           ctx_rex_close,     NULL, NULL },
+            { "New Window",     "",                            ctx_rex_new_win,   NULL, NULL },
+            { "Split Pane",     "",                            ctx_rex_new_split, NULL, NULL },
+            { "Close Pane",     "",                            ctx_rex_close,     NULL, NULL },
             { "Send Mode",      s_live_mode ? "Live" : "Line", ctx_live,          NULL, adj_live },
-            { "Send Ctrl+C",    "^C",                          ctx_ctrlc,         NULL, NULL },
+            { "Send Ctrl+C",    "",                            ctx_ctrlc,         NULL, NULL },
             { "Clear Screen",   "",                            ctx_clear,         NULL, NULL },
             { "Disconnect",     "",                            ctx_toggle_conn,   NULL, NULL },
         };
@@ -3327,14 +3325,17 @@ static void open_ssh_ctx(void)
         return;
     }
 
-    const g3k_ctx_item_t items[] = {
-        { s_running ? "Disconnect" : "Reconnect", "",                              ctx_toggle_conn, NULL, NULL },
-        { "Send Mode",    s_live_mode ? "Live" : "Line",                           ctx_live,        NULL, adj_live },
-        { "Send Ctrl+C",  "^C",                                                    ctx_ctrlc,       NULL, NULL },
-        { "Clear Screen", "",                                                      ctx_clear,       NULL, NULL },
-    };
-    ui_shell_open_ctx(is_rex_mode() ? "REX" : (is_telnet_mode() ? "TELNET" : "SECURE SHELL"),
-                      items, sizeof(items) / sizeof(items[0]));
+    g3k_ctx_item_t items[4];
+    size_t n = 0;
+    if (s_has_prof) {
+        items[n++] = (g3k_ctx_item_t){ s_running ? "Disconnect" : "Reconnect", "", ctx_toggle_conn, NULL, NULL };
+    }
+    items[n++] = (g3k_ctx_item_t){ "Send Mode", s_live_mode ? "Live" : "Line", ctx_live, NULL, adj_live };
+    if (s_has_prof) {
+        items[n++] = (g3k_ctx_item_t){ "Send Ctrl+C", "", ctx_ctrlc, NULL, NULL };
+    }
+    items[n++] = (g3k_ctx_item_t){ "Clear Screen", "", ctx_clear, NULL, NULL };
+    ui_shell_open_ctx(is_rex_mode() ? "REX" : (is_telnet_mode() ? "TELNET" : "SSH"), items, n);
 }
 
 static bool ssh_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
@@ -3582,7 +3583,7 @@ static void terminal_app_create(lv_obj_t *parent, bool telnet_mode)
     if (s_has_prof) {
         start_session();
     } else {
-        ssh_rx_str("No host selected. Press Alt+Q to add a host from Home.\r\n");
+        ssh_rx_str("No saved hosts. Add one from Home.\r\n");
     }
 
     ui_shell_set_app_key_cb(ssh_key_cb, NULL);

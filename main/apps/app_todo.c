@@ -122,6 +122,7 @@ static void do_toggle_selected(void)
 {
     if (!s_snap_info.matches_requested) {
         hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Not synced");
         return;
     }
     const g3k_caldav_task_t *t = selected_task();
@@ -137,6 +138,7 @@ static void do_delete_selected(void)
 {
     if (!s_snap_info.matches_requested) {
         hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Not synced");
         return;
     }
     const g3k_caldav_task_t *t = selected_task();
@@ -154,10 +156,9 @@ static void render_detail(void)
     if (!s_det_title || !s_det_meta || !s_det_desc) return;
     const g3k_caldav_task_t *t = selected_task();
     if (!t) {
-        lv_label_set_text(s_det_title, s_snap_info.list_name[0] ? s_snap_info.list_name : "ToDo");
-        lv_label_set_text(s_det_meta,
-            s_snap_info.matches_requested ? "Press N to create a task" : "Sync list (R) before editing");
-        lv_label_set_text(s_det_desc, "");
+        lv_label_set_text(s_det_title, "");
+        lv_label_set_text(s_det_meta,  "");
+        lv_label_set_text(s_det_desc,  "");
         return;
     }
 
@@ -179,7 +180,7 @@ static void render_detail(void)
         snprintf(meta + pos, sizeof(meta) - (size_t)pos, "  |  %s", cal_name);
     }
     lv_label_set_text(s_det_meta, meta);
-    lv_label_set_text(s_det_desc, t->description[0] ? t->description : "No notes.");
+    lv_label_set_text(s_det_desc, t->description[0] ? t->description : "");
 }
 
 static void style_task_row(int idx)
@@ -240,10 +241,10 @@ static void render_all(void)
             nc_cfg = (g3k_state_get()->nextcloud.url[0] && g3k_state_get()->nextcloud.username[0]);
             g3k_state_unlock();
             lv_label_set_text(s_lbl_empty,
-                !nc_cfg ? "Configure Nextcloud in Settings (Alt+Z)" :
-                (g3k_caldav_is_busy() ? "Syncing Nextcloud Tasks..." :
+                !nc_cfg ? "Nextcloud not configured" :
+                (g3k_caldav_is_busy() ? "" :
                 (!s_snap_info.matches_requested && s_snap_info.list_href[0]
-                    ? "List not synced yet (press R to retry)" : "No tasks")));
+                    ? "Not synced" : "No tasks")));
             lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
         }
         for (int i = 0; i < TODO_VIS_ROWS; i++) lv_obj_add_flag(s_row_box[i], LV_OBJ_FLAG_HIDDEN);
@@ -341,14 +342,28 @@ static void new_modal_commit_cb(const char *utf8, void *ctx)
     if (s_modal_ta && utf8 && utf8[0]) lv_textarea_add_text(s_modal_ta, utf8);
 }
 
+static void on_new_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_modal_scrim) {
+        hal_audio_play(HAL_SFX_BACK);
+        close_new_modal();
+    }
+}
+static void on_new_cancel_btn(lv_event_t *e) { (void)e; hal_audio_play(HAL_SFX_BACK); close_new_modal(); }
+static void on_new_ok_btn(lv_event_t *e)     { (void)e; confirm_new_modal(); }
+
 static void open_new_modal(void)
 {
     if (s_modal_scrim || !s_root) return;
     if (!s_snap_info.matches_requested) {
         hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Not synced");
         return;
     }
+    ui_shell_blur_input();
+    hal_audio_play(HAL_SFX_MENU);
     const g3k_fonts_t *f = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
 
     s_modal_scrim = lv_obj_create(lv_layer_top());
     lv_obj_set_size(s_modal_scrim, G3K_SCREEN_W, G3K_CONTENT_H);
@@ -358,9 +373,11 @@ static void open_new_modal(void)
     lv_obj_set_style_bg_opa(s_modal_scrim, LV_OPA_60, 0);
     lv_obj_set_style_border_width(s_modal_scrim, 0, 0);
     lv_obj_set_style_radius(s_modal_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_modal_scrim, 0, 0);
+    lv_obj_add_event_cb(s_modal_scrim, on_new_scrim_click, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *dlg = lv_obj_create(s_modal_scrim);
-    lv_obj_set_size(dlg, 560, 148);
+    lv_obj_set_size(dlg, 560, LV_SIZE_CONTENT);
     lv_obj_center(dlg);
     lv_obj_remove_flag(dlg, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(dlg, G3K_COL_CTX_BG, 0);
@@ -371,18 +388,34 @@ static void open_new_modal(void)
     lv_obj_set_style_pad_all(dlg, 0, 0);
     lv_obj_set_flex_flow(dlg, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(dlg, "NEW TASK", "Enter to save", NULL);
+    g3k_ui_pane_hdr(dlg, "NEW TASK", "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(dlg, G3K_COL_CTX_BG);
-    lv_obj_set_width(body, LV_PCT(100));
-    lv_obj_set_flex_grow(body, 1);
-    lv_obj_set_style_pad_all(body, 20, 0);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(body, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(body, 18, 0);
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(body, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(body, 14, 0);
 
-    s_modal_ta = g3k_ui_input(body, "Task title...", false);
+    s_modal_ta = g3k_ui_input(body, "Task title", false);
     lv_obj_set_width(s_modal_ta, LV_PCT(100));
     lv_obj_set_style_text_font(s_modal_ta, f->ui_md, 0);
+    lv_obj_add_state(s_modal_ta, LV_STATE_FOCUSED);
+    if (grp) lv_group_remove_obj(s_modal_ta);
+
+    lv_obj_t *btns = lv_obj_create(body);
+    lv_obj_remove_flag(btns, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(btns, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(btns, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(btns, 0, 0);
+    lv_obj_set_style_pad_all(btns, 0, 0);
+    lv_obj_set_flex_flow(btns, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(btns, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(btns, 10, 0);
+
+    lv_obj_t *bc = g3k_ui_btn_outline(btns, "Cancel", on_new_cancel_btn, NULL);
+    lv_obj_t *bo = g3k_ui_btn(btns, "Create", G3K_COL_FOCUS_BG, on_new_ok_btn, NULL);
+    if (grp) { lv_group_remove_obj(bc); lv_group_remove_obj(bo); }
 
     ui_shell_set_custom_input(new_modal_key_cb, new_modal_commit_cb, s_modal_scrim);
     const g3k_hint_t mh[] = { { "Enter", "Create" }, { "Esc", "Cancel" } };
@@ -408,6 +441,7 @@ static void open_list_picker(void)
     size_t cnt = g3k_caldav_get_vtodo_lists(lists, G3K_CALDAV_MAX_LISTS);
     if (cnt == 0) {
         hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("No task lists");
         g3k_caldav_sync_tasks_async();
         return;
     }
@@ -426,7 +460,7 @@ static void open_list_picker(void)
         items[i].user_data = (void *)(uintptr_t)i;
         items[i].adj_cb = NULL;
     }
-    ui_shell_open_picker("SELECT TASKS LIST", items, n);
+    ui_shell_open_picker("TASK LISTS", items, n);
 }
 
 static void ctx_new(void *ud)    { (void)ud; open_new_modal(); }

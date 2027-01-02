@@ -193,13 +193,15 @@ static int cmp_str(const void *a, const void *b)
 
 /* Only hold the display lock while publishing progress. A closed or rebuilt
  * Dictionary screen no longer owns this worker, even if it reuses the widgets. */
-static bool show_load_step(uint32_t id, int current, int total, const char *step, const char *name)
+static bool show_load_step(uint32_t id, int current, int total, const char *name)
 {
     bsp_display_lock(0);
     bool active = id == s_load_id && s_root;
     if (active) {
+        lv_label_set_text(s_hero_title, "Loading...");
         lv_label_set_text_fmt(s_hero_dict, "%d / %d", current, total);
-        lv_label_set_text_fmt(s_hero_phon, "%s %s...", step, name);
+        lv_label_set_text(s_hero_phon, name);
+        lv_obj_remove_flag(s_hero_phon, LV_OBJ_FLAG_HIDDEN);
     }
     bsp_display_unlock();
     return active;
@@ -212,16 +214,16 @@ static void load_dicts_task(void *arg)
     uint8_t *jp_ttf_buf = NULL;
     size_t   jp_ttf_sz  = 0;
     int n = 0, loaded = 0;
-    const char *error = "No dictionary files in " G3K_DIR_DICT "/";
+    const char *error = "No dictionaries";
     char names[DICT_MAX_FILES][96];
 
     if (!hal_sdcard_is_mounted()) {
-        error = "SD card unavailable";
+        error = "No SD card";
         goto finish;
     }
     DIR *d = opendir(G3K_DIR_DICT);
     if (!d) {
-        error = "Cannot open " G3K_DIR_DICT "/";
+        error = "No dictionaries";
         goto finish;
     }
     struct dirent *ent;
@@ -237,13 +239,12 @@ static void load_dicts_task(void *arg)
     qsort(names, (size_t)n, sizeof(names[0]), cmp_str);
     dicts = calloc((size_t)n, sizeof(*dicts));
     if (!dicts) {
-        error = "Not enough memory to load dictionaries";
+        error = "Out of memory";
         goto finish;
     }
 
-    error = "Could not read the dictionary files";
+    error = "Read error";
     for (int i = 0; i < n; i++) {
-        if (!show_load_step(id, i + 1, n, "Opening", names[i])) break;
         char path[256];
         snprintf(path, sizeof(path), G3K_DIR_DICT "/%.*s", (int)sizeof(names[i]) - 1, names[i]);
         FILE *fp = fopen(path, "rb");
@@ -259,20 +260,19 @@ static void load_dicts_task(void *arg)
         hdr.short_name[sizeof(hdr.short_name) - 1] = '\0';
         hdr.full_name[sizeof(hdr.full_name) - 1] = '\0';
         const char *name = hdr.full_name[0] ? hdr.full_name : names[i];
-        if (!show_load_step(id, i + 1, n, "Loading index for", name)) {
+        if (!show_load_step(id, i + 1, n, name)) {
             fclose(fp);
             break;
         }
         uint32_t *offs = ps_alloc((size_t)hdr.entry_count * sizeof(*offs));
         g3k_dict_blk_t *blks = ps_alloc((size_t)hdr.block_count * sizeof(*blks));
         if (!offs || !blks) {
-            error = "Not enough memory to load dictionaries";
+            error = "Out of memory";
             free(offs); free(blks); fclose(fp);
             continue;
         }
         bool ok = fseek(fp, (long)hdr.offsets_off, SEEK_SET) == 0 &&
                   fread(offs, sizeof(*offs), hdr.entry_count, fp) == hdr.entry_count &&
-                  show_load_step(id, i + 1, n, "Loading block table for", name) &&
                   fseek(fp, (long)hdr.blocks_tbl_off, SEEK_SET) == 0 &&
                   fread(blks, sizeof(*blks), hdr.block_count, fp) == hdr.block_count;
         fclose(fp);
@@ -833,6 +833,8 @@ static void update_query_bar(void)
     if (s_lbl_scope) {
         if (s_load_state != LOAD_READY) {
             lv_label_set_text(s_lbl_scope, "...");
+        } else if (s_dict_n == 0) {
+            lv_label_set_text(s_lbl_scope, "-");
         } else if (s_scope < 0) {
             char b[24];
             snprintf(b, sizeof(b), "ALL %d", s_dict_n);
@@ -851,9 +853,8 @@ static void render_list_slots(void)
     if (s_hit_n == 0) {
         if (s_lbl_empty) {
             const char *empty_txt =
-                s_load_state != LOAD_READY ? "Loading dictionaries..." :
-                s_dict_n == 0 ? "No dictionaries loaded" :
-                (s_query[0] ? ((s_search_dirty || s_search_busy) ? "" : "No matches") : "");
+                (s_load_state == LOAD_READY && s_dict_n > 0 && s_query[0] && !s_search_dirty && !s_search_busy)
+                ? "No matches" : "";
             if (empty_txt[0]) {
                 lv_label_set_text(s_lbl_empty, empty_txt);
                 lv_obj_remove_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN);
@@ -964,23 +965,26 @@ static void render_def_slots(void)
         lv_obj_set_style_text_font(s_hero_title, f->ui_xl, 0);
         lv_obj_set_style_text_font(s_hero_dict, f->mono_sm, 0);
         lv_obj_set_style_text_font(s_hero_phon, f->ui_sm, 0);
-        lv_label_set_text(s_hero_title, "Dictionary");
+        if (s_load_state != LOAD_READY) {
+            lv_label_set_text(s_hero_title, "Loading...");
+        } else {
+            lv_label_set_text(s_hero_title, s_load_error ? s_load_error : "No dictionaries");
+        }
         lv_label_set_text(s_hero_dict, "");
         lv_label_set_text(s_hero_pos, "");
-        lv_label_set_text(s_hero_phon, s_load_error ? s_load_error : "Scanning " G3K_DIR_DICT "/...");
+        lv_label_set_text(s_hero_phon, "");
+        lv_obj_add_flag(s_hero_phon, LV_OBJ_FLAG_HIDDEN);
         for (int i = 0; i < DICT_DEF_SLOTS; i++) lv_obj_add_flag(s_def_slot[i], LV_OBJ_FLAG_HIDDEN);
         if (s_def_thumb) lv_obj_add_flag(s_def_thumb, LV_OBJ_FLAG_HIDDEN);
         return;
     }
 
     if (s_hit_n == 0 || s_sel < 0 || s_sel >= s_hit_n) {
-        lv_obj_set_style_text_font(s_hero_title, f->ui_xl, 0);
-        lv_obj_set_style_text_font(s_hero_dict, f->mono_sm, 0);
-        lv_obj_set_style_text_font(s_hero_phon, f->ui_sm, 0);
-        lv_label_set_text(s_hero_title, "Dictionary");
+        lv_label_set_text(s_hero_title, "");
         lv_label_set_text(s_hero_dict, "");
         lv_label_set_text(s_hero_pos, "");
-        lv_label_set_text(s_hero_phon, "Ready");
+        lv_label_set_text(s_hero_phon, "");
+        lv_obj_add_flag(s_hero_phon, LV_OBJ_FLAG_HIDDEN);
         for (int i = 0; i < DICT_DEF_SLOTS; i++) lv_obj_add_flag(s_def_slot[i], LV_OBJ_FLAG_HIDDEN);
         if (s_def_thumb) lv_obj_add_flag(s_def_thumb, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -990,15 +994,21 @@ static void render_def_slots(void)
     const dict_handle_t *dh = &s_dicts[hit->dict_idx];
     lv_obj_set_style_text_font(s_hero_title, (s_has_jp_fonts && hit->is_ja) ? s_jp_fonts.ui_xl : f->ui_xl, 0);
     lv_obj_set_style_text_font(s_hero_dict, (s_has_jp_fonts && dh->hdr.reserved[0] != 0) ? s_jp_fonts.mono_sm : f->mono_sm, 0);
-    lv_obj_set_style_text_font(s_hero_phon, (s_has_jp_fonts && (s_def_phon[0] ? s_def_phon_ja : hit->is_ja)) ? s_jp_fonts.ui_sm : f->ui_sm, 0);
+    lv_obj_set_style_text_font(s_hero_phon, (s_has_jp_fonts && s_def_phon_ja) ? s_jp_fonts.ui_sm : f->ui_sm, 0);
     lv_label_set_text(s_hero_title, hit->title);
     lv_label_set_text(s_hero_dict, dh->hdr.full_name);
-    lv_label_set_text(s_hero_phon, s_def_phon[0] ? s_def_phon : dh->hdr.short_name);
+    if (s_def_phon[0]) {
+        lv_label_set_text(s_hero_phon, s_def_phon);
+        lv_obj_remove_flag(s_hero_phon, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_label_set_text(s_hero_phon, "");
+        lv_obj_add_flag(s_hero_phon, LV_OBJ_FLAG_HIDDEN);
+    }
 
     if (s_def_top < 0) s_def_top = 0;
     if (s_line_n > 0 && s_def_top >= s_line_n) s_def_top = s_line_n - 1;
 
-    if (s_line_n > 0) {
+    if (s_line_n > DICT_DEF_SLOTS) {
         char pstr[24];
         snprintf(pstr, sizeof(pstr), "%d/%d", s_def_top + 1, s_line_n);
         lv_label_set_text(s_hero_pos, pstr);
@@ -1713,7 +1723,7 @@ void app_dict_create(lv_obj_t *parent)
     s_search_tmr    = lv_timer_create(search_debounce_cb, 40, NULL);
     if (s_search_tmr) {
         lv_timer_pause(s_search_tmr);
-        lv_obj_add_event_cb(s_hero_phon, loading_label_drawn, LV_EVENT_DRAW_POST_END, NULL);
+        lv_obj_add_event_cb(s_root, loading_label_drawn, LV_EVENT_DRAW_POST_END, NULL);
     } else {
         s_load_state = LOAD_READY;
         s_scope = -1;

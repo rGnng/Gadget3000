@@ -139,10 +139,10 @@ static void check_calendar(lv_obj_t *parent)
     lv_obj_t *cell = s_cells[s_first + 28];
     lv_obj_t *event = lv_obj_get_child(s_month_list, 1);
     assert(event && !lv_obj_is_hidden(s_month_list));
-    assert(!strcmp(lv_label_get_text(lv_obj_get_child(cell, 0)), "29\n*"));
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(cell, 0)), "29"));
+    assert(!lv_obj_is_hidden(lv_obj_get_child(cell, 1)));
     move_day(1);
     assert(s_day == 29 && lv_obj_is_hidden(s_month_list));
-    assert(lv_obj_get_child(s_month_list, 1) == event);
     move_day(1);
     assert(s_month == 3 && s_day == 1 && !lv_obj_is_clickable(s_cells[0]));
     lv_obj_send_event(cell, LV_EVENT_CLICKED, NULL);

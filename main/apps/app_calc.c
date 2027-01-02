@@ -33,9 +33,11 @@ static lv_obj_t *s_root      = NULL;
 static lv_obj_t *s_lbl_mode  = NULL;
 static lv_obj_t *s_lbl_expr  = NULL;
 static lv_obj_t *s_lbl_res   = NULL;
-static lv_obj_t *s_lbl_hex   = NULL;
-static lv_obj_t *s_lbl_bin   = NULL;
-static lv_obj_t *s_hist_box  = NULL;
+static lv_obj_t *s_lbl_hex     = NULL;
+static lv_obj_t *s_lbl_bin     = NULL;
+static lv_obj_t *s_hist_box    = NULL;
+static lv_obj_t *s_lbl_deg_btn = NULL;
+static bool      s_res_is_err  = false;
 
 static char        s_expr[CALC_EXPR_MAX] = "";
 static char        s_res_str[48]         = "0";
@@ -135,7 +137,7 @@ static double parse_primary(eval_ctx_t *c)
         if (strcmp(id, "exp") == 0)   return exp(arg);
         if (strcmp(id, "abs") == 0)   return fabs(arg);
 
-        set_err(c, "Unknown fn");
+        set_err(c, "Unknown func");
         return 0.0;
     }
 
@@ -247,8 +249,12 @@ static void eval_current(bool record_hist)
     if (!ctx.err && *ctx.p != '\0') set_err(&ctx, "Syntax error");
 
     if (ctx.err) {
-        if (record_hist) snprintf(s_res_str, sizeof(s_res_str), "ERR: %.40s", ctx.errmsg);
+        if (record_hist) {
+            snprintf(s_res_str, sizeof(s_res_str), "%.44s", ctx.errmsg);
+            s_res_is_err = true;
+        }
     } else {
+        s_res_is_err = false;
         fmt_double(v, s_res_str, sizeof(s_res_str));
         if (record_hist) {
             s_ans = v;
@@ -296,42 +302,59 @@ static void do_clear(void)
 {
     s_expr[0] = '\0';
     snprintf(s_res_str, sizeof(s_res_str), "0");
+    s_res_is_err = false;
     s_just_eval = false;
     update_display();
 }
 
 static void update_display(void)
 {
+    const g3k_fonts_t *f = g3k_fonts_get();
     if (s_lbl_mode) {
-        char m[64];
-        char mval[24];
-        fmt_double(s_mem, mval, sizeof(mval));
-        snprintf(m, sizeof(m), "%s   |   MEM: %s", s_deg ? "DEG" : "RAD", mval);
-        lv_label_set_text(s_lbl_mode, m);
+        if (s_mem != 0.0) {
+            char m[64], mval[24];
+            fmt_double(s_mem, mval, sizeof(mval));
+            snprintf(m, sizeof(m), "%s  |  MEM %s", s_deg ? "DEG" : "RAD", mval);
+            lv_label_set_text(s_lbl_mode, m);
+        } else {
+            lv_label_set_text(s_lbl_mode, s_deg ? "DEG" : "RAD");
+        }
     }
+    if (s_lbl_deg_btn) lv_label_set_text(s_lbl_deg_btn, s_deg ? "DEG" : "RAD");
     if (s_lbl_expr) lv_label_set_text(s_lbl_expr, s_expr[0] ? s_expr : " ");
-    if (s_lbl_res)  lv_label_set_text(s_lbl_res, s_res_str);
+    if (s_lbl_res) {
+        lv_obj_set_style_text_font(s_lbl_res, s_res_is_err ? f->ui_lg : f->ui_xl, 0);
+        lv_obj_set_style_text_color(s_lbl_res, s_res_is_err ? G3K_COL_DANGER : G3K_COL_TEXT, 0);
+        lv_label_set_text(s_lbl_res, s_res_str);
+    }
 
     if (s_lbl_hex || s_lbl_bin) {
+        bool idle_zero = (!s_expr[0] && s_ans == 0.0);
         eval_ctx_t ctx = { .p = s_expr, .err = false };
         double v = s_expr[0] ? parse_expr(&ctx) : s_ans;
         skip_ws(&ctx);
-        if (!ctx.err && (!s_expr[0] || *ctx.p == '\0') &&
+        if (!idle_zero && !ctx.err && (!s_expr[0] || *ctx.p == '\0') &&
             isfinite(v) && fabs(v) < 2147483647.0 && fabs(v - round(v)) < 1e-9) {
             int64_t iv = llround(v);
             uint32_t uv = (uint32_t)iv;
-            char bin[40];
-            int bp = 0;
-            for (int b = 15; b >= 0; b--) {
-                bin[bp++] = ((uv >> b) & 1) ? '1' : '0';
-                if (b > 0 && (b % 4) == 0) bin[bp++] = ' ';
-            }
-            bin[bp] = '\0';
-            char htxt[32], btxt[48];
-            snprintf(htxt, sizeof(htxt), "HEX: 0x%lX", (unsigned long)uv);
-            snprintf(btxt, sizeof(btxt), "BIN16: %s", bin);
+            char htxt[32];
+            snprintf(htxt, sizeof(htxt), "0x%lX", (unsigned long)uv);
             if (s_lbl_hex) lv_label_set_text(s_lbl_hex, htxt);
-            if (s_lbl_bin) lv_label_set_text(s_lbl_bin, btxt);
+            if (s_lbl_bin) {
+                if (iv >= -32768 && iv <= 65535) {
+                    char bin[40], btxt[48];
+                    int bp = 0;
+                    for (int b = 15; b >= 0; b--) {
+                        bin[bp++] = ((uv >> b) & 1) ? '1' : '0';
+                        if (b > 0 && (b % 4) == 0) bin[bp++] = ' ';
+                    }
+                    bin[bp] = '\0';
+                    snprintf(btxt, sizeof(btxt), "BIN16  %s", bin);
+                    lv_label_set_text(s_lbl_bin, btxt);
+                } else {
+                    lv_label_set_text(s_lbl_bin, " ");
+                }
+            }
         } else {
             if (s_lbl_hex) lv_label_set_text(s_lbl_hex, " ");
             if (s_lbl_bin) lv_label_set_text(s_lbl_bin, " ");
@@ -374,10 +397,10 @@ static void on_pad_btn(lv_event_t *e)
 {
     const char *act = (const char *)lv_event_get_user_data(e);
     if (!act) return;
-    hal_audio_play(HAL_SFX_NAV);
 
-    if (strcmp(act, "=") == 0)          { hal_audio_play(HAL_SFX_CONFIRM); eval_current(true); }
-    else if (strcmp(act, "AC") == 0)    { do_clear(); }
+    if (strcmp(act, "=") == 0)          { hal_audio_play(HAL_SFX_CONFIRM); eval_current(true); return; }
+    hal_audio_play(HAL_SFX_NAV);
+    if (strcmp(act, "AC") == 0)         { do_clear(); }
     else if (strcmp(act, "DEL") == 0)   { do_backspace(); }
     else if (strcmp(act, "DEG") == 0)   { s_deg = !s_deg; eval_current(false); }
     else if (strcmp(act, "M+") == 0)    { s_mem += s_ans; update_display(); }
@@ -396,7 +419,7 @@ static void open_calc_ctx(void)
 {
     const g3k_ctx_item_t items[] = {
         { "Angle Unit",    s_deg ? "DEG" : "RAD", ctx_deg,   NULL, NULL },
-        { "Clear Memory",  "MC",                  ctx_clr_m, NULL, NULL },
+        { "Clear Memory",  "",                    ctx_clr_m, NULL, NULL },
         { "Clear History", "",                    ctx_clr_h, NULL, NULL },
     };
     ui_shell_open_ctx("CALCULATOR", items, sizeof(items) / sizeof(items[0]));
@@ -503,7 +526,7 @@ void app_calc_create(lv_obj_t *parent)
     lv_obj_set_style_pad_row(right, 8, 0);
 
     static const struct { const char *lbl; const char *tok; bool hi; } k_pad[7][6] = {
-        { {"sin","sin(",0}, {"cos","cos(",0}, {"tan","tan(",0}, {"ln","ln(",0}, {"log","log(",0}, {"DEG/RAD","DEG",0} },
+        { {"sin","sin(",0}, {"cos","cos(",0}, {"tan","tan(",0}, {"ln","ln(",0}, {"log","log(",0}, {"DEG","DEG",0} },
         { {"asin","asin(",0}, {"acos","acos(",0}, {"atan","atan(",0}, {"sqrt","sqrt(",0}, {"x^y","^",0}, {"x!","!",0} },
         { {"(","(",0}, {")",")",0}, {"pi","pi",0}, {"e","e",0}, {"Ans","Ans",0}, {"DEL","DEL",0} },
         { {"7","7",0}, {"8","8",0}, {"9","9",0}, {"/","/",0}, {"M+","M+",0}, {"MR","MR",0} },
@@ -541,11 +564,12 @@ void app_calc_create(lv_obj_t *parent)
             lv_obj_center(lbl);
             lv_obj_set_style_text_font(lbl, f->mono_md, 0);
             lv_obj_set_style_text_color(lbl, k_pad[r][c].hi ? G3K_COL_FOCUS_FG : G3K_COL_TEXT, 0);
+            if (r == 0 && c == 5) s_lbl_deg_btn = lbl;
         }
     }
 
     const g3k_hint_t hints[] = {
-        { "Enter", "Eval" },
+        { "Enter", "=" },
         { "Tab",   "DEG/RAD" },
         { "Esc",   "Clear/Home" },
         { "Alt+Z", "Menu" },
@@ -560,5 +584,5 @@ void app_calc_create(lv_obj_t *parent)
 void app_calc_destroy(void)
 {
     ui_shell_set_app_key_cb(NULL, NULL);
-    s_root = s_lbl_mode = s_lbl_expr = s_lbl_res = s_lbl_hex = s_lbl_bin = s_hist_box = NULL;
+    s_root = s_lbl_mode = s_lbl_expr = s_lbl_res = s_lbl_hex = s_lbl_bin = s_hist_box = s_lbl_deg_btn = NULL;
 }

@@ -425,13 +425,13 @@ static void update_hud(bool force)
         if (s_has_signal) {
             uint16_t w = s_cur_w ? s_cur_w : (s_mode_cnt > 0 ? s_modes[s_mode_idx].width : 0);
             uint16_t h = s_cur_h ? s_cur_h : (s_mode_cnt > 0 ? s_modes[s_mode_idx].height : 0);
-            snprintf(buf, sizeof(buf), "KVM %ux%u %lu FPS",
+            snprintf(buf, sizeof(buf), "%ux%u %lu FPS",
                      (unsigned)w, (unsigned)h, (unsigned long)s_fps);
         } else if (hal_usb_uvc_is_present() && s_mode_cnt > 0 && s_mode_idx < s_mode_cnt) {
-            snprintf(buf, sizeof(buf), "KVM %ux%u",
+            snprintf(buf, sizeof(buf), "%ux%u  NO SIG",
                      (unsigned)s_modes[s_mode_idx].width, (unsigned)s_modes[s_mode_idx].height);
         } else {
-            snprintf(buf, sizeof(buf), "KVM");
+            snprintf(buf, sizeof(buf), "NO VIDEO");
         }
         if (force || strcmp(buf, s_last_hud_l) != 0) {
             snprintf(s_last_hud_l, sizeof(s_last_hud_l), "%s", buf);
@@ -540,7 +540,7 @@ static void capture_photo(void)
         ui_shell_flash_edge();
     } else {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Write error");
+        ui_shell_toast("Save failed");
     }
     free(copy);
 }
@@ -639,11 +639,21 @@ static void ctx_baud_adj(int delta, char *out, size_t sz, void *ud)
     snprintf(out, sz, "%lu", (unsigned long)s_kvm_baud);
 }
 
-static void ctx_cad(void *ud)    { (void)ud; ch9329_send_key_tap(HAL_MOD_LCTRL | HAL_MOD_LALT, 0x4C); ui_shell_toast("Sent Ctrl+Alt+Del"); }
-static void ctx_alttab(void *ud) { (void)ud; ch9329_send_key_tap(HAL_MOD_LALT, 0x2B); }
-static void ctx_altf4(void *ud)  { (void)ud; ch9329_send_key_tap(HAL_MOD_LALT, 0x3D); }
-static void ctx_win(void *ud)    { (void)ud; ch9329_send_key_tap(HAL_MOD_LGUI, 0x00); }
-static void ctx_reset(void *ud)  { (void)ud; ch9329_release_all(); ch9329_reset(); ui_shell_toast("HID reset"); }
+static bool require_hid_open(void)
+{
+    if (!ch9329_is_open()) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("HID offline");
+        return false;
+    }
+    return true;
+}
+
+static void ctx_cad(void *ud)    { (void)ud; if (!require_hid_open()) return; ch9329_send_key_tap(HAL_MOD_LCTRL | HAL_MOD_LALT, 0x4C); }
+static void ctx_alttab(void *ud) { (void)ud; if (!require_hid_open()) return; ch9329_send_key_tap(HAL_MOD_LALT, 0x2B); }
+static void ctx_altf4(void *ud)  { (void)ud; if (!require_hid_open()) return; ch9329_send_key_tap(HAL_MOD_LALT, 0x3D); }
+static void ctx_win(void *ud)    { (void)ud; if (!require_hid_open()) return; ch9329_send_key_tap(HAL_MOD_LGUI, 0x00); }
+static void ctx_reset(void *ud)  { (void)ud; if (!require_hid_open()) return; ch9329_release_all(); ch9329_reset(); }
 
 static void open_kvm_ctx(void)
 {
@@ -661,14 +671,14 @@ static void open_kvm_ctx(void)
     g3k_ctx_item_t items[14];
     size_t n = 0;
     items[n++] = (g3k_ctx_item_t){ s_fullscreen ? "Exit Fullscreen" : "Fullscreen", "", ctx_fs, NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Mouse Mode",        s_ctx_mouse_r, ctx_mouse_toggle, NULL, ctx_mouse_adj };
-    items[n++] = (g3k_ctx_item_t){ "Baud Rate",         s_ctx_baud_r,  ctx_baud_cycle,   NULL, ctx_baud_adj };
-    items[n++] = (g3k_ctx_item_t){ "Ctrl+Alt+Del",      "Send",        ctx_cad,          NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Alt+Tab",           "Send",        ctx_alttab,       NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Alt+F4",            "Send",        ctx_altf4,        NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Win / Super",       "Send",        ctx_win,          NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Capture Screenshot","DCIM",        ctx_capture,      NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Reset HID",         "CH9329",      ctx_reset,        NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Mouse Mode",   s_ctx_mouse_r, ctx_mouse_toggle, NULL, ctx_mouse_adj };
+    items[n++] = (g3k_ctx_item_t){ "Baud Rate",    s_ctx_baud_r,  ctx_baud_cycle,   NULL, ctx_baud_adj };
+    items[n++] = (g3k_ctx_item_t){ "Ctrl+Alt+Del", "",            ctx_cad,          NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Alt+Tab",      "",            ctx_alttab,       NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Alt+F4",       "",            ctx_altf4,        NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Win",          "",            ctx_win,          NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Screenshot",   "",            ctx_capture,      NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Reset HID",    "",            ctx_reset,        NULL, NULL };
 
     size_t max_res = (14 - n);
     if (s_mode_cnt < max_res) max_res = s_mode_cnt;

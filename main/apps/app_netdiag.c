@@ -2,9 +2,11 @@
 #include "core/fonts.h"
 #include "core/theme.h"
 #include "core/sys_state.h"
+#include "core/nextcloud.h"
 #include "ui/ui_shell.h"
 #include "hal/hal_audio.h"
 #include "hal/hal_input.h"
+#include "hal/hal_sdcard.h"
 #include "app_config.h"
 
 #include <arpa/inet.h>
@@ -19,6 +21,7 @@
 #include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
@@ -47,15 +50,16 @@ typedef enum {
 static const struct {
     const char *num;
     const char *name;
+    const char *slug;
     bool        needs_target;
 } k_tools[TOOL_COUNT] = {
-    { "1", "Net Info",   false },
-    { "2", "Ping",       true  },
-    { "3", "NSLookup",   true  },
-    { "4", "Traceroute", true  },
-    { "5", "Port Scan",  true  },
-    { "6", "HTTP Probe", true  },
-    { "7", "LAN Scan",   false },
+    { "1", "Net Info",   "info",       false },
+    { "2", "Ping",       "ping",       true  },
+    { "3", "NSLookup",   "nslookup",   true  },
+    { "4", "Traceroute", "traceroute", true  },
+    { "5", "Port Scan",  "portscan",   true  },
+    { "6", "HTTP Probe", "http",       true  },
+    { "7", "LAN Scan",   "lanscan",    false },
 };
 
 /* ==================== LOG RING & STATE ==================== */
@@ -117,8 +121,6 @@ static lv_obj_t   *s_target_prompt  = NULL;
 static lv_obj_t   *s_target_lbl     = NULL;
 static lv_obj_t   *s_status_lbl     = NULL;
 static lv_obj_t   *s_log_vp         = NULL;
-static lv_obj_t   *s_log_lbls[LOG_SLOTS];
-static lv_obj_t   *s_thumb          = NULL;
 static lv_timer_t *s_poll_tmr       = NULL;
 static int         s_vis_slots      = LOG_SLOTS;
 
@@ -1369,7 +1371,7 @@ static void start_current_tool(void)
             s_log_gen++;
             xSemaphoreGive(s_log_mtx);
             free(job);
-            log_add(LC_ERR, "Failed to start worker task");
+            log_add(LC_ERR, "Task error");
         }
     }
 }
@@ -1418,6 +1420,11 @@ static void refresh_target_bar(void)
 
     lv_obj_set_style_border_color(s_target_bar, s_editing ? G3K_COL_ACCENT : G3K_COL_BORDER, 0);
     lv_obj_set_style_text_color(s_target_prompt, s_editing ? G3K_COL_ACCENT : G3K_COL_TEXT_MUTED, 0);
+    if (k_tools[s_tool].needs_target) {
+        lv_label_set_text(s_target_prompt, "TARGET>");
+    } else {
+        lv_label_set_text(s_target_prompt, s_tool == TOOL_LANSCAN ? "SUBNET" : "INTERFACE");
+    }
 
     if (s_editing) {
         char buf[140];
@@ -1425,7 +1432,7 @@ static void refresh_target_bar(void)
         lv_label_set_text(s_target_lbl, buf);
         lv_obj_set_style_text_color(s_target_lbl, G3K_COL_TEXT, 0);
     } else if (k_tools[s_tool].needs_target) {
-        lv_label_set_text(s_target_lbl, s_targets[s_tool][0] ? s_targets[s_tool] : "(press / to set target)");
+        lv_label_set_text(s_target_lbl, s_targets[s_tool][0] ? s_targets[s_tool] : "-");
         lv_obj_set_style_text_color(s_target_lbl, s_targets[s_tool][0] ? G3K_COL_TEXT : G3K_COL_TEXT_DIM, 0);
     } else {
         lv_label_set_text(s_target_lbl, s_targets[s_tool]);
@@ -1456,81 +1463,201 @@ static void update_hints(void)
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
         return;
     }
-    if (k_tools[s_tool].needs_target) {
-        const g3k_hint_t h[] = {
-            { "Up/Down", "Tool" },
-            { "Enter",   s_running ? "Stop" : "Run" },
-            { "/",       "Target" },
-            { "[/]",     "Scroll" },
-            { "C",       "Clear" },
-            { "Esc",     "Home" },
-        };
-        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+    g3k_hint_t h[7];
+    size_t n = 0;
+    h[n++] = (g3k_hint_t){ "Enter", s_running ? "Stop" : "Run" };
+    if (k_tools[s_tool].needs_target && !s_running) {
+        h[n++] = (g3k_hint_t){ "/", "Target" };
+    }
+    h[n++] = (g3k_hint_t){ "[/]", "Scroll" };
+    h[n++] = (g3k_hint_t){ "S", "Save" };
+    if (!s_running) {
+        h[n++] = (g3k_hint_t){ "C", "Clear" };
+    }
+    h[n++] = (g3k_hint_t){ "Esc", "Home" };
+    ui_shell_set_hints(h, n);
+}
+
+static void save_current_log(void)
+{
+    if (!hal_sdcard_is_mounted()) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("No SD card");
+        return;
+    }
+    if (!s_log_mtx || !s_lines) return;
+
+    /* Snapshot lines under mutex so SD I/O never blocks workers */
+    log_line_t *snap = NULL;
+    int n = 0;
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    n = s_line_n;
+    if (n > 0) {
+        size_t bytes = (size_t)n * sizeof(log_line_t);
+        snap = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!snap) snap = malloc(bytes);
+        if (snap) memcpy(snap, s_lines, bytes);
+    }
+    xSemaphoreGive(s_log_mtx);
+
+    if (n <= 0) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("No output");
+        return;
+    }
+    if (!snap) {
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Out of memory");
+        return;
+    }
+
+    time_t now = time(NULL);
+    struct tm tm_now = {0};
+    localtime_r(&now, &tm_now);
+
+    char fname[72] = {0};
+    char path[160] = {0};
+    bool ok = false;
+
+    if (hal_sdcard_op_lock(2000)) {
+        if (hal_sdcard_io_begin()) {
+            hal_sdcard_ensure_default_dirs();
+            int fd = -1;
+            for (int seq = 0; seq < 100 && fd < 0; seq++) {
+                if (seq == 0) {
+                    snprintf(fname, sizeof(fname), "netdiag_%s_%04d%02d%02d_%02d%02d%02d.txt",
+                             k_tools[s_tool].slug,
+                             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+                } else {
+                    snprintf(fname, sizeof(fname), "netdiag_%s_%04d%02d%02d_%02d%02d%02d_%d.txt",
+                             k_tools[s_tool].slug,
+                             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, seq);
+                }
+                snprintf(path, sizeof(path), "%s/%s", G3K_DIR_LOGS, fname);
+                fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0664);
+                if (fd < 0 && errno != EEXIST) break;
+            }
+            if (fd >= 0) {
+                FILE *fp = fdopen(fd, "wb");
+                if (!fp) {
+                    close(fd);
+                    unlink(path);
+                } else {
+                    bool io_err = (fprintf(fp, "# NetDiag - %s | %s | %04d-%02d-%02d %02d:%02d:%02d\n\n",
+                                           k_tools[s_tool].name, s_targets[s_tool],
+                                           tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                                           tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec) < 0);
+                    for (int i = 0; i < n && !io_err; i++) {
+                        if (fprintf(fp, "%s\n", snap[i].text) < 0) io_err = true;
+                    }
+                    if (!io_err && fflush(fp) != 0) io_err = true;
+                    if (!io_err && fsync(fileno(fp)) != 0) io_err = true;
+                    if (fclose(fp) != 0) io_err = true;
+                    if (io_err) {
+                        unlink(path);
+                    } else {
+                        ok = true;
+                    }
+                }
+            }
+            hal_sdcard_io_end();
+        }
+        hal_sdcard_op_unlock();
+    }
+    free(snap);
+
+    if (ok) {
+        g3k_nextcloud_notify_dirty();
+        hal_audio_play(HAL_SFX_CONFIRM);
+        ui_shell_toast(fname);
     } else {
-        const g3k_hint_t h[] = {
-            { "Up/Down", "Tool" },
-            { "Enter",   s_running ? "Stop" : "Run" },
-            { "[/]",     "Scroll" },
-            { "C",       "Clear" },
-            { "Esc",     "Home" },
-        };
-        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        hal_audio_play(HAL_SFX_ERROR);
+        ui_shell_toast("Save failed");
+    }
+}
+
+static void on_save_btn_click(lv_event_t *e)
+{
+    (void)e;
+    save_current_log();
+}
+
+static void on_log_draw(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    if (!obj || !layer || !s_log_mtx || !s_lines) return;
+
+    const g3k_fonts_t *f = g3k_fonts_get();
+    const lv_font_t *font = f->mono_sm;
+    int32_t lh = lv_font_get_line_height(font);
+    if (lh < 12) lh = 12;
+    int32_t step = lh + 4;
+
+    lv_area_t c;
+    lv_obj_get_coords(obj, &c);
+    int32_t pad_x = 16;
+    int32_t pad_y = 10;
+    int32_t inner_h = lv_area_get_height(&c) - pad_y * 2;
+    int vis = (inner_h >= lh) ? ((inner_h + 4) / step) : 1;
+    if (vis < 1) vis = 1;
+    s_vis_slots = vis;
+
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    int n = s_line_n;
+    int max_scr = (n > vis) ? (n - vis) : 0;
+    if (s_auto_follow) s_scroll = max_scr;
+    if (s_scroll < 0) s_scroll = 0;
+    if (s_scroll > max_scr) s_scroll = max_scr;
+
+    lv_draw_label_dsc_t ldsc;
+    lv_draw_label_dsc_init(&ldsc);
+    ldsc.font       = font;
+    ldsc.opa        = LV_OPA_COVER;
+    ldsc.flag       = LV_TEXT_FLAG_EXPAND;
+    ldsc.text_local = 1;
+
+    int32_t x1 = c.x1 + pad_x;
+    int32_t x2 = c.x2 - pad_x;
+    int32_t y  = c.y1 + pad_y;
+    for (int i = 0; i < vis; i++) {
+        int idx = s_scroll + i;
+        if (idx >= n) break;
+        const char *txt = s_lines[idx].text;
+        if (txt[0]) {
+            ldsc.text  = txt;
+            ldsc.color = col_from_kind(s_lines[idx].col);
+            lv_area_t la = { x1, y, x2, y + lh - 1 };
+            lv_draw_label(layer, &ldsc, &la);
+        }
+        y += step;
+    }
+    int cur_scroll = s_scroll;
+    xSemaphoreGive(s_log_mtx);
+
+    /* Direct-drawn 3px scrollbar thumb (no child widget) */
+    int32_t vp_h = lv_area_get_height(&c);
+    if (n > vis && vp_h > 40) {
+        int32_t th = (vp_h * vis) / n;
+        if (th < 24) th = 24;
+        int32_t ty = (max_scr > 0) ? ((vp_h - th) * cur_scroll) / max_scr : 0;
+        lv_draw_rect_dsc_t rdsc;
+        lv_draw_rect_dsc_init(&rdsc);
+        rdsc.bg_color     = G3K_COL_BORDER_STRONG;
+        rdsc.bg_opa       = LV_OPA_COVER;
+        rdsc.border_width = 0;
+        rdsc.radius       = 0;
+        lv_area_t ta = { c.x2 - 5, c.y1 + ty, c.x2 - 3, c.y1 + ty + th - 1 };
+        lv_draw_rect(layer, &rdsc, &ta);
     }
 }
 
 static void refresh_log_view(void)
 {
     if (!s_log_vp || !s_log_mtx || !s_lines) return;
-
-    /* Compute visible slot count on first layout so bottom row never clips */
-    lv_obj_update_layout(s_log_vp);
-    int32_t vp_h = lv_obj_get_content_height(s_log_vp);
-    int vis = 0;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!s_log_lbls[i]) continue;
-        int32_t y2 = lv_obj_get_y2(s_log_lbls[i]);
-        if (vp_h > 0 && y2 > vp_h) {
-            lv_obj_set_hidden(s_log_lbls[i], true);
-        } else {
-            lv_obj_set_hidden(s_log_lbls[i], false);
-            vis++;
-        }
-    }
-    if (vis < 1) vis = 1;
-    s_vis_slots = vis;
-
-    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
-    int n = s_line_n;
-    int max_scr = (n > s_vis_slots) ? (n - s_vis_slots) : 0;
-    if (s_auto_follow) s_scroll = max_scr;
-    if (s_scroll < 0) s_scroll = 0;
-    if (s_scroll > max_scr) s_scroll = max_scr;
-
-    for (int i = 0; i < s_vis_slots; i++) {
-        int idx = s_scroll + i;
-        if (idx < n) {
-            lv_label_set_text(s_log_lbls[i], s_lines[idx].text);
-            lv_obj_set_style_text_color(s_log_lbls[i], col_from_kind(s_lines[idx].col), 0);
-        } else {
-            lv_label_set_text(s_log_lbls[i], "");
-        }
-    }
-    int cur_scroll = s_scroll;
-    xSemaphoreGive(s_log_mtx);
-
-    /* Update 3px scrollbar thumb */
-    if (s_thumb) {
-        if (n > s_vis_slots && vp_h > 40) {
-            int32_t th = (vp_h * s_vis_slots) / n;
-            if (th < 24) th = 24;
-            int32_t ty = (max_scr > 0) ? ((vp_h - th) * cur_scroll) / max_scr : 0;
-            lv_obj_set_height(s_thumb, th);
-            lv_obj_set_y(s_thumb, ty);
-            lv_obj_set_hidden(s_thumb, false);
-        } else {
-            lv_obj_set_hidden(s_thumb, true);
-        }
-    }
+    lv_obj_invalidate(s_log_vp);
 }
 
 static void refresh_link_badge(void)
@@ -1567,21 +1694,7 @@ static void select_tool(netdiag_tool_t t, bool auto_run_info)
     log_clear();
     set_status("IDLE", LC_DIM);
     if (t == TOOL_PORTSCAN) {
-        log_add(LC_MUTED, "Press Enter to scan 20 common TCP ports on %s", s_targets[t]);
-        log_add(LC_DIM,   "Tip: press / to enter host, host:port, or host:start-end");
-    } else if (t == TOOL_NSLOOKUP) {
-        log_add(LC_MUTED, "Press Enter to query DNS (A/AAAA/MX/NS/TXT or IP PTR) for %s", s_targets[t]);
-        log_add(LC_DIM,   "Press / to change domain or IPv4 address");
-    } else if (t == TOOL_HTTP) {
-        log_add(LC_MUTED, "Press Enter to probe %s (DNS / TTFB / Status / Headers)", s_targets[t]);
-        log_add(LC_DIM,   "Press / to change URL");
-    } else if (t == TOOL_LANSCAN) {
-        log_add(LC_MUTED, "Press Enter to run /24 ICMP host discovery on local subnet");
-    } else {
-        log_add(LC_MUTED, "Press Enter to run %s on %s", k_tools[t].name, s_targets[t]);
-        if (k_tools[t].needs_target) {
-            log_add(LC_DIM, "Press / to change target");
-        }
+        log_add(LC_DIM, "Format: host | host:port | host:start-end");
     }
     refresh_target_bar();
     update_hints();
@@ -1671,7 +1784,13 @@ static bool netdiag_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         return true;
     }
 
-    if (ctrl) return false;
+    if (ctrl) {
+        if (lv_key == 's' || lv_key == 'S' || lv_key == 0x13) {
+            save_current_log();
+            return true;
+        }
+        return false;
+    }
 
     /* Direct tool hotkeys 1..7 */
     if (lv_key >= '1' && lv_key <= '7') {
@@ -1693,6 +1812,10 @@ static bool netdiag_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
     if (lv_key == LV_KEY_ENTER || lv_key == 'r' || lv_key == 'R') {
         hal_audio_play(HAL_SFX_CONFIRM);
         start_current_tool();
+        return true;
+    }
+    if (lv_key == 's' || lv_key == 'S') {
+        save_current_log();
         return true;
     }
     if (lv_key == '/' && k_tools[s_tool].needs_target) {
@@ -1844,51 +1967,31 @@ void app_netdiag_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_target_bar, on_target_click, LV_EVENT_CLICKED, NULL);
 
     s_target_prompt = lv_label_create(s_target_bar);
+    lv_obj_remove_flag(s_target_prompt, LV_OBJ_FLAG_SCROLLABLE);
     lv_label_set_text(s_target_prompt, "TARGET>");
     lv_obj_set_style_text_font(s_target_prompt, f->mono_sm, 0);
 
     s_target_lbl = lv_label_create(s_target_bar);
+    lv_obj_remove_flag(s_target_lbl, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_grow(s_target_lbl, 1);
     lv_obj_set_style_text_font(s_target_lbl, f->mono_md, 0);
     lv_label_set_long_mode(s_target_lbl, LV_LABEL_LONG_CLIP);
 
     s_status_lbl = lv_label_create(s_target_bar);
+    lv_obj_remove_flag(s_status_lbl, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_text_font(s_status_lbl, f->mono_sm, 0);
 
-    /* Fixed-slot monospace output console */
-    lv_obj_t *vp_wrap = g3k_ui_pane(right, G3K_COL_BG);
-    lv_obj_set_width(vp_wrap, LV_PCT(100));
-    lv_obj_set_flex_grow(vp_wrap, 1);
-    lv_obj_set_scroll_dir(vp_wrap, LV_DIR_NONE);
-    lv_obj_set_scrollbar_mode(vp_wrap, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *bsave = g3k_ui_btn_outline(s_target_bar, "Save", on_save_btn_click, NULL);
+    lv_obj_set_height(bsave, 32);
+    if (hal_input_get_group()) lv_group_remove_obj(bsave);
 
-    s_log_vp = g3k_ui_pane(vp_wrap, G3K_COL_BG);
-    lv_obj_set_size(s_log_vp, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_pad_hor(s_log_vp, 16, 0);
-    lv_obj_set_style_pad_ver(s_log_vp, 10, 0);
-    lv_obj_set_flex_flow(s_log_vp, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_log_vp, 4, 0);
-    lv_obj_set_scroll_dir(s_log_vp, LV_DIR_NONE);
+    /* Direct-drawn monospace output console (zero LVGL label/textbox widgets) */
+    s_log_vp = g3k_ui_pane(right, G3K_COL_BG);
+    lv_obj_set_width(s_log_vp, LV_PCT(100));
+    lv_obj_set_flex_grow(s_log_vp, 1);
+    lv_obj_remove_flag(s_log_vp, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_scrollbar_mode(s_log_vp, LV_SCROLLBAR_MODE_OFF);
-
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        lv_obj_t *l = lv_label_create(s_log_vp);
-        lv_obj_set_width(l, LV_PCT(100));
-        lv_label_set_text(l, "");
-        lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
-        lv_obj_set_style_text_font(l, f->mono_sm, 0);
-        lv_obj_set_style_text_color(l, G3K_COL_TEXT, 0);
-        s_log_lbls[i] = l;
-    }
-
-    s_thumb = lv_obj_create(vp_wrap);
-    lv_obj_set_size(s_thumb, 3, 40);
-    lv_obj_align(s_thumb, LV_ALIGN_TOP_RIGHT, -3, 0);
-    lv_obj_set_style_bg_color(s_thumb, G3K_COL_BORDER_STRONG, 0);
-    lv_obj_set_style_bg_opa(s_thumb, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_thumb, 0, 0);
-    lv_obj_set_style_radius(s_thumb, 0, 0);
-    lv_obj_set_hidden(s_thumb, true);
+    lv_obj_add_event_cb(s_log_vp, on_log_draw, LV_EVENT_DRAW_MAIN, NULL);
 
     ui_shell_set_app_key_cb(netdiag_key_cb, NULL);
     refresh_link_badge();
@@ -1910,9 +2013,8 @@ void app_netdiag_destroy(void)
 
     s_editing = false;
     s_link_lbl = s_target_bar = s_target_prompt = s_target_lbl = s_status_lbl = NULL;
-    s_log_vp = s_thumb = NULL;
+    s_log_vp = NULL;
     for (int i = 0; i < TOOL_COUNT; i++) s_tool_rows[i] = s_tool_nums[i] = s_tool_lbls[i] = NULL;
-    for (int i = 0; i < LOG_SLOTS; i++)  s_log_lbls[i]  = NULL;
 
     /* Non-blocking cancel: invalidate generation immediately so stale workers drop output
      * and the last exiting worker frees s_lines if still running. */

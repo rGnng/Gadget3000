@@ -55,6 +55,7 @@ typedef enum {
 
 static settings_tab_t s_tab      = SET_TAB_NETWORK;
 static int            s_idx      = 0;
+static int            s_about_armed = -1; /* -1=none, 0=Reboot, 1=Recovery */
 static bool           s_focused  = false;
 static void         (*s_on_focus_cb)(void) = NULL;
 static void         (*s_on_leave_cb)(void) = NULL;
@@ -129,7 +130,7 @@ static int item_count(settings_tab_t tab)
     case SET_TAB_DISPLAY:   return 7;
     case SET_TAB_SOUND:     return 3;
     case SET_TAB_USBC:      return 1;
-    case SET_TAB_LANGUAGE:  return 2;
+    case SET_TAB_LANGUAGE:  return 1;
     case SET_TAB_NEXTCLOUD: return 6;
     case SET_TAB_BLUETOOTH: return 2 + (int)s_bt_paired_n + (int)s_bt_dev_n;
     case SET_TAB_ABOUT:     return 2;
@@ -137,17 +138,27 @@ static int item_count(settings_tab_t tab)
     }
 }
 
-static bool item_is_adjustable(settings_tab_t tab, int idx)
+static bool item_is_toggle(settings_tab_t tab, int idx)
 {
     switch (tab) {
     case SET_TAB_NETWORK:   return idx == 0;
-    case SET_TAB_DATETIME:  return idx <= 2;
-    case SET_TAB_DISPLAY:   return idx <= 6;
-    case SET_TAB_SOUND:     return idx <= 1;
+    case SET_TAB_DATETIME:  return idx <= 1;
+    case SET_TAB_DISPLAY:   return idx == 6;
+    case SET_TAB_SOUND:     return idx == 0;
     case SET_TAB_USBC:      return idx == 0;
-    case SET_TAB_LANGUAGE:  return idx == 1;
+    case SET_TAB_LANGUAGE:  return idx == 0;
     case SET_TAB_NEXTCLOUD: return idx == 0;
     case SET_TAB_BLUETOOTH: return idx == 0;
+    default:                return false;
+    }
+}
+
+static bool item_is_adjustable(settings_tab_t tab, int idx)
+{
+    switch (tab) {
+    case SET_TAB_DATETIME:  return idx == 2;
+    case SET_TAB_DISPLAY:   return idx <= 5;
+    case SET_TAB_SOUND:     return idx == 1;
     default:                return false;
     }
 }
@@ -330,7 +341,7 @@ static void cycle_theme(void)
     g3k_state_unlock();
     g3k_state_save_settings();
     if (ui_shell_current_app() == G3K_APP_MARKDOWN) {
-        ui_shell_toast("Appearance will update when the editor closes");
+        ui_shell_toast("Applies when editor closes");
         render_panel();
         return;
     }
@@ -347,7 +358,7 @@ static void cycle_font_size(void)
     g3k_state_unlock();
     g3k_state_save_settings();
     if (ui_shell_current_app() == G3K_APP_MARKDOWN) {
-        ui_shell_toast("Appearance will update when the editor closes");
+        ui_shell_toast("Applies when editor closes");
         render_panel();
         return;
     }
@@ -445,6 +456,14 @@ static void set_sound_volume(int vol)
     hal_audio_apply_settings(en, vol);
     if (en && vol > 0) hal_audio_play(HAL_SFX_NAV);
     render_panel();
+}
+
+static void step_sound_volume(void)
+{
+    g3k_state_lock();
+    int vol = g3k_state_get()->settings.sound_volume;
+    g3k_state_unlock();
+    set_sound_volume(vol >= 100 ? 0 : vol + 10);
 }
 
 static void adjust_sound_volume(int delta)
@@ -572,7 +591,7 @@ static void confirm_edit_modal(void)
         }
         if (!ok) {
             hal_audio_play(HAL_SFX_ERROR);
-            set_edit_err("Use A-Z, 0-9, - or _ (max 31)");
+            set_edit_err("A-Z, 0-9, - _ (max 31)");
             return;
         }
         close_edit_modal();
@@ -752,6 +771,8 @@ static void open_edit_modal(set_edit_field_t field)
 
     g3k_state_lock();
     g3k_state_t *st = g3k_state_get();
+    const char *hdr_right = "";
+    const char *ok_lbl    = "Save";
     switch (field) {
     case EDIT_HOSTNAME:
         snprintf(title, sizeof(title), "HOSTNAME");
@@ -761,10 +782,13 @@ static void open_edit_modal(set_edit_field_t field)
     case EDIT_WIFI_ADD_SSID:
         snprintf(title, sizeof(title), "ADD WI-FI");
         ph = "SSID";
+        ok_lbl = "Next";
         break;
     case EDIT_WIFI_CONNECT_PASS:
-        snprintf(title, sizeof(title), "%.48s", s_pending_ssid);
+        snprintf(title, sizeof(title), "PASSWORD");
+        hdr_right = s_pending_ssid;
         ph = "Password (optional)";
+        ok_lbl = "Connect";
         is_pw = true;
         g3k_state_wifi_find_saved(s_pending_ssid, init_val, sizeof(init_val));
         break;
@@ -786,7 +810,7 @@ static void open_edit_modal(set_edit_field_t field)
         break;
     }
     case EDIT_NC_URL:
-        snprintf(title, sizeof(title), "SERVER URL");
+        snprintf(title, sizeof(title), "SERVER");
         ph = "https://cloud.example.com";
         snprintf(init_val, sizeof(init_val), "%s", st->nextcloud.url);
         break;
@@ -812,10 +836,11 @@ static void open_edit_modal(set_edit_field_t field)
     g3k_state_unlock();
 
     const g3k_fonts_t *f = g3k_fonts_get();
+    bool fs = ui_shell_is_fullscreen();
 
     s_edit_scrim = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(s_edit_scrim, G3K_SCREEN_W, G3K_CONTENT_H);
-    lv_obj_align(s_edit_scrim, LV_ALIGN_TOP_LEFT, 0, G3K_STATUS_BAR_H);
+    lv_obj_set_size(s_edit_scrim, G3K_SCREEN_W, fs ? G3K_SCREEN_H : G3K_CONTENT_H);
+    lv_obj_align(s_edit_scrim, LV_ALIGN_TOP_LEFT, 0, fs ? 0 : G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_edit_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_edit_scrim, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(s_edit_scrim, LV_OPA_60, 0);
@@ -837,7 +862,7 @@ static void open_edit_modal(set_edit_field_t field)
     lv_obj_set_flex_flow(dlg, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(dlg, 0, 0);
 
-    g3k_ui_pane_hdr(dlg, title, "", NULL);
+    g3k_ui_pane_hdr(dlg, title, hdr_right, NULL);
 
     lv_obj_t *body = lv_obj_create(dlg);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -855,14 +880,6 @@ static void open_edit_modal(set_edit_field_t field)
     lv_textarea_set_cursor_pos(s_edit_ta, LV_TEXTAREA_CURSOR_LAST);
     lv_obj_add_state(s_edit_ta, LV_STATE_FOCUSED);
 
-    /* Pre-allocated fixed-height error line (prevents dialog layout jitter) */
-    s_edit_err = lv_label_create(body);
-    lv_obj_set_size(s_edit_err, LV_PCT(100), 22);
-    lv_label_set_long_mode(s_edit_err, LV_LABEL_LONG_DOT);
-    lv_label_set_text(s_edit_err, "");
-    lv_obj_set_style_text_font(s_edit_err, f->mono_sm, 0);
-    lv_obj_set_style_text_color(s_edit_err, G3K_COL_DANGER, 0);
-
     lv_obj_t *btns = lv_obj_create(body);
     lv_obj_remove_flag(btns, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(btns, LV_PCT(100), LV_SIZE_CONTENT);
@@ -873,13 +890,23 @@ static void open_edit_modal(set_edit_field_t field)
     lv_obj_set_flex_align(btns, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(btns, 10, 0);
 
+    /* Inline error slot on left of footer row: zero extra height, zero jitter, zero scrollbar */
+    s_edit_err = lv_label_create(btns);
+    lv_obj_remove_flag(s_edit_err, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_grow(s_edit_err, 1);
+    lv_obj_set_height(s_edit_err, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(s_edit_err, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(s_edit_err, "");
+    lv_obj_set_style_text_font(s_edit_err, f->mono_sm, 0);
+    lv_obj_set_style_text_color(s_edit_err, G3K_COL_DANGER, 0);
+
     g3k_ui_btn_outline(btns, "Cancel", on_edit_cancel_btn, NULL);
-    g3k_ui_btn(btns, "Save", G3K_COL_FOCUS_BG, on_edit_ok_btn, NULL);
+    g3k_ui_btn(btns, ok_lbl, G3K_COL_FOCUS_BG, on_edit_ok_btn, NULL);
 
     ui_shell_set_custom_input(edit_modal_key_cb, edit_modal_commit_cb, s_edit_scrim);
 
     const g3k_hint_t mhints[] = {
-        { "Enter", "Save" },
+        { "Enter", ok_lbl },
         { "Esc",   "Cancel" },
     };
     ui_shell_set_hints(mhints, sizeof(mhints) / sizeof(mhints[0]));
@@ -941,14 +968,14 @@ static void activate_item(int idx)
         break;
     case SET_TAB_SOUND:
         if (idx == 0)      { toggle_sound_enabled(); }
-        else if (idx == 1) { adjust_sound_volume(10); }
+        else if (idx == 1) { step_sound_volume(); }
         else if (idx == 2) { hal_audio_play(HAL_SFX_CONFIRM); }
         break;
     case SET_TAB_USBC:
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_usbc_mode(); }
         break;
     case SET_TAB_LANGUAGE:
-        if (idx == 1)      { hal_audio_play(HAL_SFX_CONFIRM); toggle_ime_scheme(); }
+        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); toggle_ime_scheme(); }
         break;
     case SET_TAB_NEXTCLOUD:
         if (idx == 0)      { hal_audio_play(HAL_SFX_NAV); toggle_nc_auto_sync(); }
@@ -1001,8 +1028,22 @@ static void activate_item(int idx)
         break;
     }
     case SET_TAB_ABOUT:
-        if (idx == 0)      { hal_audio_play(HAL_SFX_CONFIRM); hal_ota_enter_stub(); }
-        else if (idx == 1) { hal_audio_play(HAL_SFX_CONFIRM); g3k_state_flush_sd(); hal_system_restart(true); }
+        if (idx == 0 || idx == 1) {
+            if (s_about_armed != idx) {
+                s_about_armed = idx;
+                hal_audio_play(HAL_SFX_NAV);
+                render_panel();
+                return;
+            }
+            s_about_armed = -1;
+            hal_audio_play(HAL_SFX_CONFIRM);
+            if (idx == 0) {
+                g3k_state_flush_sd();
+                hal_system_restart(true);
+            } else {
+                hal_ota_enter_stub();
+            }
+        }
         break;
     default:
         break;
@@ -1044,7 +1085,7 @@ static bool adjust_item(int delta)
         if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_usbc_mode(); return true; }
         break;
     case SET_TAB_LANGUAGE:
-        if (s_idx == 1) { hal_audio_play(HAL_SFX_NAV); toggle_ime_scheme(); return true; }
+        if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_ime_scheme(); return true; }
         break;
     case SET_TAB_NEXTCLOUD:
         if (s_idx == 0) { hal_audio_play(HAL_SFX_NAV); toggle_nc_auto_sync(); return true; }
@@ -1115,7 +1156,7 @@ static void fmt_sd_val(const g3k_sdcard_state_t *sd, char *out, size_t sz)
     if (sd->mounted && sd->total_mb > 0) {
         uint64_t used = sd->total_mb > sd->free_mb ? (sd->total_mb - sd->free_mb) : 0;
         int pct = (int)((used * 100) / sd->total_mb);
-        snprintf(out, sz, "Mounted, %llu / %llu MB (%d%%)",
+        snprintf(out, sz, "%llu / %llu MB (%d%%)",
                  (unsigned long long)used, (unsigned long long)sd->total_mb, pct);
     } else if (sd->mounted) {
         snprintf(out, sz, "Mounted");
@@ -1241,8 +1282,6 @@ static void render_panel(void)
             const char *tag = "";
             if (w.connected && strcmp(w.ssid, s_wifi_saved[i].ssid) == 0) {
                 tag = "Connected";
-            } else if (w.enabled && strcmp(w.ssid, s_wifi_saved[i].ssid) == 0) {
-                tag = "Active";
             }
             int ridx = (int)(2 + i);
             make_opt_row(s_body, s_wifi_saved[i].ssid, tag,
@@ -1253,11 +1292,11 @@ static void render_panel(void)
         make_opt_row(s_body, "+ Add Network", "",
                      foc && s_idx == add_idx, on_row_click, (void *)(intptr_t)add_idx, NULL);
 
-        /* Section 2: SCAN (manual only — never auto-scans) */
+        /* Section 2: NETWORKS (manual only — never auto-scans) */
         int scan_idx = add_idx + 1;
         char nhdr[32];
-        if (s_wifi_ap_n > 0) snprintf(nhdr, sizeof(nhdr), "SCAN (%u)", (unsigned)s_wifi_ap_n);
-        else                 snprintf(nhdr, sizeof(nhdr), "SCAN");
+        if (s_wifi_ap_n > 0) snprintf(nhdr, sizeof(nhdr), "NETWORKS (%u)", (unsigned)s_wifi_ap_n);
+        else                 snprintf(nhdr, sizeof(nhdr), "NETWORKS");
         make_sec_hdr(s_body, nhdr);
 
         make_opt_row(s_body, "Scan", s_wifi_scanning ? "Scanning..." : "",
@@ -1382,8 +1421,8 @@ static void render_panel(void)
 
     case SET_TAB_LANGUAGE: {
         bool wb = (g3k_ime_get_cn_scheme() == G3K_IME_WB86);
-        make_opt_row(s_body, "Language",    "English",                         foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Chinese IME", wb ? "Wubi86 (五)" : "Pinyin (拼)", foc && s_idx == 1, on_row_click, (void *)1, NULL);
+        make_info_row(s_body, "Language",    "English",                         G3K_COL_TEXT_MUTED, NULL);
+        make_opt_row(s_body,  "Chinese IME", wb ? "Wubi86 (五)" : "Pinyin (拼)", foc && s_idx == 0, on_row_click, (void *)0, NULL);
         break;
     }
 
@@ -1407,7 +1446,7 @@ static void render_panel(void)
         make_opt_row(s_body, "Password",  pw_s,                        foc && s_idx == 3, on_row_click, (void *)3, NULL);
         make_opt_row(s_body, "Folder",    dir_s,                       foc && s_idx == 4, on_row_click, (void *)4, NULL);
         make_opt_row(s_body, "Sync Now",  sync_msg,                    foc && s_idx == 5, on_row_click, (void *)5, &s_live_nc_lbl);
-        make_info_row(s_body, "Notify Push", g3k_nextcloud_push_status(), G3K_COL_TEXT, &s_live_nc_push_lbl);
+        make_info_row(s_body, "Push Sync", g3k_nextcloud_push_status(), G3K_COL_TEXT_MUTED, &s_live_nc_push_lbl);
         break;
     }
 
@@ -1503,13 +1542,14 @@ static void render_panel(void)
                  (unsigned long long)((secs / 60) % 60),
                  (unsigned long long)(secs % 60));
 
-        make_opt_row(s_body, "Recovery", "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
-        make_opt_row(s_body, "Reboot",   "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
         make_info_row(s_body, "Version", esp_app_get_description()->version, G3K_COL_TEXT_MUTED, NULL);
         make_info_row(s_body, "SD Card", sd_str, G3K_COL_TEXT_MUTED, &s_live_sd_lbl);
         make_info_row(s_body, "Memory",  mem, G3K_COL_TEXT_MUTED, &s_live_mem_lbl);
         make_info_row(s_body, "Power",   bat, G3K_COL_TEXT_MUTED, &s_live_bat_lbl);
         make_info_row(s_body, "Uptime",  up,  G3K_COL_TEXT_MUTED, &s_live_up_lbl);
+        make_sec_hdr(s_body, "SYSTEM");
+        make_opt_row(s_body, "Reboot",       s_about_armed == 0 ? "Press Enter again" : "", foc && s_idx == 0, on_row_click, (void *)0, NULL);
+        make_opt_row(s_body, "OTA Recovery", s_about_armed == 1 ? "Press Enter again" : "", foc && s_idx == 1, on_row_click, (void *)1, NULL);
         break;
     }
     default:
@@ -1677,6 +1717,7 @@ void app_settings_embed_set_tab(int tab_idx)
         s_tab = (settings_tab_t)tab_idx;
         s_idx = 0;
     }
+    s_about_armed = -1;
     render_panel();
     if (s_focused) app_settings_embed_update_hints();
 }
@@ -1684,7 +1725,13 @@ void app_settings_embed_set_tab(int tab_idx)
 void app_settings_embed_set_focused(bool focused)
 {
     s_focused = focused;
-    if (!focused) close_edit_modal();
+    if (!focused) {
+        close_edit_modal();
+        if (s_about_armed >= 0) {
+            s_about_armed = -1;
+            render_panel();
+        }
+    }
     style_option(s_idx, focused);
     if (focused) app_settings_embed_update_hints();
 }
@@ -1692,7 +1739,7 @@ void app_settings_embed_set_focused(bool focused)
 bool app_settings_embed_is_focused(void) { return s_focused; }
 bool app_settings_embed_has_modal(void)  { return s_edit_scrim != NULL; }
 
-typedef enum { HINT_CONFIRM, HINT_ADJUST, HINT_CONNECT, HINT_DISCONNECT } option_hint_t;
+typedef enum { HINT_CONFIRM, HINT_TOGGLE, HINT_ADJUST, HINT_CONNECT, HINT_DISCONNECT } option_hint_t;
 
 static option_hint_t option_hint(void)
 {
@@ -1700,40 +1747,32 @@ static option_hint_t option_hint(void)
         return HINT_CONNECT;
     if (s_tab == SET_TAB_BLUETOOTH && s_idx >= 1 && s_idx <= (int)s_bt_paired_n)
         return s_bt_paired[s_idx - 1].connected ? HINT_DISCONNECT : HINT_CONNECT;
-    return item_is_adjustable(s_tab, s_idx) ? HINT_ADJUST : HINT_CONFIRM;
+    if (item_is_toggle(s_tab, s_idx))     return HINT_TOGGLE;
+    if (item_is_adjustable(s_tab, s_idx)) return HINT_ADJUST;
+    return HINT_CONFIRM;
 }
 
 void app_settings_embed_update_hints(void)
 {
     if (s_edit_scrim) return;
     option_hint_t hint = option_hint();
+    bool multi = item_count(s_tab) > 1;
+    g3k_hint_t h[5];
+    size_t n = 0;
+    if (multi) h[n++] = (g3k_hint_t){ "Up/Down", "Select" };
     if (hint == HINT_CONNECT || hint == HINT_DISCONNECT) {
-        const char *act = hint == HINT_DISCONNECT ? "Disconnect" : "Connect";
-        const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Enter",   act },
-            { "Del",     "Forget" },
-            { "Left",    "Back" },
-        };
-        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
-        return;
-    }
-    if (hint == HINT_ADJUST) {
-        const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "[/]",     "Adjust" },
-            { "Enter",   "Toggle" },
-            { "Left",    "Back" },
-        };
-        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        h[n++] = (g3k_hint_t){ "Enter", hint == HINT_DISCONNECT ? "Disconnect" : "Connect" };
+        h[n++] = (g3k_hint_t){ "Del",   "Forget" };
+    } else if (hint == HINT_TOGGLE) {
+        h[n++] = (g3k_hint_t){ "Enter", "Toggle" };
+    } else if (hint == HINT_ADJUST) {
+        h[n++] = (g3k_hint_t){ "[/]",   "Adjust" };
+        h[n++] = (g3k_hint_t){ "Enter", "Cycle" };
     } else {
-        const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Enter",   "Confirm" },
-            { "Left",    "Back" },
-        };
-        ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
+        h[n++] = (g3k_hint_t){ "Enter", "Confirm" };
     }
+    h[n++] = (g3k_hint_t){ "Left", "Back" };
+    ui_shell_set_hints(h, n);
 }
 
 bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
@@ -1803,6 +1842,13 @@ bool app_settings_embed_handle_key(uint32_t lv_key, uint8_t mod, uint8_t hid)
         hal_audio_play(HAL_SFX_NAV);
         if (cnt == 1) return true;
         option_hint_t previous = option_hint();
+        if (s_tab == SET_TAB_ABOUT && s_about_armed >= 0) {
+            s_about_armed = -1;
+            s_idx = (s_idx + (lv_key == LV_KEY_DOWN ? 1 : cnt - 1)) % cnt;
+            render_panel();
+            if (previous != option_hint()) app_settings_embed_update_hints();
+            return true;
+        }
         style_option(s_idx, false);
         s_idx = (s_idx + (lv_key == LV_KEY_DOWN ? 1 : cnt - 1)) % cnt;
         style_option(s_idx, true);

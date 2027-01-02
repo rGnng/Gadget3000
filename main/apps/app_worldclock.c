@@ -169,6 +169,7 @@ static void add_city_from_db(int db_idx)
     }
     close_picker();
     rebuild_list();
+    update_hints();
 }
 
 static void remove_selected_city(void)
@@ -190,6 +191,7 @@ static void remove_selected_city(void)
         g3k_state_save_world_clocks();
         hal_audio_play(HAL_SFX_BACK);
         rebuild_list();
+        update_hints();
     }
 }
 
@@ -209,6 +211,7 @@ static void on_scrub_click(lv_event_t *e)
     hal_audio_play(HAL_SFX_BACK);
     refresh_top();
     rebuild_list();
+    update_hints();
 }
 
 static void on_picker_row_click(lv_event_t *e)
@@ -231,6 +234,20 @@ static void close_picker(void)
     update_hints();
 }
 
+static void on_picker_scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_picker_scrim) {
+        hal_audio_play(HAL_SFX_BACK);
+        close_picker();
+    }
+}
+
+static void on_add_btn_click(lv_event_t *e)
+{
+    (void)e;
+    open_picker();
+}
+
 static void rebuild_picker_rows(void)
 {
     if (!s_picker_list) return;
@@ -242,8 +259,8 @@ static void rebuild_picker_rows(void)
     }
 
     const g3k_fonts_t *f = g3k_fonts_get();
-    int matches[WC_PICKER_VIS];
-    size_t n = collect_picker_matches(matches, WC_PICKER_VIS);
+    int matches[CITY_DB_LEN];
+    size_t n = collect_picker_matches(matches, CITY_DB_LEN);
     if (n == 0) {
         s_picker_idx = 0;
         lv_obj_t *r = lv_obj_create(s_picker_list);
@@ -261,10 +278,12 @@ static void rebuild_picker_rows(void)
     if (s_picker_idx >= (int)n) s_picker_idx = (int)n - 1;
     if (s_picker_idx < 0) s_picker_idx = 0;
 
+    lv_obj_t *foc_row = NULL;
     for (size_t i = 0; i < n; i++) {
         const g3k_world_city_t *c = &k_city_db[matches[i]];
         bool foc = ((int)i == s_picker_idx);
         lv_obj_t *r = lv_obj_create(s_picker_list);
+        if (foc) foc_row = r;
         lv_obj_set_size(r, LV_PCT(100), 52);
         lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
@@ -295,6 +314,7 @@ static void rebuild_picker_rows(void)
         lv_obj_set_style_text_color(rl, foc ? G3K_COL_FOCUS_MUTED : G3K_COL_TEXT_MUTED, 0);
         lv_obj_add_flag(rl, LV_OBJ_FLAG_EVENT_BUBBLE);
     }
+    if (foc_row) lv_obj_scroll_to_view(foc_row, LV_ANIM_OFF);
 }
 
 static void open_picker(void)
@@ -303,38 +323,45 @@ static void open_picker(void)
     size_t cnt = g3k_state_get()->world_city_count;
     g3k_state_unlock();
     if (cnt >= G3K_MAX_WORLD_CITIES) {
+        hal_audio_play(HAL_SFX_ERROR);
         ui_shell_toast("Max 12 cities");
         return;
     }
     if (s_picker_scrim) close_picker();
+    hal_audio_play(HAL_SFX_MENU);
     s_picker_on = true;
     s_query[0] = '\0';
     s_picker_idx = 0;
 
     const g3k_fonts_t *f = g3k_fonts_get();
     s_picker_scrim = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(s_picker_scrim, G3K_SCREEN_W, G3K_SCREEN_H);
-    lv_obj_align(s_picker_scrim, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_size(s_picker_scrim, G3K_SCREEN_W, G3K_CONTENT_H);
+    lv_obj_align(s_picker_scrim, LV_ALIGN_TOP_LEFT, 0, G3K_STATUS_BAR_H);
     lv_obj_remove_flag(s_picker_scrim, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_picker_scrim, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(s_picker_scrim, LV_OPA_70, 0);
+    lv_obj_set_style_bg_opa(s_picker_scrim, LV_OPA_60, 0);
     lv_obj_set_style_border_width(s_picker_scrim, 0, 0);
     lv_obj_set_style_radius(s_picker_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_picker_scrim, 0, 0);
+    lv_obj_add_event_cb(s_picker_scrim, on_picker_scrim_click, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *box = lv_obj_create(s_picker_scrim);
-    lv_obj_set_size(box, 560, 424);
+    lv_obj_set_size(box, 560, 460);
     lv_obj_center(box);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(box, G3K_COL_CTX_BG, 0);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(box, G3K_COL_CTX_BORDER, 0);
-    lv_obj_set_style_border_width(box, 2, 0);
+    lv_obj_set_style_border_width(box, 1, 0);
     lv_obj_set_style_radius(box, 0, 0);
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 0, 0);
+
+    g3k_ui_pane_hdr(box, "ADD CITY", "", NULL);
 
     lv_obj_t *in_bar = lv_obj_create(box);
-    lv_obj_set_size(in_bar, LV_PCT(100), 54);
+    lv_obj_set_size(in_bar, LV_PCT(100), 48);
     lv_obj_remove_flag(in_bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(in_bar, G3K_COL_SURFACE_ALT, 0);
     lv_obj_set_style_bg_opa(in_bar, LV_OPA_COVER, 0);
@@ -358,11 +385,12 @@ static void open_picker(void)
     s_picker_list = lv_obj_create(box);
     lv_obj_set_width(s_picker_list, LV_PCT(100));
     lv_obj_set_flex_grow(s_picker_list, 1);
-    lv_obj_remove_flag(s_picker_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(s_picker_list, LV_DIR_VER);
     lv_obj_set_style_bg_opa(s_picker_list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_picker_list, 0, 0);
     lv_obj_set_style_pad_all(s_picker_list, 0, 0);
     lv_obj_set_flex_flow(s_picker_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_picker_list, 0, 0);
 
     rebuild_picker_rows();
     update_hints();
@@ -391,8 +419,11 @@ static void refresh_top(void)
     if (s_scrub_badge && s_scrub_lbl) {
         if (s_scrub_min != 0) {
             int a = abs(s_scrub_min);
-            char sbuf[32];
-            snprintf(sbuf, sizeof(sbuf), "%c%dh %02dm  [0]", s_scrub_min > 0 ? '+' : '-', a / 60, a % 60);
+            char sign = s_scrub_min > 0 ? '+' : '-';
+            char sbuf[24];
+            if (a < 60)          snprintf(sbuf, sizeof(sbuf), "%c%dm", sign, a);
+            else if (a % 60 == 0) snprintf(sbuf, sizeof(sbuf), "%c%dh", sign, a / 60);
+            else                 snprintf(sbuf, sizeof(sbuf), "%c%dh %02dm", sign, a / 60, a % 60);
             if (strcmp(lv_label_get_text(s_scrub_lbl), sbuf) != 0) lv_label_set_text(s_scrub_lbl, sbuf);
             lv_obj_remove_flag(s_scrub_badge, LV_OBJ_FLAG_HIDDEN);
         } else {
@@ -571,6 +602,22 @@ static void rebuild_list(void)
         lv_obj_add_flag(wl, LV_OBJ_FLAG_EVENT_BUBBLE);
     }
 
+    if (cnt == 0) {
+        lv_obj_t *empty = lv_obj_create(s_list_box);
+        lv_obj_set_width(empty, LV_PCT(100));
+        lv_obj_set_flex_grow(empty, 1);
+        lv_obj_remove_flag(empty, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_opa(empty, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(empty, 0, 0);
+        lv_obj_t *el = lv_label_create(empty);
+        lv_label_set_text(el, "No cities");
+        lv_obj_set_style_text_font(el, f->mono_md, 0);
+        lv_obj_set_style_text_color(el, G3K_COL_TEXT_DIM, 0);
+        lv_obj_center(el);
+        ui_shell_set_status_right("");
+        return;
+    }
+
     /* Invisible flex spacers so rows keep uniform 1/6 height */
     for (size_t i = vis_n; i < WC_MAX_VIS_ROWS; i++) {
         lv_obj_t *sp = lv_obj_create(s_list_box);
@@ -599,11 +646,19 @@ static void update_hints(void)
         };
         ui_shell_set_hints(hp, sizeof(hp) / sizeof(hp[0]));
     } else {
-        static const g3k_hint_t hw[] = {
-            { "Up/Down", "City" }, { "Left/Right", "+/-30m" }, { "0", "Now" },
-            { "A", "Add" }, { "Del", "Remove" }, { "Shift+Up/Dn", "Move" }, { "Esc", "Back" },
-        };
-        ui_shell_set_hints(hw, sizeof(hw) / sizeof(hw[0]));
+        g3k_state_lock();
+        size_t cnt = g3k_state_get()->world_city_count;
+        g3k_state_unlock();
+        g3k_hint_t hw[7];
+        size_t n = 0;
+        if (cnt > 1) hw[n++] = (g3k_hint_t){ "Up/Down", "City" };
+        hw[n++] = (g3k_hint_t){ "Left/Right", "+/-30m" };
+        if (s_scrub_min != 0) hw[n++] = (g3k_hint_t){ "0", "Now" };
+        if (cnt < G3K_MAX_WORLD_CITIES) hw[n++] = (g3k_hint_t){ "A", "Add" };
+        if (cnt > 0) hw[n++] = (g3k_hint_t){ "Del", "Remove" };
+        if (cnt > 1) hw[n++] = (g3k_hint_t){ "Shift+Up/Dn", "Move" };
+        hw[n++] = (g3k_hint_t){ "Esc", s_scrub_min != 0 ? "Reset" : "Home" };
+        ui_shell_set_hints(hw, n);
     }
 }
 
@@ -630,8 +685,8 @@ static bool world_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
     bool alt   = (mod & (HAL_MOD_LALT   | HAL_MOD_RALT))   != 0;
 
     if (s_picker_on) {
-        int matches[WC_PICKER_VIS];
-        size_t n = collect_picker_matches(matches, WC_PICKER_VIS);
+        int matches[CITY_DB_LEN];
+        size_t n = collect_picker_matches(matches, CITY_DB_LEN);
 
         if (lv_key == LV_KEY_ESC) {
             hal_audio_play(HAL_SFX_BACK);
@@ -684,6 +739,7 @@ static bool world_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
             hal_audio_play(HAL_SFX_BACK);
             refresh_top();
             rebuild_list();
+            update_hints();
             return true;
         }
         hal_audio_play(HAL_SFX_BACK);
@@ -732,28 +788,34 @@ static bool world_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         return true;
     }
     if (lv_key == LV_KEY_LEFT) {
+        bool was_zero = (s_scrub_min == 0);
         s_scrub_min -= shift ? 60 : 30;
         hal_audio_play(HAL_SFX_NAV);
         refresh_top();
         rebuild_list();
+        if (was_zero != (s_scrub_min == 0)) update_hints();
         return true;
     }
     if (lv_key == LV_KEY_RIGHT) {
+        bool was_zero = (s_scrub_min == 0);
         s_scrub_min += shift ? 60 : 30;
         hal_audio_play(HAL_SFX_NAV);
         refresh_top();
         rebuild_list();
+        if (was_zero != (s_scrub_min == 0)) update_hints();
         return true;
     }
     if (!ctrl && !alt && (lv_key == '0' || lv_key == 'r' || lv_key == 'R')) {
-        s_scrub_min = 0;
-        hal_audio_play(HAL_SFX_BACK);
-        refresh_top();
-        rebuild_list();
+        if (s_scrub_min != 0) {
+            s_scrub_min = 0;
+            hal_audio_play(HAL_SFX_BACK);
+            refresh_top();
+            rebuild_list();
+            update_hints();
+        }
         return true;
     }
     if (!ctrl && !alt && (lv_key == 'a' || lv_key == 'A' || lv_key == 'n' || lv_key == 'N')) {
-        hal_audio_play(HAL_SFX_CONFIRM);
         open_picker();
         return true;
     }
@@ -822,7 +884,17 @@ void app_worldclock_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_local_meta, f->mono_md, 0);
     lv_obj_set_style_text_color(s_local_meta, G3K_COL_TEXT_MUTED, 0);
 
-    s_scrub_badge = lv_obj_create(top);
+    lv_obj_t *tr_grp = lv_obj_create(top);
+    lv_obj_set_size(tr_grp, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_remove_flag(tr_grp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(tr_grp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(tr_grp, 0, 0);
+    lv_obj_set_style_pad_all(tr_grp, 0, 0);
+    lv_obj_set_flex_flow(tr_grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(tr_grp, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(tr_grp, 12, 0);
+
+    s_scrub_badge = lv_obj_create(tr_grp);
     lv_obj_set_size(s_scrub_badge, LV_SIZE_CONTENT, 36);
     lv_obj_remove_flag(s_scrub_badge, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_scrub_badge, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
@@ -841,6 +913,10 @@ void app_worldclock_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_scrub_lbl, f->mono_sm, 0);
     lv_obj_set_style_text_color(s_scrub_lbl, G3K_COL_WARN, 0);
     lv_obj_add_flag(s_scrub_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+    lv_obj_t *badd = g3k_ui_btn_outline(tr_grp, "+ Add", on_add_btn_click, NULL);
+    lv_obj_set_height(badd, 36);
+    if (hal_input_get_group()) lv_group_remove_obj(badd);
 
     /* 6-row city list */
     s_list_box = lv_obj_create(s_root);

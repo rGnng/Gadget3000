@@ -34,8 +34,6 @@ static const char *TAG = "app_uvc";
 #define UVC_DPI_PHYS_H  1280
 
 static lv_obj_t   *s_nosig_bg   = NULL;
-static lv_obj_t   *s_hud_left   = NULL;
-static lv_obj_t   *s_hud_right  = NULL;
 static lv_timer_t *s_tmr        = NULL;
 static bool        s_fullscreen = false;
 
@@ -315,22 +313,24 @@ static void start_uvc_hw_stream(void)
 
 static void update_hud(bool force)
 {
-    if (!s_hud_left || s_fullscreen) return;
+    if (s_fullscreen) return;
     char buf[48];
     if (s_has_signal) {
         uint16_t w = s_cur_w ? s_cur_w : (s_mode_cnt > 0 ? s_modes[s_mode_idx].width : 0);
         uint16_t h = s_cur_h ? s_cur_h : (s_mode_cnt > 0 ? s_modes[s_mode_idx].height : 0);
-        snprintf(buf, sizeof(buf), "UVC %ux%u %lu FPS",
+        snprintf(buf, sizeof(buf), "%ux%u %lu FPS",
                  (unsigned)w, (unsigned)h, (unsigned long)s_fps);
     } else if (hal_usb_uvc_is_present() && s_mode_cnt > 0 && s_mode_idx < s_mode_cnt) {
-        snprintf(buf, sizeof(buf), "UVC %ux%u",
+        snprintf(buf, sizeof(buf), "%ux%u",
                  (unsigned)s_modes[s_mode_idx].width, (unsigned)s_modes[s_mode_idx].height);
+    } else if (hal_usb_uvc_is_present()) {
+        snprintf(buf, sizeof(buf), "CONNECTING");
     } else {
-        snprintf(buf, sizeof(buf), "UVC");
+        snprintf(buf, sizeof(buf), "NO CAMERA");
     }
     if (force || strcmp(buf, s_last_hud) != 0) {
         snprintf(s_last_hud, sizeof(s_last_hud), "%s", buf);
-        lv_label_set_text(s_hud_left, buf);
+        ui_shell_set_status_right(buf);
     }
 }
 
@@ -415,7 +415,7 @@ static void capture_photo(void)
         ESP_LOGI(TAG, "Captured %s/%s (%u bytes)", G3K_DIR_DCIM, fname, (unsigned)len);
     } else {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Write error");
+        ui_shell_toast("Save failed");
     }
     free(copy);
 }
@@ -444,14 +444,6 @@ static void apply_fullscreen(bool fs)
     s_scale_up   = fs;
 
     ui_shell_set_fullscreen(fs);
-    if (s_hud_left) {
-        lv_obj_t *p = lv_obj_get_parent(s_hud_left);
-        if (p) { if (fs) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(p, LV_OBJ_FLAG_HIDDEN); }
-    }
-    if (s_hud_right) {
-        lv_obj_t *p = lv_obj_get_parent(s_hud_right);
-        if (p) { if (fs) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(p, LV_OBJ_FLAG_HIDDEN); }
-    }
     if (!fs) update_hud(true);
 
     lv_obj_invalidate(lv_screen_active());
@@ -480,7 +472,7 @@ static void open_uvc_ctx(void)
     g3k_ctx_item_t items[2 + HAL_USB_UVC_MAX_MODES];
     size_t n = 0;
     items[n++] = (g3k_ctx_item_t){ s_fullscreen ? "Exit Fullscreen" : "Fullscreen", "Enter", ctx_fs,      NULL, NULL };
-    items[n++] = (g3k_ctx_item_t){ "Capture Photo",                                 "Space", ctx_capture, NULL, NULL };
+    items[n++] = (g3k_ctx_item_t){ "Capture",                                       "Space", ctx_capture, NULL, NULL };
 
     size_t max_show = s_mode_cnt < 8 ? s_mode_cnt : 8;
     for (size_t i = 0; i < max_show; i++) {
@@ -494,7 +486,7 @@ static void open_uvc_ctx(void)
         items[n++] = (g3k_ctx_item_t){ s_ctx_res_lbls[i], (i == s_mode_idx) ? "*" : "",
                                        ctx_res, (void *)(uintptr_t)i, NULL };
     }
-    ui_shell_open_ctx("UVC CAPTURE", items, n);
+    ui_shell_open_ctx("UVC", items, n);
 }
 
 static void uvc_render_cb(lv_timer_t *t)
@@ -550,29 +542,6 @@ static bool uvc_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
     return false;
 }
 
-static lv_obj_t *make_hud_badge(lv_obj_t *parent, lv_align_t align, int32_t dx, int32_t dy, const char *text)
-{
-    const g3k_fonts_t *f = g3k_fonts_get();
-    lv_obj_t *box = lv_obj_create(parent);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(box, lv_color_hex(0x080808), 0);
-    lv_obj_set_style_bg_opa(box, LV_OPA_80, 0);
-    lv_obj_set_style_border_color(box, lv_color_hex(0x333333), 0);
-    lv_obj_set_style_border_width(box, 1, 0);
-    lv_obj_set_style_radius(box, 0, 0);
-    lv_obj_set_style_pad_hor(box, 10, 0);
-    lv_obj_set_style_pad_ver(box, 4, 0);
-    lv_obj_align(box, align, dx, dy);
-
-    lv_obj_t *lbl = lv_label_create(box);
-    lv_label_set_text(lbl, text ? text : "");
-    lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
-    lv_obj_set_style_text_color(lbl, G3K_COL_TEXT, 0);
-    return lbl;
-}
-
 void app_uvc_create(lv_obj_t *parent)
 {
     if (!s_jpg_mtx) s_jpg_mtx = xSemaphoreCreateMutex();
@@ -620,7 +589,7 @@ void app_uvc_create(lv_obj_t *parent)
         { "Enter", "Fullscreen" },
         { "Space", "Capture" },
         { "Alt+Z", "Menu" },
-        { "Esc",   "Exit" },
+        { "Esc",   "Home" },
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
 
@@ -640,8 +609,6 @@ void app_uvc_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(s_nosig_bg, 0, 0);
     lv_obj_add_event_cb(s_nosig_bg, on_nosig_draw, LV_EVENT_DRAW_MAIN, NULL);
 
-    s_hud_left  = make_hud_badge(vf, LV_ALIGN_TOP_LEFT,  16, 14, "");
-    s_hud_right = make_hud_badge(vf, LV_ALIGN_TOP_RIGHT, -16, 14, "SD /Gadget3000/dcim");
     update_hud(true);
 
     s_worker_run = true;
@@ -667,7 +634,8 @@ void app_uvc_destroy(void)
     int wait = 0;
     while (s_worker_alive && wait++ < 80) vTaskDelay(pdMS_TO_TICKS(20));
 
-    s_nosig_bg = s_hud_left = s_hud_right = NULL;
+    s_nosig_bg = NULL;
+    ui_shell_set_status_right("");
 
     if (!s_worker_alive) {
         /* Keep s_hw_jpeg and s_ppa_srm persistent to avoid DMA2D/ISR teardown churn */

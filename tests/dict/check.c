@@ -25,14 +25,13 @@ static void bsp_display_lock(unsigned timeout) { assert(!locked); locked = true;
 static void bsp_display_unlock(void);
 #include "apps/app_dict.c"
 
-static bool saw_index, saw_blocks, left;
+static bool saw_load, left;
 static void bsp_display_unlock(void)
 {
     assert(locked);
     if (s_hero_phon && s_load_state == LOAD_RUNNING) {
         const char *step = lv_label_get_text(s_hero_phon);
-        if (strstr(step, "Loading index for Example")) saw_index = true;
-        if (strstr(step, "Loading block table for Example")) saw_blocks = true;
+        if (strstr(step, "Example")) saw_load = true;
     }
     locked = false;
 }
@@ -115,7 +114,8 @@ int main(void)
     make_book();
     s_scope = 0;
     open_dictionary();
-    assert(!scans && !starts && strstr(lv_label_get_text(s_hero_phon), "Scanning"));
+    assert(!scans && !starts && !strcmp(lv_label_get_text(s_hero_title), "Loading..."));
+    assert(lv_obj_has_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN));
     search_debounce_cb(NULL);
     assert(starts == 1 && !scans);
     dict_commit_cb("cat", NULL);
@@ -123,12 +123,13 @@ int main(void)
     search_debounce_cb(NULL);
     assert(!s_hit_n && starts == 1 && !strcmp(lv_label_get_text(s_lbl_query), "cat_"));
     worker(argument);
-    assert(saw_index && saw_blocks && finishes == 1 && s_dict_n == 1);
+    assert(saw_load && finishes == 1 && s_dict_n == 1);
     search_debounce_cb(NULL);
     assert(s_hit_n == 1 && !strcmp(lv_label_get_text(s_hero_title), "Cat"));
-    /* Clear query -> Ready only on right pane, no left Ready label, no top-right count */
+    /* Clear query -> clean blank right pane, no left Ready label, no top-right count */
     dict_key_cb(LV_KEY_ESC, 0, 0, NULL);
-    assert(!s_hit_n && !strcmp(lv_label_get_text(s_hero_phon), "Ready"));
+    assert(!s_hit_n && !strcmp(lv_label_get_text(s_hero_title), ""));
+    assert(!strcmp(lv_label_get_text(s_hero_phon), ""));
     assert(!strcmp(lv_label_get_text(s_hero_dict), ""));
     assert(lv_obj_has_flag(s_lbl_empty, LV_OBJ_FLAG_HIDDEN));
     /* Sanitizer maps Wisdom EN-JA/JA-EN tofu symbols to supported glyphs and keeps \x0E/\x0F lang switches */
@@ -156,12 +157,12 @@ int main(void)
     search_debounce_cb(NULL);
     worker(argument);
     search_debounce_cb(NULL);
-    assert(!s_dict_n && strstr(lv_label_get_text(s_hero_phon), "No dictionary files"));
+    assert(!s_dict_n && strstr(lv_label_get_text(s_hero_title), "No dictionaries"));
     leave();
     fail_start = true;
     open_dictionary();
     search_debounce_cb(NULL);
-    assert(strstr(lv_label_get_text(s_hero_phon), "Could not start"));
+    assert(strstr(lv_label_get_text(s_hero_title), "Could not start"));
     leave();
     puts("Dictionary first frame, progress, deferred search, exit, reopen and errors passed");
 }

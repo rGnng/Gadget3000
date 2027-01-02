@@ -72,6 +72,8 @@ static void add_new_alarm(void)
         hal_audio_play(HAL_SFX_CONFIRM);
         rebuild_rows();
         update_hints();
+    } else {
+        hal_audio_play(HAL_SFX_ERROR);
     }
 }
 
@@ -220,6 +222,13 @@ static void on_add_row_click(lv_event_t *e)
 static void on_day_chip_click(lv_event_t *e)
 {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx == -1) {
+        s_day_edit = false;
+        hal_audio_play(HAL_SFX_CONFIRM);
+        rebuild_rows();
+        update_hints();
+        return;
+    }
     if (idx < 0 || idx > 6) return;
     s_day_col = idx;
     int d = k_day_order[idx];
@@ -536,6 +545,30 @@ static void rebuild_rows(void)
             lv_obj_center(tl);
             lv_obj_add_flag(tl, LV_OBJ_FLAG_EVENT_BUBBLE);
         }
+
+        lv_obj_t *sp = lv_obj_create(s_day_bar);
+        lv_obj_set_size(sp, 1, 1);
+        lv_obj_set_flex_grow(sp, 1);
+        lv_obj_set_style_bg_opa(sp, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(sp, 0, 0);
+
+        lv_obj_t *bdone = lv_obj_create(s_day_bar);
+        lv_obj_set_size(bdone, 84, 34);
+        lv_obj_remove_flag(bdone, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(bdone, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(bdone, G3K_COL_FOCUS_BG, 0);
+        lv_obj_set_style_bg_opa(bdone, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bdone, 0, 0);
+        lv_obj_set_style_radius(bdone, 0, 0);
+        lv_obj_set_style_pad_all(bdone, 0, 0);
+        lv_obj_add_event_cb(bdone, on_day_chip_click, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+
+        lv_obj_t *dlbl = lv_label_create(bdone);
+        lv_label_set_text(dlbl, "Done");
+        lv_obj_set_style_text_font(dlbl, f->mono_sm, 0);
+        lv_obj_set_style_text_color(dlbl, G3K_COL_FOCUS_FG, 0);
+        lv_obj_center(dlbl);
+        lv_obj_add_flag(dlbl, LV_OBJ_FLAG_EVENT_BUBBLE);
     }
 }
 
@@ -547,8 +580,11 @@ static void update_status_right(void)
         int hh = na.minutes_away / 60;
         int mm = na.minutes_away % 60;
         if (na.is_snooze) {
-            snprintf(buf, sizeof(buf), "SNZ %02u:%02u (%dm)  [X]",
+            snprintf(buf, sizeof(buf), "Snooze %02u:%02u (%dm)",
                      (unsigned)na.hour, (unsigned)na.minute, na.minutes_away);
+        } else if (hh > 0 && mm == 0) {
+            snprintf(buf, sizeof(buf), "%02u:%02u  %dh",
+                     (unsigned)na.hour, (unsigned)na.minute, hh);
         } else if (hh > 0) {
             snprintf(buf, sizeof(buf), "%02u:%02u  %dh %dm",
                      (unsigned)na.hour, (unsigned)na.minute, hh, mm);
@@ -575,17 +611,41 @@ static void update_hints(void)
         };
         ui_shell_set_hints(hl, sizeof(hl) / sizeof(hl[0]));
     } else if (s_editing) {
-        static const g3k_hint_t he[] = {
-            { "Left/Right", "Col" }, { "Up/Down", "Adjust" }, { "0-9", "Time" },
-            { "W", "Days" }, { "Enter", "Done" },
-        };
-        ui_shell_set_hints(he, sizeof(he) / sizeof(he[0]));
+        g3k_hint_t he[5];
+        size_t n = 0;
+        he[n++] = (g3k_hint_t){ "Left/Right", "Col" };
+        if (s_col == 0) {
+            he[n++] = (g3k_hint_t){ "Space", "Toggle" };
+        } else if (s_col == 1 || s_col == 2) {
+            he[n++] = (g3k_hint_t){ "Up/Down", "Adjust" };
+            he[n++] = (g3k_hint_t){ "0-9", "Time" };
+        } else if (s_col == 3) {
+            he[n++] = (g3k_hint_t){ "Up/Down", "Preset" };
+            he[n++] = (g3k_hint_t){ "Space", "Days" };
+        } else {
+            he[n++] = (g3k_hint_t){ "Up/Down", "Tone" };
+        }
+        he[n++] = (g3k_hint_t){ "Enter", "Done" };
+        ui_shell_set_hints(he, n);
     } else {
-        static const g3k_hint_t hb[] = {
-            { "Up/Down", "Row" }, { "Enter", "Edit" }, { "Space", "Enable" },
-            { "N", "New" }, { "Del", "Delete" }, { "Esc", "Back" },
-        };
-        ui_shell_set_hints(hb, sizeof(hb) / sizeof(hb[0]));
+        g3k_state_lock();
+        size_t cnt = g3k_state_get()->alarm_count;
+        g3k_state_unlock();
+        bool on_new = ((size_t)s_row >= cnt);
+        g3k_hint_t hb[7];
+        size_t n = 0;
+        if (cnt > 0) hb[n++] = (g3k_hint_t){ "Up/Down", "Row" };
+        if (on_new) {
+            hb[n++] = (g3k_hint_t){ "Enter", "New" };
+        } else {
+            hb[n++] = (g3k_hint_t){ "Enter", "Edit" };
+            hb[n++] = (g3k_hint_t){ "Space", "Toggle" };
+            if (cnt < G3K_MAX_ALARMS) hb[n++] = (g3k_hint_t){ "N", "New" };
+            hb[n++] = (g3k_hint_t){ "Del", "Delete" };
+        }
+        if (g3k_timer_svc_has_snooze()) hb[n++] = (g3k_hint_t){ "X", "Cancel Snooze" };
+        hb[n++] = (g3k_hint_t){ "Esc", "Home" };
+        ui_shell_set_hints(hb, n);
     }
 }
 
@@ -759,12 +819,14 @@ static bool alarm_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         s_row = (s_row + row_count - 1) % row_count;
         hal_audio_play(HAL_SFX_NAV);
         rebuild_rows();
+        update_hints();
         return true;
     }
     if (lv_key == LV_KEY_DOWN && row_count > 0) {
         s_row = (s_row + 1) % row_count;
         hal_audio_play(HAL_SFX_NAV);
         rebuild_rows();
+        update_hints();
         return true;
     }
     if (!ctrl && !alt && (lv_key == 'n' || lv_key == 'N')) {
@@ -775,6 +837,7 @@ static bool alarm_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         g3k_timer_svc_cancel_snooze();
         hal_audio_play(HAL_SFX_BACK);
         update_status_right();
+        update_hints();
         return true;
     }
 
@@ -851,7 +914,7 @@ void app_alarm_create(lv_obj_t *parent)
     lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     const struct { const char *t; int32_t w; bool center; } cols[5] = {
-        { "ENABLE", COL_EN_W,   true  },
+        { "ON",     COL_EN_W,   true  },
         { "TIME",   COL_TM_W,   false },
         { "REPEAT", COL_REP_W,  false },
         { "TONE",   COL_TONE_W, false },

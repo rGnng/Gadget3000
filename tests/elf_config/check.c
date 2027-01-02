@@ -29,6 +29,7 @@ void ui_shell_set_custom_input(hal_key_intercept_cb_t key, g3k_text_commit_cb_t 
 }
 void ui_shell_blur_input(void) { key_handler = NULL; }
 void hal_audio_play(hal_sfx_t sfx) {}
+lv_group_t *hal_input_get_group(void) { return NULL; }
 const g3k_fonts_t *g3k_fonts_get(void)
 {
     static g3k_fonts_t fonts;
@@ -156,7 +157,7 @@ int main(void)
     key('a');
     assert(lv_textarea_get_password_mode(menu.input));
     key(LV_KEY_ENTER);
-    assert(!strcmp(values[4], "a") && !strcmp(right(4), "Change..."));
+    assert(!strcmp(values[4], "a") && !strcmp(right(4), "••••"));
 
     key(LV_KEY_DOWN);
     key(LV_KEY_ENTER);

@@ -107,7 +107,7 @@ typedef enum {
 #define CTX_ROW_H     46
 #define SET_CAT_COUNT 9
 static const char *const s_set_cat_names[SET_CAT_COUNT] = {
-    "Network", "Date & Time", "Display", "Sound", "USB & Periph.",
+    "Network", "Date & Time", "Display", "Sound", "Peripherals",
     "Language", "Nextcloud", "Bluetooth", "About",
 };
 static const char s_set_cat_keys[SET_CAT_COUNT] = {
@@ -1211,6 +1211,11 @@ void ui_shell_set_fullscreen(bool fullscreen)
     }
 }
 
+bool ui_shell_is_fullscreen(void)
+{
+    return s_fullscreen;
+}
+
 static void close_tmr_alert_overlay(void);
 
 /* ==================== GLOBAL KEYBOARD ROUTING ==================== */
@@ -1648,7 +1653,7 @@ static void nav_async_cb(void *arg)
     }
 
     if (target == G3K_APP_ELF_APPS && s_cur_app == G3K_APP_MARKDOWN && app_markdown_busy()) {
-        ui_shell_toast("Save or close the document before launching");
+        ui_shell_toast("Close document first");
         return;
     }
 
@@ -2178,7 +2183,7 @@ static void sync_timer_alert_overlay(void)
         lv_obj_set_flex_align(s_tmr_alert_hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
         lv_obj_t *hl = lv_label_create(s_tmr_alert_hdr);
-        lv_label_set_text(hl, al.is_alarm ? "ALARM" : "DONE");
+        lv_label_set_text(hl, al.is_alarm ? "ALARM" : "TIMER");
         lv_obj_set_style_text_font(hl, f->mono_md, 0);
         lv_obj_set_style_text_color(hl, lv_color_white(), 0);
 
@@ -2194,13 +2199,20 @@ static void sync_timer_alert_overlay(void)
 
         s_tmr_alert_title = lv_label_create(body);
         lv_label_set_text(s_tmr_alert_title, al.title);
+        lv_obj_set_width(s_tmr_alert_title, LV_PCT(100));
+        lv_label_set_long_mode(s_tmr_alert_title, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(s_tmr_alert_title, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(s_tmr_alert_title, f->ui_xl, 0);
         lv_obj_set_style_text_color(s_tmr_alert_title, G3K_COL_TEXT, 0);
 
         s_tmr_alert_sub = lv_label_create(body);
         lv_label_set_text(s_tmr_alert_sub, al.subtitle);
+        lv_obj_set_width(s_tmr_alert_sub, LV_PCT(100));
+        lv_label_set_long_mode(s_tmr_alert_sub, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(s_tmr_alert_sub, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(s_tmr_alert_sub, f->ui_md, 0);
         lv_obj_set_style_text_color(s_tmr_alert_sub, G3K_COL_TEXT_MUTED, 0);
+        if (!al.subtitle[0]) lv_obj_add_flag(s_tmr_alert_sub, LV_OBJ_FLAG_HIDDEN);
 
         lv_obj_t *btns = lv_obj_create(body);
         lv_obj_set_size(btns, LV_PCT(100), 46);
@@ -2212,13 +2224,13 @@ static void sync_timer_alert_overlay(void)
         lv_obj_set_flex_align(btns, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(btns, 16, 0);
 
-        lv_obj_t *bdis = g3k_ui_btn(btns, "Dismiss  [Enter / Space]", G3K_COL_DANGER, on_tmr_alert_dismiss_click, NULL);
+        lv_obj_t *bdis = g3k_ui_btn(btns, "Dismiss", G3K_COL_DANGER, on_tmr_alert_dismiss_click, NULL);
         lv_obj_set_height(bdis, 42);
         if (grp) lv_group_remove_obj(bdis);
 
         s_tmr_alert_snz = NULL;
         if (al.is_alarm) {
-            s_tmr_alert_snz = g3k_ui_btn_outline(btns, "Snooze 5m  [S]", on_tmr_alert_snooze_click, NULL);
+            s_tmr_alert_snz = g3k_ui_btn_outline(btns, "Snooze 5m", on_tmr_alert_snooze_click, NULL);
             lv_obj_set_height(s_tmr_alert_snz, 42);
             if (grp) lv_group_remove_obj(s_tmr_alert_snz);
         }

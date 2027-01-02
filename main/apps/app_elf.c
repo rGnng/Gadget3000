@@ -266,6 +266,7 @@ static lv_obj_t         *s_freeze_img    = NULL;
 static g3k_elf_pcm_cb_t  s_saved_pcm_cb  = NULL;
 static void             *s_saved_pcm_ctx = NULL;
 static char              s_elf_path[256];
+static char              s_elf_disp_name[48];
 
 /* ==================== ELF RESOURCE TRACKER (#41) ==================== */
 #define ELF_MAX_TIMERS     48
@@ -903,6 +904,14 @@ static bool elf_cfg_embed_has_modal(void *ctx)
 static void elf_show_menu_items(void)
 {
     if (!s_in_sys_menu || s_exit_req) return;
+    char tab_title[48] = "ELF APP";
+    if (s_elf_disp_name[0]) {
+        size_t i = 0;
+        for (; s_elf_disp_name[i] && i + 1 < sizeof(tab_title); i++) {
+            tab_title[i] = (char)toupper((unsigned char)s_elf_disp_name[i]);
+        }
+        tab_title[i] = '\0';
+    }
     if (g3k_cfg_has_active()) {
         const g3k_ctx_custom_t custom = {
             .create     = elf_cfg_embed_create,
@@ -911,7 +920,7 @@ static void elf_show_menu_items(void)
             .has_modal  = elf_cfg_embed_has_modal,
             .ctx        = NULL,
         };
-        ui_shell_open_ctx_custom("ELF APP", &custom);
+        ui_shell_open_ctx_custom(tab_title, &custom);
         if (ui_shell_is_ctx_open()) {
             ui_shell_set_ctx_close_cb(elf_resume_from_menu, NULL);
             return;
@@ -921,7 +930,7 @@ static void elf_show_menu_items(void)
         { "Resume",   "Esc",   elf_resume_from_menu, NULL, NULL },
         { "Exit App", "Alt+Q", elf_exit_from_menu,   NULL, NULL },
     };
-    ui_shell_open_ctx("ELF APP", items, sizeof(items) / sizeof(items[0]));
+    ui_shell_open_ctx(tab_title, items, sizeof(items) / sizeof(items[0]));
     ui_shell_set_ctx_close_cb(elf_resume_from_menu, NULL);
 }
 
@@ -1452,18 +1461,21 @@ static void elf_runner_task(void *arg)
 
     FILE *f = fopen(s_elf_path, "rb");
     if (!f) {
-        snprintf(err_msg, sizeof(err_msg), "Failed to open:\n%s", s_elf_path);
+        ESP_LOGE(TAG, "Failed to open ELF: %s", s_elf_path);
+        snprintf(err_msg, sizeof(err_msg), "Cannot open app");
         goto done;
     }
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
-        snprintf(err_msg, sizeof(err_msg), "Failed to seek ELF file");
+        ESP_LOGE(TAG, "Failed to seek ELF: %s", s_elf_path);
+        snprintf(err_msg, sizeof(err_msg), "Invalid app file");
         goto done;
     }
     long fsz = ftell(f);
     if (fsz <= 64 || fsz > 12 * 1024 * 1024) {
         fclose(f);
-        snprintf(err_msg, sizeof(err_msg), "Invalid ELF size: %ld bytes", fsz);
+        ESP_LOGE(TAG, "Invalid ELF size: %ld bytes", fsz);
+        snprintf(err_msg, sizeof(err_msg), "Invalid app file");
         goto done;
     }
     rewind(f);
@@ -1472,14 +1484,16 @@ static void elf_runner_task(void *arg)
     uint8_t *elf_buf = heap_caps_aligned_alloc(64, (size_t)fsz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!elf_buf) {
         fclose(f);
-        snprintf(err_msg, sizeof(err_msg), "Out of PSRAM for %ld-byte ELF", fsz);
+        ESP_LOGE(TAG, "Out of PSRAM for %ld-byte ELF", fsz);
+        snprintf(err_msg, sizeof(err_msg), "Not enough memory");
         goto done;
     }
     size_t got = fread(elf_buf, 1, (size_t)fsz, f);
     fclose(f);
     if (got != (size_t)fsz) {
         heap_caps_free(elf_buf);
-        snprintf(err_msg, sizeof(err_msg), "Short read: %u / %ld bytes", (unsigned)got, fsz);
+        ESP_LOGE(TAG, "ELF short read: %u / %ld bytes", (unsigned)got, fsz);
+        snprintf(err_msg, sizeof(err_msg), "Read error");
         goto done;
     }
 
@@ -1488,7 +1502,8 @@ static void elf_runner_task(void *arg)
     memset(&elf, 0, sizeof(elf));
     if (esp_elf_init(&elf) != 0) {
         heap_caps_free(elf_buf);
-        snprintf(err_msg, sizeof(err_msg), "esp_elf_init failed");
+        ESP_LOGE(TAG, "esp_elf_init failed");
+        snprintf(err_msg, sizeof(err_msg), "Failed to launch app");
         goto done;
     }
 
@@ -1496,7 +1511,8 @@ static void elf_runner_task(void *arg)
     heap_caps_free(elf_buf);
     if (rel != 0) {
         esp_elf_deinit(&elf);
-        snprintf(err_msg, sizeof(err_msg), "ELF relocate failed (err=%d)\nCheck serial log for missing symbols.", rel);
+        ESP_LOGE(TAG, "ELF relocate failed (err=%d) for %s", rel, s_elf_path);
+        snprintf(err_msg, sizeof(err_msg), "Incompatible app (%d)", rel);
         goto done;
     }
 
@@ -1575,19 +1591,39 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path)
     lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(root, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
+    s_elf_disp_name[0] = '\0';
+    if (s_elf_path[0]) {
+        g3k_elf_meta_t emeta;
+        if (app_elf_read_meta(s_elf_path, &emeta) && emeta.name[0]) {
+            snprintf(s_elf_disp_name, sizeof(s_elf_disp_name), "%.47s", emeta.name);
+        } else {
+            const char *base = strrchr(s_elf_path, '/');
+            base = base ? base + 1 : s_elf_path;
+            size_t blen = strlen(base);
+            if (blen > 4 && strcasecmp(base + blen - 4, ".elf") == 0) blen -= 4;
+            if (blen >= sizeof(s_elf_disp_name)) blen = sizeof(s_elf_disp_name) - 1;
+            memcpy(s_elf_disp_name, base, blen);
+            s_elf_disp_name[blen] = '\0';
+        }
+    }
+
     s_status_lbl = lv_label_create(root);
     lv_obj_set_width(s_status_lbl, LV_PCT(90));
     lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_WRAP);
-    char msg[300];
-    snprintf(msg, sizeof(msg), "Loading ELF app...\n%s", s_elf_path);
+    char msg[80];
+    if (s_elf_disp_name[0]) snprintf(msg, sizeof(msg), "Loading %s...", s_elf_disp_name);
+    else                    snprintf(msg, sizeof(msg), "Loading...");
     lv_label_set_text(s_status_lbl, msg);
     lv_obj_set_style_text_font(s_status_lbl, f->mono_md, 0);
     lv_obj_set_style_text_color(s_status_lbl, G3K_COL_TEXT_MUTED, 0);
     lv_obj_set_style_text_align(s_status_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
     static const g3k_hint_t hints[] = {
-        { "Alt+Q", "Exit ELF App" },
-        { "Esc",   "Back" },
+        { "Alt+Z", "Menu" },
+        { "Alt+Q", "Exit" },
+    };
+    static const g3k_hint_t err_hints[] = {
+        { "Esc", "Home" },
     };
     ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
     ui_shell_set_app_key_cb(elf_key_cb, NULL);
@@ -1597,7 +1633,8 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path)
     if (!s_paused_sem) s_paused_sem = xSemaphoreCreateBinary();
     if (!s_resume_sem) s_resume_sem = xSemaphoreCreateBinary();
     if (!s_res_mtx || !s_paused_sem || !s_resume_sem) {
-        lv_label_set_text(s_status_lbl, "Not enough memory to start ELF");
+        lv_label_set_text(s_status_lbl, "Not enough memory");
+        ui_shell_set_hints(err_hints, sizeof(err_hints) / sizeof(err_hints[0]));
         return;
     }
     if (++s_launch_id == 0) ++s_launch_id;
@@ -1605,7 +1642,8 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path)
     xSemaphoreTake(s_resume_sem, 0);
 
     if (!s_elf_path[0]) {
-        lv_label_set_text(s_status_lbl, "No ELF path specified");
+        lv_label_set_text(s_status_lbl, "No app selected");
+        ui_shell_set_hints(err_hints, sizeof(err_hints) / sizeof(err_hints[0]));
         return;
     }
 
@@ -1615,7 +1653,8 @@ void app_elf_create(lv_obj_t *parent, const char *elf_path)
         s_elf_task = NULL;
         ESP_LOGE(TAG, "Failed to start ELF runner task (free PSRAM=%u KB)",
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
-        lv_label_set_text(s_status_lbl, "Failed to start ELF runner task");
+        lv_label_set_text(s_status_lbl, "Failed to launch app");
+        ui_shell_set_hints(err_hints, sizeof(err_hints) / sizeof(err_hints[0]));
     } else {
         g3k_nc_push_poke();
     }

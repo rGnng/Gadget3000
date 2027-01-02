@@ -101,17 +101,17 @@ static void show_value(const g3k_cfg_provider_t *p, size_t index)
     lv_obj_t *right = lv_obj_get_child(row, 1);
     char value[128];
     if (item->type == G3K_CFG_ACTION) {
-        lv_label_set_text(right, "Run...");
+        lv_label_set_text(right, "");
     } else if (!item->key || !read_value(p, item, value, sizeof(value))) {
-        lv_label_set_text(right, "Unavailable");
+        lv_label_set_text(right, "--");
     } else if (is_password(item)) {
-        lv_label_set_text(right, "Change...");
+        lv_label_set_text(right, "••••");
     } else if (item->type == G3K_CFG_BOOL) {
         lv_label_set_text(right, is_on(value) ? "On" : "Off");
     } else if (item->type == G3K_CFG_SELECT) {
         int32_t n;
         if (!number(value, &n) || n < 0 || n >= option_count(item->options)) {
-            lv_label_set_text(right, "Unavailable");
+            lv_label_set_text(right, "--");
             return;
         }
         const char *start = item->options;
@@ -121,7 +121,7 @@ static void show_value(const g3k_cfg_provider_t *p, size_t index)
     } else if (item->type == G3K_CFG_INT && item->unit) {
         lv_label_set_text_fmt(right, "%s%s", value, item->unit);
     } else {
-        lv_label_set_text(right, value[0] ? value : "Edit...");
+        lv_label_set_text(right, value[0] ? value : "--");
     }
 }
 
@@ -171,20 +171,16 @@ static void highlight(size_t index, bool active)
 static void update_controls(const g3k_cfg_item_t *item)
 {
     const char *close_lbl = menu.embedded ? "Close" : "Back";
+    lv_obj_set_style_text_color(menu.help, G3K_COL_TEXT_MUTED, 0);
     if (!item) {
         lv_obj_set_hidden(menu.minus, true);
         lv_obj_set_hidden(menu.plus, true);
         lv_obj_set_hidden(menu.hint, false);
+        lv_obj_set_hidden(menu.back, menu.embedded);
+        lv_obj_set_hidden(menu.help, true);
         lv_label_set_text(lv_obj_get_child(menu.back, 0), close_lbl);
-        if (is_resume_row(menu.index)) {
-            lv_label_set_text(lv_obj_get_child(menu.apply, 0), "Resume");
-            lv_label_set_text(menu.hint, "Enter to resume  ·  Tab for Settings");
-            lv_label_set_text(menu.help, "Return to the running ELF app");
-        } else {
-            lv_label_set_text(lv_obj_get_child(menu.apply, 0), "Exit");
-            lv_label_set_text(menu.hint, "Enter to exit  ·  Tab for Settings");
-            lv_label_set_text(menu.help, "Close the ELF app and return to launcher");
-        }
+        lv_label_set_text(menu.hint, "");
+        lv_label_set_text(lv_obj_get_child(menu.apply, 0), is_resume_row(menu.index) ? "Resume" : "Exit");
         return;
     }
 
@@ -193,24 +189,38 @@ static void update_controls(const g3k_cfg_item_t *item)
     lv_obj_set_hidden(menu.minus, !arrows);
     lv_obj_set_hidden(menu.plus, !arrows);
     lv_obj_set_hidden(menu.hint, menu.input != NULL);
+    lv_obj_set_hidden(menu.back, menu.embedded && !modal);
     lv_label_set_text(lv_obj_get_child(menu.back, 0), modal ? "Cancel" : close_lbl);
     const char *verb = menu.confirming ? "Confirm" : menu.input ? "Save" :
-                       item->type == G3K_CFG_ACTION ? "Run..." :
+                       item->type == G3K_CFG_ACTION ? "Run" :
                        item->type == G3K_CFG_BOOL ? "Toggle" :
                        item->type == G3K_CFG_SELECT ? "Next" : "Edit";
     lv_label_set_text(lv_obj_get_child(menu.apply, 0), verb);
     if (menu.confirming) {
         lv_label_set_text_fmt(menu.hint, "%s?", item->label ? item->label : item->key);
     } else {
-        lv_label_set_text(menu.hint, arrows ? "Left / Right to adjust" : "Enter to select");
+        lv_label_set_text(menu.hint, "");
     }
     if (item->type == G3K_CFG_INT && menu.input) {
-        lv_label_set_text_fmt(menu.help, "%s    %ld to %ld    Step %ld",
-                              item->label ? item->label : item->key,
-                              (long)item->min_val, (long)item->max_val, (long)(item->step > 0 ? item->step : 1));
+        int32_t step = item->step > 0 ? item->step : 1;
+        if (step > 1) {
+            lv_label_set_text_fmt(menu.help, "%ld..%ld, step %ld",
+                                  (long)item->min_val, (long)item->max_val, (long)step);
+        } else {
+            lv_label_set_text_fmt(menu.help, "%ld..%ld",
+                                  (long)item->min_val, (long)item->max_val);
+        }
+        lv_obj_set_hidden(menu.help, false);
+    } else if (item->description && item->description[0]) {
+        if (item->group && item->group[0]) {
+            lv_label_set_text_fmt(menu.help, "%s: %s", item->group, item->description);
+        } else {
+            lv_label_set_text(menu.help, item->description);
+        }
+        lv_obj_set_hidden(menu.help, false);
     } else {
-        lv_label_set_text_fmt(menu.help, "%s    %s", item->group ? item->group : "General",
-                              item->description ? item->description : "");
+        lv_label_set_text(menu.help, "");
+        lv_obj_set_hidden(menu.help, true);
     }
 }
 
@@ -259,6 +269,8 @@ static bool edit_key(uint32_t key, uint8_t mod, uint8_t hid, void *ctx)
     else if (key == LV_KEY_DEL) lv_textarea_delete_char_forward(menu.input);
     else if (key == LV_KEY_LEFT) lv_textarea_cursor_left(menu.input);
     else if (key == LV_KEY_RIGHT) lv_textarea_cursor_right(menu.input);
+    else if (key == LV_KEY_HOME) lv_textarea_set_cursor_pos(menu.input, 0);
+    else if (key == LV_KEY_END) lv_textarea_set_cursor_pos(menu.input, LV_TEXTAREA_CURSOR_LAST);
     else if (key >= 0x20 && key < 0x7f) lv_textarea_add_char(menu.input, key);
     return true;
 }
@@ -274,7 +286,8 @@ static bool begin_edit(const g3k_cfg_provider_t *p, const g3k_cfg_item_t *item)
     char value[128];
     if (!p->set_value || !read_value(p, item, value, sizeof(value))) return false;
     bool password = is_password(item);
-    menu.input = g3k_ui_input(lv_obj_get_parent(menu.hint), "", password);
+    const char *ph = password ? "Password" : (item->label ? item->label : "");
+    menu.input = g3k_ui_input(lv_obj_get_parent(menu.hint), ph, password);
     lv_obj_move_to_index(menu.input, 1);
     lv_obj_set_flex_grow(menu.input, 1);
     lv_obj_set_height(menu.input, 42);
@@ -347,8 +360,15 @@ static void handle_key(const g3k_cfg_provider_t *p, uint32_t key, size_t index)
     }
     show_value(p, ci);
     update_controls(item);
-    if (message[0]) lv_label_set_text(menu.help, message);
-    else if (!ok) lv_label_set_text(menu.help, "Change rejected. Check the value and try again.");
+    if (message[0]) {
+        lv_label_set_text(menu.help, message);
+        lv_obj_set_style_text_color(menu.help, ok ? G3K_COL_TEXT_MUTED : G3K_COL_DANGER, 0);
+        lv_obj_set_hidden(menu.help, false);
+    } else if (!ok) {
+        lv_label_set_text(menu.help, item->type == G3K_CFG_ACTION ? "Action failed" : "Invalid value");
+        lv_obj_set_style_text_color(menu.help, G3K_COL_DANGER, 0);
+        lv_obj_set_hidden(menu.help, false);
+    }
     hal_audio_play(!ok ? HAL_SFX_ERROR : key == LV_KEY_ENTER ? HAL_SFX_CONFIRM : HAL_SFX_NAV);
 }
 
@@ -410,15 +430,28 @@ static void row_click(lv_event_t *e)
     }
 }
 
+static void scrim_click(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == menu.root && !menu.input && !menu.confirming) {
+        hal_audio_play(HAL_SFX_BACK);
+        go_back();
+    }
+}
+
 static bool open_impl(lv_obj_t *parent, void (*back)(void), void (*on_exit)(void))
 {
     if (menu.root) return false;
     const g3k_cfg_provider_t *p = g3k_cfg_acquire(&menu.generation);
     if (!p) return false;
     menu.embedded = (parent != NULL);
+    if (!menu.embedded && p->item_count == 0) {
+        g3k_cfg_release();
+        return false;
+    }
     menu.on_back  = back;
     menu.on_exit  = on_exit;
     const g3k_fonts_t *fonts = g3k_fonts_get();
+    lv_group_t *grp = hal_input_get_group();
 
     lv_obj_t *box;
     if (menu.embedded) {
@@ -430,10 +463,11 @@ static bool open_impl(lv_obj_t *parent, void (*back)(void), void (*on_exit)(void
         lv_obj_set_style_pad_row(menu.root, 0, 0);
         box = menu.root;
     } else {
-        menu.root = g3k_ui_pane(lv_layer_top(), G3K_COL_BG);
+        menu.root = g3k_ui_pane(lv_layer_top(), lv_color_hex(0x000000));
         lv_obj_set_size(menu.root, G3K_SCREEN_W, G3K_SCREEN_H);
         lv_obj_set_scrollable(menu.root, false);
-        lv_obj_set_style_bg_opa(menu.root, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(menu.root, LV_OPA_60, 0);
+        lv_obj_add_event_cb(menu.root, scrim_click, LV_EVENT_CLICKED, NULL);
 
         box = g3k_ui_pane(menu.root, G3K_COL_CTX_BG);
         lv_obj_set_size(box, 820, 550);
@@ -454,30 +488,33 @@ static bool open_impl(lv_obj_t *parent, void (*back)(void), void (*on_exit)(void
     lv_obj_set_scroll_dir(menu.list, LV_DIR_VER);
 
     if (menu.embedded) {
-        g3k_ui_menu_row(menu.list, "Resume", "Esc", false, false, 45, row_click, (void *)(uintptr_t)0);
-        g3k_ui_menu_row(menu.list, "Exit App", "Alt+Q", false, false, 45, row_click, (void *)(uintptr_t)1);
+        lv_obj_t *r0 = g3k_ui_menu_row(menu.list, "Resume", "Esc", false, false, 45, row_click, (void *)(uintptr_t)0);
+        lv_obj_t *r1 = g3k_ui_menu_row(menu.list, "Exit App", "Alt+Q", false, false, 45, row_click, (void *)(uintptr_t)1);
+        if (grp) { lv_group_remove_obj(r0); lv_group_remove_obj(r1); }
 
-        lv_obj_t *sec = g3k_ui_pane(menu.list, G3K_COL_SURFACE_ALT);
-        lv_obj_set_size(sec, LV_PCT(100), 28);
-        lv_obj_set_scrollable(sec, false);
-        lv_obj_set_style_border_side(sec, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_color(sec, G3K_COL_BORDER_STRONG, 0);
-        lv_obj_set_style_border_width(sec, 1, 0);
-        lv_obj_set_style_pad_hor(sec, 16, 0);
-        lv_obj_set_flex_flow(sec, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(sec, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        if (p->item_count > 0) {
+            lv_obj_t *sec = g3k_ui_pane(menu.list, G3K_COL_SURFACE_ALT);
+            lv_obj_set_size(sec, LV_PCT(100), 28);
+            lv_obj_set_scrollable(sec, false);
+            lv_obj_set_style_border_side(sec, LV_BORDER_SIDE_BOTTOM, 0);
+            lv_obj_set_style_border_color(sec, G3K_COL_BORDER_STRONG, 0);
+            lv_obj_set_style_border_width(sec, 1, 0);
+            lv_obj_set_style_pad_hor(sec, 16, 0);
+            lv_obj_set_flex_flow(sec, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(sec, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        lv_obj_t *sl = lv_label_create(sec);
-        lv_label_set_text(sl, "APP CONFIG");
-        lv_obj_set_style_text_font(sl, fonts->mono_sm, 0);
-        lv_obj_set_style_text_color(sl, G3K_COL_TEXT_DIM, 0);
+            lv_obj_t *sl = lv_label_create(sec);
+            lv_label_set_text(sl, "APP CONFIG");
+            lv_obj_set_style_text_font(sl, fonts->mono_sm, 0);
+            lv_obj_set_style_text_color(sl, G3K_COL_TEXT_DIM, 0);
 
-        const char *aname = p->app_name ? p->app_name : p->app_id;
-        if (aname && aname[0]) {
-            lv_obj_t *sr = lv_label_create(sec);
-            lv_label_set_text(sr, aname);
-            lv_obj_set_style_text_font(sr, fonts->mono_sm, 0);
-            lv_obj_set_style_text_color(sr, G3K_COL_TEXT_MUTED, 0);
+            const char *aname = p->app_name ? p->app_name : p->app_id;
+            if (aname && aname[0]) {
+                lv_obj_t *sr = lv_label_create(sec);
+                lv_label_set_text(sr, aname);
+                lv_obj_set_style_text_font(sr, fonts->mono_sm, 0);
+                lv_obj_set_style_text_color(sr, G3K_COL_TEXT_MUTED, 0);
+            }
         }
     }
 
@@ -486,6 +523,7 @@ static bool open_impl(lv_obj_t *parent, void (*back)(void), void (*on_exit)(void
         const g3k_cfg_item_t *item = &p->items[i];
         lv_obj_t *row = g3k_ui_menu_row(menu.list, item->label ? item->label : item->key,
                                         " ", false, false, 45, row_click, (void *)(uintptr_t)(prefix + i));
+        if (grp) lv_group_remove_obj(row);
         lv_obj_t *right = lv_obj_get_child(row, 1);
         lv_obj_set_style_max_width(right, 420, 0);
         lv_label_set_long_mode(right, LV_LABEL_LONG_MODE_DOTS);
@@ -495,7 +533,7 @@ static bool open_impl(lv_obj_t *parent, void (*back)(void), void (*on_exit)(void
     menu.help = lv_label_create(box);
     lv_obj_set_width(menu.help, LV_PCT(100));
     lv_obj_set_style_text_font(menu.help, fonts->ui_sm, 0);
-    lv_obj_set_style_text_color(menu.help, G3K_COL_TEXT, 0);
+    lv_obj_set_style_text_color(menu.help, G3K_COL_TEXT_MUTED, 0);
     lv_obj_set_style_border_side(menu.help, LV_BORDER_SIDE_TOP, 0);
     lv_obj_set_style_border_color(menu.help, G3K_COL_BORDER, 0);
     lv_obj_set_style_border_width(menu.help, 1, 0);
@@ -512,6 +550,12 @@ static bool open_impl(lv_obj_t *parent, void (*back)(void), void (*on_exit)(void
     menu.minus = g3k_ui_btn_outline(bar, "-", button_click, (void *)(uintptr_t)LV_KEY_LEFT);
     menu.plus = g3k_ui_btn_outline(bar, "+", button_click, (void *)(uintptr_t)LV_KEY_RIGHT);
     menu.apply = g3k_ui_btn(bar, "Edit", G3K_COL_FOCUS_BG, button_click, (void *)(uintptr_t)LV_KEY_ENTER);
+    if (grp) {
+        lv_group_remove_obj(menu.back);
+        lv_group_remove_obj(menu.minus);
+        lv_group_remove_obj(menu.plus);
+        lv_group_remove_obj(menu.apply);
+    }
     lv_obj_set_size(menu.minus, 50, 42);
     lv_obj_set_size(menu.plus, 50, 42);
     lv_obj_set_size(menu.apply, 120, 42);

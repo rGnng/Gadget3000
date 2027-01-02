@@ -744,7 +744,7 @@ static int http_stream_open(http_stream_t *hs, const char *url)
     char host[96], port[12], path[160];
     if (parse_url_host_port_path(url, host, sizeof(host), port, sizeof(port), path, sizeof(path)) != 0) {
         set_worker_status("BAD URL");
-        return -1;
+        return -2;
     }
 
     int sock = tcp_connect_url(host, port, 3);
@@ -1295,14 +1295,17 @@ static void video_worker_task(void *arg)
 
     http_stream_t *hs = heap_caps_calloc(1, sizeof(http_stream_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!hs) {
-        set_worker_status("OOM");
+        set_worker_status("OUT OF MEMORY");
         goto done;
     }
 
     while (s_playing) {
-        if (http_stream_open(hs, s_active_stream.url) != 0) {
+        int hrc = http_stream_open(hs, s_active_stream.url);
+        if (hrc == -2) {
+            break;
+        }
+        if (hrc != 0) {
             if (s_playing) {
-                set_worker_status("RECONNECTING");
                 vid_sleep_ms(1200);
             }
             continue;
@@ -1418,16 +1421,16 @@ static void update_chrome(bool force)
         xSemaphoreGive(s_meta_mtx);
     }
 
-    const char *nm = s_active_stream.name[0] ? s_active_stream.name : "Stream";
+    const char *nm = s_active_stream.name[0] ? s_active_stream.name : s_active_stream.url;
     char sub[64];
-    if (s_has_stream) {
+    if (s_has_stream && nm && nm[0]) {
         snprintf(sub, sizeof(sub), "%.48s", nm);
     } else {
-        snprintf(sub, sizeof(sub), "NO STREAM");
+        sub[0] = '\0';
     }
     if (force || strcmp(sub, s_last_hdr) != 0) {
         snprintf(s_last_hdr, sizeof(s_last_hdr), "%s", sub);
-        ui_shell_set_top_title("Stream", sub);
+        ui_shell_set_top_title("Stream", sub[0] ? sub : NULL);
     }
 
     if (!s_fullscreen) {
@@ -1437,10 +1440,10 @@ static void update_chrome(bool force)
         } else if (s_has_signal) {
             uint16_t sw = s_src_w, sh = s_src_h;
             if (sw > 0 && sh > 0) {
-                snprintf(rstat, sizeof(rstat), "PLAYING  %ux%u  %lu FPS",
+                snprintf(rstat, sizeof(rstat), "%ux%u %lu FPS",
                          (unsigned)sw, (unsigned)sh, (unsigned long)s_fps);
             } else {
-                snprintf(rstat, sizeof(rstat), "PLAYING  %lu FPS", (unsigned long)s_fps);
+                snprintf(rstat, sizeof(rstat), "%lu FPS", (unsigned long)s_fps);
             }
         } else if (s_playing) {
             snprintf(rstat, sizeof(rstat), "%s", wstat[0] ? wstat : "CONNECTING");
@@ -1492,8 +1495,7 @@ static void start_stream(void)
     if (xTaskCreatePinnedToCoreWithCaps(video_blit_task, "g3k_vblit", 16384, NULL, 4, NULL, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
         s_playing = false;
-        set_worker_status("TASK ERROR");
-        ui_shell_toast("Task error");
+        set_worker_status("START FAILED");
         update_chrome(true);
         return;
     }
@@ -1502,8 +1504,7 @@ static void start_stream(void)
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdTRUE) {
         s_playing = false;
         if (s_pipe_sem) xSemaphoreGive(s_pipe_sem);
-        set_worker_status("TASK ERROR");
-        ui_shell_toast("Task error");
+        set_worker_status("START FAILED");
         update_chrome(true);
     }
 }
@@ -1511,7 +1512,11 @@ static void start_stream(void)
 static void do_snapshot(void)
 {
     if (!hal_sdcard_is_mounted()) { hal_audio_play(HAL_SFX_ERROR); ui_shell_toast("No SD card"); return; }
-    if (!s_last_jpg || s_last_jpg_len == 0) { hal_audio_play(HAL_SFX_ERROR); return; }
+    if (!s_last_jpg || s_last_jpg_len == 0) {
+        hal_audio_play(HAL_SFX_ERROR);
+        if (s_has_signal) ui_shell_toast("JPEG only");
+        return;
+    }
 
     char fname[64] = {0};
     bool ok = false;
@@ -1525,7 +1530,7 @@ static void do_snapshot(void)
         ui_shell_flash_edge();
     } else {
         hal_audio_play(HAL_SFX_ERROR);
-        ui_shell_toast("Write error");
+        ui_shell_toast("Save failed");
     }
 }
 
@@ -1561,11 +1566,13 @@ static void ctx_fs(void *ud)   { (void)ud; toggle_fullscreen(); }
 static void open_vid_ctx(void)
 {
     s_dpi_paused = true;
-    const g3k_ctx_item_t items[] = {
-        { s_fullscreen ? "Exit Fullscreen" : "Fullscreen", "Enter", ctx_fs,   NULL, NULL },
-        { "Snapshot to SD",                                "Space", ctx_snap, NULL, NULL },
-    };
-    ui_shell_open_ctx("MEDIA STREAMING", items, sizeof(items) / sizeof(items[0]));
+    g3k_ctx_item_t items[2];
+    size_t n = 0;
+    items[n++] = (g3k_ctx_item_t){ s_fullscreen ? "Exit Fullscreen" : "Fullscreen", "Enter", ctx_fs, NULL, NULL };
+    if (s_has_stream) {
+        items[n++] = (g3k_ctx_item_t){ "Snapshot", "Space", ctx_snap, NULL, NULL };
+    }
+    ui_shell_open_ctx("MEDIA STREAMING", items, n);
 }
 
 static bool vid_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
@@ -1678,13 +1685,21 @@ void app_video_create(lv_obj_t *parent)
     }
     g3k_state_unlock();
 
-    const g3k_hint_t hints[] = {
-        { "Enter", "Fullscreen" },
-        { "Space", "Snapshot" },
-        { "Alt+Z", "Menu" },
-        { "Esc",   "Exit" },
-    };
-    ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+    if (s_has_stream) {
+        const g3k_hint_t hints[] = {
+            { "Enter", "Fullscreen" },
+            { "Space", "Snapshot" },
+            { "Alt+Z", "Menu" },
+            { "Esc",   "Home" },
+        };
+        ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+    } else {
+        const g3k_hint_t hints[] = {
+            { "Alt+Z", "Menu" },
+            { "Esc",   "Home" },
+        };
+        ui_shell_set_hints(hints, sizeof(hints) / sizeof(hints[0]));
+    }
 
     lv_obj_t *vf = g3k_ui_pane(parent, lv_color_hex(0x050505));
     lv_obj_set_size(vf, LV_PCT(100), LV_PCT(100));

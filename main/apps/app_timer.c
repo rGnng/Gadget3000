@@ -518,35 +518,70 @@ static void refresh_ui(void)
             lv_obj_set_style_bg_color(s_prog_bar, bar_col, LV_PART_INDICATOR);
         }
     }
+    static int s_last_vis_st = -1;
+    static int s_last_hint_tab = -1;
+    static bool s_last_edit_cd = false;
+    if ((int)vis_st != s_last_vis_st || (int)s_tab != s_last_hint_tab || s_edit_cd != s_last_edit_cd) {
+        s_last_vis_st   = (int)vis_st;
+        s_last_hint_tab = (int)s_tab;
+        s_last_edit_cd  = s_edit_cd;
+        update_hints();
+    }
 }
 
 static void update_hints(void)
 {
+    g3k_timer_snap_t sn;
+    g3k_timer_svc_get_snap(&sn);
+    bool matching = (sn.mode == (g3k_timer_mode_t)s_tab);
+    g3k_timer_state_t st = matching ? sn.state : G3K_TMR_READY;
+    bool running = (st == G3K_TMR_RUNNING);
+
     if (s_tab == APP_TIMER_TAB_COUNTDOWN) {
         if (s_edit_cd) {
             static const g3k_hint_t he[] = {
-                { "0-9", "MMSS" }, { "Bksp", "Erase" }, { "Enter", "Start" }, { "Esc", "Cancel" },
+                { "0-9", "MM:SS" }, { "Enter", "Start" }, { "Esc", "Cancel" },
             };
             ui_shell_set_hints(he, sizeof(he) / sizeof(he[0]));
-        } else {
-            static const g3k_hint_t hc[] = {
-                { "1-4", "Mode" }, { "Space", "Start/Pause" }, { "Up/Down", "+/-1m" },
-                { "Left/Right", "+/-10s" }, { "E", "Type" }, { "R", "Reset" }, { "[ ]", "Tone" },
+        } else if (running) {
+            static const g3k_hint_t hcr[] = {
+                { "Space", "Pause" }, { "R", "Reset" }, { "[ ]", "Tone" }, { "Esc", "Home" },
             };
-            ui_shell_set_hints(hc, sizeof(hc) / sizeof(hc[0]));
+            ui_shell_set_hints(hcr, sizeof(hcr) / sizeof(hcr[0]));
+        } else {
+            static const g3k_hint_t hci[] = {
+                { "Space", "Start" }, { "Up/Down", "+/-1m" }, { "Left/Right", "+/-10s" },
+                { "E", "Type" }, { "[ ]", "Tone" }, { "Esc", "Home" },
+            };
+            ui_shell_set_hints(hci, sizeof(hci) / sizeof(hci[0]));
         }
     } else if (s_tab == APP_TIMER_TAB_STOPWATCH) {
-        static const g3k_hint_t hs[] = {
-            { "1-4", "Mode" }, { "Space", "Start/Pause" }, { "L", "Lap" },
-            { "R", "Reset" }, { "Esc", "Back" },
-        };
-        ui_shell_set_hints(hs, sizeof(hs) / sizeof(hs[0]));
+        if (st == G3K_TMR_READY) {
+            static const g3k_hint_t hsr[] = {
+                { "Space", "Start" }, { "Esc", "Home" },
+            };
+            ui_shell_set_hints(hsr, sizeof(hsr) / sizeof(hsr[0]));
+        } else {
+            const g3k_hint_t hsw[] = {
+                { "Space", running ? "Pause" : "Start" }, { "L", "Lap" },
+                { "R", "Reset" }, { "Esc", "Home" },
+            };
+            ui_shell_set_hints(hsw, sizeof(hsw) / sizeof(hsw[0]));
+        }
     } else {
-        static const g3k_hint_t hp[] = {
-            { "1-4", "Mode" }, { "Left/Right", "Field" }, { "Up/Down", "Adjust" },
-            { "Space", "Start/Pause" }, { "N", "Skip" }, { "R", "Reset" }, { "[ ]", "Tone" },
-        };
-        ui_shell_set_hints(hp, sizeof(hp) / sizeof(hp[0]));
+        if (running) {
+            static const g3k_hint_t hpr[] = {
+                { "Space", "Pause" }, { "N", "Skip" }, { "R", "Reset" },
+                { "[ ]", "Tone" }, { "Esc", "Home" },
+            };
+            ui_shell_set_hints(hpr, sizeof(hpr) / sizeof(hpr[0]));
+        } else {
+            static const g3k_hint_t hpi[] = {
+                { "Space", "Start" }, { "Left/Right", "Field" }, { "Up/Down", "Adjust" },
+                { "R", "Reset" }, { "[ ]", "Tone" }, { "Esc", "Home" },
+            };
+            ui_shell_set_hints(hpi, sizeof(hpi) / sizeof(hpi[0]));
+        }
     }
 }
 
@@ -615,7 +650,7 @@ static bool timer_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
         return true;
     }
 
-    if (!ctrl && !alt && (lv_key == '[' || lv_key == ']')) {
+    if (!ctrl && !alt && s_tab != APP_TIMER_TAB_STOPWATCH && (lv_key == '[' || lv_key == ']')) {
         cycle_tone(lv_key == ']' ? 1 : -1);
         return true;
     }
@@ -636,6 +671,9 @@ static bool timer_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 
     if (s_tab == APP_TIMER_TAB_COUNTDOWN) {
         if (!ctrl && !alt && (lv_key == 'e' || lv_key == 'E')) {
+            g3k_timer_snap_t sn;
+            g3k_timer_svc_get_snap(&sn);
+            if (sn.mode == G3K_TMR_COUNTDOWN && sn.state == G3K_TMR_RUNNING) return true;
             s_edit_cd = true;
             s_typing[0] = '\0';
             hal_audio_play(HAL_SFX_NAV);

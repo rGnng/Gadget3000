@@ -69,6 +69,7 @@ void         ui_shell_refresh_hostname(void);
 
 /* Hide/show top status bar & bottom keybar for true 1280x720 fullscreen (auto-reset on app exit) */
 void         ui_shell_set_fullscreen(bool fullscreen);
+bool         ui_shell_is_fullscreen(void);
 
 /* Exclusive DPI framebuffer ownership for ELF apps: hard-blocks LVGL flushes and pauses status bar updates */
 void         ui_shell_set_elf_exclusive(bool active);

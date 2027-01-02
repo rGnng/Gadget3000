@@ -354,6 +354,7 @@ def test_a7_captures():
 #define ui_shell_flash_edge() flash_count++
 #define g3k_nextcloud_notify_dirty() notifications++
 static int notifications, flash_count, s_meta_mtx = 1, fail_write, fail_sync;
+static bool s_has_signal = false;
 static char message[128], *s_last_jpg = "first";
 static size_t s_last_jpg_len = 5;
 #define fwrite(p,s,n,f) (fail_write ? 0 : fwrite(p,s,n,f))
@@ -389,7 +390,7 @@ int main(void) {
     /* Failed write/fsync leaves no partial file and does not notify sync */
     fail_write = 1;
     do_snapshot();
-    assert(notifications == 2 && !strcmp(message, "Write error"));
+    assert(notifications == 2 && !strcmp(message, "Save failed"));
     assert(access("CAM_20270115_080000_2.jpg", F_OK) != 0);
     fail_write = 0;
 

@@ -188,6 +188,7 @@ static int          s_tel_edit_idx  = -1; /* -1=New, >=0=Edit existing */
 
 /* SSH Public Key modal state */
 static lv_obj_t    *s_pub_scrim     = NULL;
+static lv_obj_t    *s_pub_kbox      = NULL;
 
 /* Media Stream New/Edit modal state */
 static lv_obj_t    *s_vid_scrim     = NULL;
@@ -275,6 +276,7 @@ static void recent_worker(void *arg);
 static bool       s_ssh_has_hosts    = false;
 static bool       s_tel_has_hosts    = false;
 static bool       s_todo_has_items   = false;
+static bool       s_elf_has_apps     = false;
 static char       s_todo_sec_hdr[48] = "TODO";
 static uint32_t   s_todo_gen         = 0;
 static lv_timer_t *s_launcher_tmr    = NULL;
@@ -418,7 +420,7 @@ static void build_sub_items(g3k_app_id_t app_id)
         else         snprintf(ka_r, sizeof(ka_r), "%us", (unsigned)ka);
         snprintf(to_r, sizeof(to_r), "%us", (unsigned)to);
 
-        add_sub("CONNECTION", 'N', "New Host",       "+",                        SUB_ACT_SSH_NEW,      -1, NULL);
+        add_sub("CONNECTION", 'N', "New Host",       "",                         SUB_ACT_SSH_NEW,      -1, NULL);
         add_sub("SETTINGS",    0,  "Send Mode",      ssh_live ? "Live" : "Line", SUB_ACT_SSH_SET_LIVE,  0, NULL);
         add_sub("SETTINGS",    0,  "SSH Public Key", g3k_ssh_key_type_label(),   SUB_ACT_SSH_PUBKEY,    0, NULL);
         add_sub("SETTINGS",    0,  "Terminal",       s_ssh_terms[term_t],        SUB_ACT_SSH_SET_TERM,  0, NULL);
@@ -452,7 +454,7 @@ static void build_sub_items(g3k_app_id_t app_id)
         else         snprintf(ka_r, sizeof(ka_r), "%us", (unsigned)ka);
         snprintf(to_r, sizeof(to_r), "%us", (unsigned)to);
 
-        add_sub("CONNECTION", 'N', "New Host",  "+",                        SUB_ACT_TEL_NEW,      -1, NULL);
+        add_sub("CONNECTION", 'N', "New Host",  "",                         SUB_ACT_TEL_NEW,      -1, NULL);
         add_sub("SETTINGS",    0,  "Send Mode", tel_live ? "Live" : "Line", SUB_ACT_TEL_SET_LIVE,  0, NULL);
         add_sub("SETTINGS",    0,  "Terminal",  s_ssh_terms[term_t],        SUB_ACT_TEL_SET_TERM,  0, NULL);
         add_sub("SETTINGS",    0,  "Keepalive", ka_r,                       SUB_ACT_TEL_SET_KA,    0, NULL);
@@ -461,11 +463,11 @@ static void build_sub_items(g3k_app_id_t app_id)
     }
 
     case G3K_APP_FILES:
-        add_sub("GADGET3000", '1', "Gadget3000", "/Gadget3000",       SUB_ACT_FILES_DIR, 0, G3K_DIR_ROOT);
-        add_sub("GADGET3000", '2', "Notes",      "/Gadget3000/notes", SUB_ACT_FILES_DIR, 0, G3K_DIR_NOTES);
-        add_sub("GADGET3000", '3', "Photos",     "/Gadget3000/dcim",  SUB_ACT_FILES_DIR, 0, G3K_DIR_DCIM);
-        add_sub("GADGET3000", '4', "Logs",       "/Gadget3000/logs",  SUB_ACT_FILES_DIR, 0, G3K_DIR_LOGS);
-        add_sub("GADGET3000", '5', "SSH",        "/Gadget3000/ssh",   SUB_ACT_FILES_DIR, 0, G3K_DIR_SSH);
+        add_sub("FOLDERS", '1', "Root",   "/Gadget3000",       SUB_ACT_FILES_DIR, 0, G3K_DIR_ROOT);
+        add_sub("FOLDERS", '2', "Notes",  "/Gadget3000/notes", SUB_ACT_FILES_DIR, 0, G3K_DIR_NOTES);
+        add_sub("FOLDERS", '3', "Photos", "/Gadget3000/dcim",  SUB_ACT_FILES_DIR, 0, G3K_DIR_DCIM);
+        add_sub("FOLDERS", '4', "Logs",   "/Gadget3000/logs",  SUB_ACT_FILES_DIR, 0, G3K_DIR_LOGS);
+        add_sub("FOLDERS", '5', "SSH",    "/Gadget3000/ssh",   SUB_ACT_FILES_DIR, 0, G3K_DIR_SSH);
         break;
 
     case G3K_APP_VIDEO: {
@@ -482,7 +484,7 @@ static void build_sub_items(g3k_app_id_t app_id)
         }
         g3k_state_unlock();
 
-        char uvc_r[24] = "Auto";
+        char uvc_r[24] = "No USB";
         hal_usb_uvc_mode_t modes[HAL_USB_UVC_MAX_MODES];
         size_t mn = hal_usb_uvc_get_modes(modes, HAL_USB_UVC_MAX_MODES);
         if (mn > 0) {
@@ -493,13 +495,13 @@ static void build_sub_items(g3k_app_id_t app_id)
             snprintf(uvc_r, sizeof(uvc_r), "%ux%u", (unsigned)modes[best].width, (unsigned)modes[best].height);
         }
         add_sub("CONNECTIONS", 'U', "USB Video Class",    uvc_r,              SUB_ACT_UVC_START, 0, NULL);
-        add_sub("MEDIA",       'N', "New Network Stream", "+",                SUB_ACT_VID_NEW,  -1, NULL);
-        add_sub("MEDIA",       'O', "Open Photos",        "/Gadget3000/dcim", SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
+        add_sub("MEDIA",       'N', "New Network Stream", "",                 SUB_ACT_VID_NEW,  -1, NULL);
+        add_sub("MEDIA",       'O', "Open Captures",      "/Gadget3000/dcim", SUB_ACT_UVC_DCIM,  0, G3K_DIR_DCIM);
         break;
     }
 
     case G3K_APP_KVM: {
-        char st_r[32] = "Ready";
+        char st_r[32] = "No USB";
         bool has_uvc = hal_usb_uvc_is_present();
         bool has_ser = hal_usb_serial_is_present();
         if (has_uvc && has_ser)      snprintf(st_r, sizeof(st_r), "UVC + HID");
@@ -510,10 +512,10 @@ static void build_sub_items(g3k_app_id_t app_id)
         char baud_r[16];
         snprintf(baud_r, sizeof(baud_r), "%lu", (unsigned long)app_kvm_get_baud());
 
-        add_sub("NANOKVM-USB", '1', "Open KVM",      st_r,                                          SUB_ACT_KVM_START,     0, NULL);
-        add_sub("NANOKVM-USB", '2', "Open Captures", "/Gadget3000/dcim",                            SUB_ACT_UVC_DCIM,      0, G3K_DIR_DCIM);
-        add_sub("SETTINGS",     0,  "Mouse Mode",    app_kvm_get_mouse_abs() ? "Absolute" : "Relative", SUB_ACT_KVM_SET_MOUSE, 0, NULL);
-        add_sub("SETTINGS",     0,  "Baud Rate",     baud_r,                                        SUB_ACT_KVM_SET_BAUD,  0, NULL);
+        add_sub("CONNECT",  '1', "Open KVM",      st_r,                                          SUB_ACT_KVM_START,     0, NULL);
+        add_sub("CONNECT",  '2', "Open Captures", "/Gadget3000/dcim",                            SUB_ACT_UVC_DCIM,      0, G3K_DIR_DCIM);
+        add_sub("SETTINGS",  0,  "Mouse Mode",    app_kvm_get_mouse_abs() ? "Absolute" : "Relative", SUB_ACT_KVM_SET_MOUSE, 0, NULL);
+        add_sub("SETTINGS",  0,  "Baud Rate",     baud_r,                                        SUB_ACT_KVM_SET_BAUD,  0, NULL);
         break;
     }
 
@@ -561,8 +563,8 @@ static void build_sub_items(g3k_app_id_t app_id)
         s_todo_has_items = (shown > 0);
         s_todo_gen = g3k_caldav_generation();
 
-        add_sub("ACTIONS", 'O', "Open ToDo", cal_name, SUB_ACT_TODO_OPEN, 0, NULL);
-        add_sub("ACTIONS", 'R', "Sync",      "",       SUB_ACT_TODO_SYNC, 0, NULL);
+        add_sub("ACTIONS", 'O', "Open ToDo", "", SUB_ACT_TODO_OPEN, 0, NULL);
+        add_sub("ACTIONS", 'R', "Sync",      "", SUB_ACT_TODO_SYNC, 0, NULL);
         break;
     }
 
@@ -626,9 +628,7 @@ static void build_sub_items(g3k_app_id_t app_id)
                 closedir(d);
             }
         }
-        if (found == 0) {
-            add_sub("INSTALLED", 0, "No .elf apps in /Gadget3000/apps", "", SUB_ACT_ELF_REFRESH, 0, NULL);
-        }
+        s_elf_has_apps = (found > 0);
         add_sub("ACTIONS", 'R', "Refresh", "", SUB_ACT_ELF_REFRESH, 0, NULL);
         break;
     }
@@ -658,8 +658,10 @@ static lv_obj_t *create_modal_err_slot(lv_obj_t *parent)
 {
     const g3k_fonts_t *f = g3k_fonts_get();
     lv_obj_t *err = lv_label_create(parent);
-    lv_obj_set_size(err, LV_PCT(100), 22);
-    lv_label_set_long_mode(err, LV_LABEL_LONG_DOT);
+    lv_obj_remove_flag(err, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_grow(err, 1);
+    lv_obj_set_height(err, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(err, LV_LABEL_LONG_CLIP);
     lv_label_set_text(err, "");
     lv_obj_set_style_text_font(err, f->mono_sm, 0);
     lv_obj_set_style_text_color(err, G3K_COL_DANGER, 0);
@@ -799,7 +801,7 @@ static void open_edit_modal(edit_field_t field)
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(box, title, "ENTER", NULL);
+    g3k_ui_pane_hdr(box, title, "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -818,8 +820,6 @@ static void open_edit_modal(edit_field_t field)
     lv_group_t *grp = hal_input_get_group();
     if (grp) lv_group_remove_obj(s_edit_ta);
 
-    s_edit_err = create_modal_err_slot(body);
-
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -829,6 +829,8 @@ static void open_edit_modal(edit_field_t field)
     lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(acts, 8, 0);
+
+    s_edit_err = create_modal_err_slot(acts);
 
     lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_edit_cancel_btn, NULL);
     lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_edit_ok_btn, NULL);
@@ -1090,7 +1092,7 @@ static void open_ssh_host_modal(int edit_idx)
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(box, s_host_edit_idx >= 0 ? "EDIT HOST" : "NEW HOST", "TAB / ENTER", NULL);
+    g3k_ui_pane_hdr(box, s_host_edit_idx >= 0 ? "EDIT HOST" : "NEW HOST", "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -1180,8 +1182,6 @@ static void open_ssh_host_modal(int edit_idx)
     lv_obj_set_style_text_color(s_host_mode_lbl, G3K_COL_TEXT, 0);
     update_ssh_host_mode_ui();
 
-    s_host_err = create_modal_err_slot(body);
-
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -1193,6 +1193,8 @@ static void open_ssh_host_modal(int edit_idx)
     lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(acts, 8, 0);
+
+    s_host_err = create_modal_err_slot(acts);
 
     lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_host_cancel_btn, NULL);
     lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_host_save_btn, NULL);
@@ -1407,7 +1409,7 @@ static void open_telnet_host_modal(int edit_idx)
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(box, s_tel_edit_idx >= 0 ? "EDIT TELNET HOST" : "NEW TELNET HOST", "TAB / ENTER", NULL);
+    g3k_ui_pane_hdr(box, s_tel_edit_idx >= 0 ? "EDIT TELNET HOST" : "NEW TELNET HOST", "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -1459,8 +1461,6 @@ static void open_telnet_host_modal(int edit_idx)
         s_tel_tas[i] = ta;
     }
 
-    s_tel_err = create_modal_err_slot(body);
-
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -1472,6 +1472,8 @@ static void open_telnet_host_modal(int edit_idx)
     lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(acts, 8, 0);
+
+    s_tel_err = create_modal_err_slot(acts);
 
     lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_tel_cancel_btn, NULL);
     lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_tel_save_btn, NULL);
@@ -1633,7 +1635,7 @@ static void open_host_del_modal(int host_idx, bool is_telnet)
     hal_audio_play(HAL_SFX_MENU);
     s_del_host_idx  = host_idx;
     s_del_is_telnet = is_telnet;
-    s_del_idx       = 0;
+    s_del_idx       = 1;
 
     const g3k_fonts_t *f = g3k_fonts_get();
 
@@ -1661,7 +1663,7 @@ static void open_host_del_modal(int host_idx, bool is_telnet)
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(box, 0, 0);
 
-    g3k_ui_pane_hdr(box, "DELETE HOST", "ESC", NULL);
+    g3k_ui_pane_hdr(box, "DELETE HOST", "", NULL);
 
     lv_obj_t *info = lv_obj_create(box);
     lv_obj_remove_flag(info, LV_OBJ_FLAG_SCROLLABLE);
@@ -1677,7 +1679,7 @@ static void open_host_del_modal(int host_idx, bool is_telnet)
 
     lv_obj_t *lbl = lv_label_create(info);
     lv_label_set_text(lbl, msg);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(lbl, LV_PCT(100));
     lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
     lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
@@ -1710,6 +1712,7 @@ static void close_ssh_pub_modal(void)
         ui_shell_clear_custom_input(s_pub_scrim);
         lv_obj_delete(s_pub_scrim);
         s_pub_scrim = NULL;
+        s_pub_kbox  = NULL;
     }
     update_launcher_hints();
 }
@@ -1717,6 +1720,14 @@ static void close_ssh_pub_modal(void)
 static bool ssh_pub_modal_key_cb(uint32_t lv_key, uint8_t mod, uint8_t hid, void *ctx)
 {
     (void)mod; (void)hid; (void)ctx;
+    if (lv_key == LV_KEY_UP && s_pub_kbox) {
+        lv_obj_scroll_by(s_pub_kbox, 0, 40, LV_ANIM_OFF);
+        return true;
+    }
+    if (lv_key == LV_KEY_DOWN && s_pub_kbox) {
+        lv_obj_scroll_by(s_pub_kbox, 0, -40, LV_ANIM_OFF);
+        return true;
+    }
     if (lv_key == LV_KEY_ESC || lv_key == LV_KEY_ENTER || lv_key == LV_KEY_BACKSPACE) {
         hal_audio_play(HAL_SFX_BACK);
         close_ssh_pub_modal();
@@ -1767,7 +1778,7 @@ static void open_ssh_pub_modal(void)
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(box, "SSH PUBLIC KEY", "ESC", NULL);
+    g3k_ui_pane_hdr(box, "SSH PUBLIC KEY", "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -1776,12 +1787,17 @@ static void open_ssh_pub_modal(void)
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(body, 10, 0);
 
-    lv_obj_t *plbl = lv_label_create(body);
-    lv_label_set_text(plbl, ok ? path : "SD card not mounted");
-    lv_obj_set_style_text_font(plbl, f->mono_sm, 0);
-    lv_obj_set_style_text_color(plbl, G3K_COL_TEXT_MUTED, 0);
+    if (ok) {
+        lv_obj_t *plbl = lv_label_create(body);
+        const char *disp_path = path;
+        if (strncmp(disp_path, "/sdcard", 7) == 0) disp_path += 7;
+        lv_label_set_text(plbl, disp_path);
+        lv_obj_set_style_text_font(plbl, f->mono_sm, 0);
+        lv_obj_set_style_text_color(plbl, G3K_COL_TEXT_MUTED, 0);
+    }
 
     lv_obj_t *kbox = lv_obj_create(body);
+    s_pub_kbox = kbox;
     lv_obj_set_size(kbox, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_style_max_height(kbox, 260, 0);
     lv_obj_set_style_bg_color(kbox, G3K_COL_BG, 0);
@@ -1792,7 +1808,10 @@ static void open_ssh_pub_modal(void)
     lv_obj_set_style_pad_all(kbox, 12, 0);
 
     lv_obj_t *klbl = lv_label_create(kbox);
-    lv_label_set_text(klbl, ok ? pub : "No SSH public key found in /sdcard/Gadget3000/ssh/");
+    const char *fallback = hal_sdcard_is_mounted()
+                         ? "No SSH public key in /Gadget3000/ssh"
+                         : "SD card not mounted";
+    lv_label_set_text(klbl, ok ? pub : fallback);
     lv_label_set_long_mode(klbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(klbl, LV_PCT(100));
     lv_obj_set_style_text_font(klbl, f->mono_sm, 0);
@@ -2045,7 +2064,7 @@ static void open_vid_stream_modal(int edit_idx)
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
-    g3k_ui_pane_hdr(box, s_vid_edit_idx >= 0 ? "EDIT STREAM" : "NEW STREAM", "TAB / ENTER", NULL);
+    g3k_ui_pane_hdr(box, s_vid_edit_idx >= 0 ? "EDIT STREAM" : "NEW STREAM", "", NULL);
 
     lv_obj_t *body = g3k_ui_pane(box, G3K_COL_CTX_BG);
     lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
@@ -2123,8 +2142,6 @@ static void open_vid_stream_modal(int edit_idx)
     lv_obj_center(s_vid_codec_lbl);
     update_vid_codec_ui();
 
-    s_vid_err = create_modal_err_slot(body);
-
     lv_obj_t *acts = lv_obj_create(body);
     lv_obj_remove_flag(acts, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(acts, LV_PCT(100), LV_SIZE_CONTENT);
@@ -2136,6 +2153,8 @@ static void open_vid_stream_modal(int edit_idx)
     lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(acts, 8, 0);
+
+    s_vid_err = create_modal_err_slot(acts);
 
     lv_obj_t *b_cancel = g3k_ui_btn_outline(acts, "Cancel", on_vid_cancel_btn, NULL);
     lv_obj_t *b_ok     = g3k_ui_btn(acts, "Save", G3K_COL_ACCENT, on_vid_save_btn, NULL);
@@ -2266,7 +2285,7 @@ static void open_vid_del_modal(int stream_idx)
     ui_shell_blur_input();
     hal_audio_play(HAL_SFX_MENU);
     s_vdel_st_idx = stream_idx;
-    s_vdel_idx    = 0;
+    s_vdel_idx    = 1;
 
     const g3k_fonts_t *f = g3k_fonts_get();
 
@@ -2294,7 +2313,7 @@ static void open_vid_del_modal(int stream_idx)
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(box, 0, 0);
 
-    g3k_ui_pane_hdr(box, "DELETE STREAM", "ESC", NULL);
+    g3k_ui_pane_hdr(box, "DELETE STREAM", "", NULL);
 
     lv_obj_t *info = lv_obj_create(box);
     lv_obj_remove_flag(info, LV_OBJ_FLAG_SCROLLABLE);
@@ -2313,7 +2332,7 @@ static void open_vid_del_modal(int stream_idx)
     snprintf(msg, sizeof(msg), "%.24s  %.64s", nm, ms.url);
     lv_obj_t *lbl = lv_label_create(info);
     lv_label_set_text(lbl, msg);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(lbl, LV_PCT(100));
     lv_obj_set_style_text_font(lbl, f->mono_sm, 0);
     lv_obj_set_style_text_color(lbl, G3K_COL_TEXT_MUTED, 0);
@@ -2389,46 +2408,41 @@ static void update_launcher_hints(void)
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 2 || mode == 7) {
         const g3k_hint_t h[] = {
-            { "Up/Down",  "Select" },
-            { "Left",     "Back" },
-            { "Enter",    mode == 2 ? "Connect" : "Play" },
-            { "Space",    "Edit" },
-            { "Del",      "Delete" },
-            { "Ctrl+[/]", "Move" },
-            { "Alt+Z",    "Menu" },
+            { "Left/Right", "Pane" },
+            { "Enter",      mode == 2 ? "Connect" : "Play" },
+            { "Space",      "Edit" },
+            { "Del",        "Delete" },
+            { "Alt+Z",      "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 8) {
         const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Left",    "Back" },
-            { "Space",   "Done" },
-            { "Enter",   "Open" },
-            { "Alt+Z",   "Menu" },
+            { "Left/Right", "Pane" },
+            { "Space",      "Done" },
+            { "Enter",      "Open" },
+            { "Alt+Z",      "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 3) {
         const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Left",    "Back" },
-            { "[/]",     "Adjust" },
-            { "Alt+Z",   "Menu" },
+            { "Left/Right", "Pane" },
+            { "[/]",        "Adjust" },
+            { "Enter",      "Cycle" },
+            { "Alt+Z",      "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else if (mode == 1) {
         const g3k_hint_t h[] = {
-            { "Up/Down", "Select" },
-            { "Left",    "Back" },
-            { "Enter",   "Open" },
-            { "Alt+Z",   "Menu" },
+            { "Left/Right", "Pane" },
+            { "Enter",      "Open" },
+            { "Alt+Z",      "Menu" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     } else {
         const g3k_hint_t h[] = {
             { "Up/Down",    "Select" },
             { "Left/Right", "Pane" },
-            { "Enter",      "Open" },
-            { "Alt+Z",      "Menu" },
+            { "Alt+Z",      "Settings" },
         };
         ui_shell_set_hints(h, sizeof(h) / sizeof(h[0]));
     }
@@ -2983,6 +2997,9 @@ static void render_right_pane(void)
     } else if (id == G3K_APP_TODO && !s_todo_has_items) {
         section = s_todo_sec_hdr;
         hint = g3k_caldav_is_busy() ? "Syncing..." : "No active tasks";
+    } else if (id == G3K_APP_ELF_APPS && !s_elf_has_apps) {
+        section = "INSTALLED";
+        hint = "No ELF apps";
     }
     if (hint) {
         add_section_hdr(pos++, section);
